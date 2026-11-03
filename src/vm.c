@@ -4385,12 +4385,12 @@ RETRY_TRY_BLOCK:
         ci = mrb->c->ci;
       }
 
-      if (mrb->c->vmexec && !ci->u.keep_context) {
-        mrb_gc_arena_restore(mrb, ai);
-        mrb->c->vmexec = FALSE;
-        mrb->jmp = prev_jmp;
-        return retval;
-      }
+      /* The union of a Ruby frame holds its target class, which is NULL
+         for a block run by `instance_exec` or `instance_eval` on an
+         Integer, a Float or a Symbol; it is not `keep_context`, which
+         only the frame of a C function that switched fibers sets (read
+         at the cfunc epilogue of OP_SEND). A context driven from C
+         (c->vmexec) leaves this VM at its base frame, above. */
       acc = ci->cci;
       ci = cipop(mrb);
       if (acc == CINFO_SKIP || acc == CINFO_DIRECT) {
@@ -4411,7 +4411,7 @@ RETRY_TRY_BLOCK:
       NEXT;
     }
 
-#if !defined(MRB_USE_BIGINT) || defined(MRB_INT32)
+#ifndef MRB_USE_BIGINT
   L_INT_OVERFLOW:
     RAISE_LIT(mrb, E_RANGE_ERROR, "integer overflow");
 #endif
@@ -4704,6 +4704,21 @@ RETRY_TRY_BLOCK:
           SET_FALSE_VALUE(regs[a]);
           NEXT;
         }
+      }
+      /* Two Strings are compared by the builtin while the receiver's class
+         is exactly `String` and `String#==` is the builtin: a subclass or
+         a singleton may override `==`, and the slot is NULL while
+         `String#==` is redefined, so one compare rejects all three, as
+         `OP_ADD` does for `String#+`. */
+      if (mrb_string_p(regs[a]) && mrb_string_p(regs[a+1]) &&
+          mrb_likely(mrb_str_ptr(regs[a])->c == mrb->idx_class[MRB_IDX_OP_STR_EQ])) {
+        if (mrb_str_equal(mrb, regs[a], regs[a+1])) {
+          SET_TRUE_VALUE(regs[a]);
+        }
+        else {
+          SET_FALSE_VALUE(regs[a]);
+        }
+        NEXT;
       }
       OP_CMP(==,eq);
       NEXT;

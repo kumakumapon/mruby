@@ -571,8 +571,12 @@ set_core_intersection(mrb_state *mrb, mrb_value self)
   kset_t *other_set = set_get_kset(mrb, other);
   if (kset_is_uninitialized(other_set)) return result;
 
+  /* The lookup can run #hash and #eql?, which may drop the key from the set
+     it was read from; the arena holds it until it is in the result. */
+  int ai = mrb_gc_arena_save(mrb);
   KSET_FOREACH(other_set, k) {
     mrb_value key = kset_key(other_set, k);
+    mrb_gc_protect(mrb, key);
     kset_iter_t self_k = kset_get(mrb, self_set, key);
 
     /* If key exists in self, add it to result */
@@ -580,6 +584,7 @@ set_core_intersection(mrb_state *mrb, mrb_value self)
       kset_put(mrb, result_set, key);
       mrb_field_write_barrier_value(mrb, kset_to_rset(result_set), key);
     }
+    mrb_gc_arena_restore(mrb, ai);
   }
 
   return result;
@@ -615,13 +620,17 @@ set_core_xor(mrb_state *mrb, mrb_value self)
   }
   if (kset_is_empty(other_set)) {
     kh_replace(set_val, mrb, result_set, self_set);
+    /* a subclass's initialize can run GC and leave the result old */
+    mrb_write_barrier(mrb, mrb_basic_ptr(result));
     return result;
   }
 
-  /* Add elements from self that are not in other */
+  /* Add elements from self that are not in other. As in
+     set_core_intersection(), the arena holds each key across its lookup. */
   int ai = mrb_gc_arena_save(mrb);
   KSET_FOREACH(self_set, k) {
     mrb_value key = kset_key(self_set, k);
+    mrb_gc_protect(mrb, key);
     kset_iter_t other_k = kset_get(mrb, other_set, key);
 
     /* Add to result if not in other */
@@ -635,6 +644,7 @@ set_core_xor(mrb_state *mrb, mrb_value self)
   /* Add elements from other that are not in self */
   KSET_FOREACH(other_set, k) {
     mrb_value key = kset_key(other_set, k);
+    mrb_gc_protect(mrb, key);
     kset_iter_t self_k = kset_get(mrb, self_set, key);
 
     /* Add to result if not in self */
@@ -1091,6 +1101,8 @@ set_join(mrb_state *mrb, mrb_value self)
 
   /* Create result string */
   mrb_value result = mrb_str_new_capa(mrb, 64);  /* Initial capacity */
+  /* an element's to_s must not reach the string under construction */
+  mrb_str_ptr(result)->c = NULL; /* hide from ObjectSpace.each_object */
   mrb_bool first = TRUE;
 
   /* Iterate through all elements */
@@ -1111,6 +1123,7 @@ set_join(mrb_state *mrb, mrb_value self)
 
     mrb_gc_arena_restore(mrb, ai);
   }
+  mrb_str_ptr(result)->c = mrb->string_class;
 
   return result;
 }
@@ -1146,6 +1159,8 @@ set_inspect(mrb_state *mrb, mrb_value self)
 
   /* Create the beginning of the string with pre-allocated capacity */
   mrb_value result_str = mrb_str_new_capa(mrb, buffer_size);
+  /* an element's inspect must not reach the string under construction */
+  mrb_str_ptr(result_str)->c = NULL; /* hide from ObjectSpace.each_object */
   mrb_str_cat_cstr(mrb, result_str, classname);
   mrb_str_cat_lit(mrb, result_str, "[");
 
@@ -1169,6 +1184,7 @@ set_inspect(mrb_state *mrb, mrb_value self)
 
   /* Add the closing part */
   mrb_str_cat_lit(mrb, result_str, "]");
+  mrb_str_ptr(result_str)->c = mrb->string_class;
 
   return result_str;
 }
@@ -1373,6 +1389,8 @@ set_flatten_bang(mrb_state *mrb, mrb_value self)
   kset_t temp_data = *self_set;
   *self_set = *temp_set;
   *temp_set = temp_data;
+  /* the elements came in by the swap, past the barrier on each insert */
+  mrb_write_barrier(mrb, mrb_basic_ptr(self));
 
   return self;
 }

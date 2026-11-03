@@ -689,6 +689,8 @@ ary_subtract_internal(mrb_state *mrb, mrb_value self, mrb_int argc, const mrb_va
   mrb_int total_len = ary_get_array_args(mrb, argc, &argv);
 
   mrb_value result = mrb_ary_new(mrb);
+  /* an element's #hash, #eql? and #== must not reach the result being filled */
+  mrb_ary_ptr(result)->c = NULL; /* hide from ObjectSpace.each_object */
 
   /* Both sides have to be worth a set: it costs O(total_len) to build and is
      then asked RARRAY_LEN(self) questions. A short receiver cannot repay a
@@ -701,6 +703,7 @@ ary_subtract_internal(mrb_state *mrb, mrb_value self, mrb_int argc, const mrb_va
 
   struct ary_subtract_ctx ctx = { &memb, self, result };
   ARY_MEMB_RUN(mrb, result, ary_subtract_body, &ctx, &memb);
+  mrb_ary_ptr(result)->c = mrb->array_class;
 
   return result;
 }
@@ -783,6 +786,8 @@ ary_union_internal(mrb_state *mrb, mrb_value self, mrb_int argc, const mrb_value
   mrb_int total_len = ary_get_array_args(mrb, argc, &argv) + RARRAY_LEN(self);
 
   mrb_value result = mrb_ary_new(mrb);
+  /* an element's #hash, #eql? and #== must not reach the result being filled */
+  mrb_ary_ptr(result)->c = NULL; /* hide from ObjectSpace.each_object */
 
   /* The record of what has been kept is the result itself; the sources are
      walked in place, each element kept in encounter order the first time it
@@ -805,6 +810,7 @@ ary_union_internal(mrb_state *mrb, mrb_value self, mrb_int argc, const mrb_value
 
   struct ary_union_ctx ctx = { &memb, self, result, argv, argc };
   ARY_MEMB_RUN(mrb, result, ary_union_body, &ctx, &memb);
+  mrb_ary_ptr(result)->c = mrb->array_class;
 
   return result;
 }
@@ -919,6 +925,8 @@ ary_intersection_internal(mrb_state *mrb, mrb_value self, mrb_int argc, const mr
   mrb_int total_len = ary_get_array_args(mrb, argc, &argv);
 
   mrb_value result = mrb_ary_new(mrb);
+  /* an element's #hash, #eql? and #== must not reach the result being filled */
+  mrb_ary_ptr(result)->c = NULL; /* hide from ObjectSpace.each_object */
 
   ary_memb memb;
   ary_memb_init(mrb, &memb, argv, argc, total_len,
@@ -926,6 +934,7 @@ ary_intersection_internal(mrb_state *mrb, mrb_value self, mrb_int argc, const mr
 
   struct ary_intersection_ctx ctx = { &memb, self, result };
   ARY_MEMB_RUN(mrb, result, ary_intersection_body, &ctx, &memb);
+  mrb_ary_ptr(result)->c = mrb->array_class;
 
   return result;
 }
@@ -1202,10 +1211,16 @@ ary_uniq_bang_body(mrb_state *mrb, void *data)
 {
   struct ary_uniq_bang_ctx *ctx = (struct ary_uniq_bang_ctx *)data;
   mrb_value self = ctx->self;
+  /* Under the set this is the shared copy, not `self`: the set keeps each
+     element it is asked about as a key, and only the copy keeps a key alive.
+     An element that `hash` put into `self` after the copy was taken would
+     become a key nothing pins (GHSA-6vh7-2mq3-mhc5). Under the walk it is
+     `self`; the walk keeps no keys. */
+  mrb_value src = ctx->memb->arys[0];
 
   int ai = mrb_gc_arena_save(mrb);
-  for (mrb_int read_pos = 0; read_pos < RARRAY_LEN(self); read_pos++) {
-    mrb_value elem = RARRAY_PTR(self)[read_pos];
+  for (mrb_int read_pos = 0; read_pos < RARRAY_LEN(src); read_pos++) {
+    mrb_value elem = RARRAY_PTR(src)[read_pos];
     mrb_gc_protect(mrb, elem); // elem may be removed from self by ary_memb_first()
     if (ary_memb_first(mrb, ctx->memb, elem, self, *ctx->write_pos)) {
       if (*ctx->write_pos != read_pos && *ctx->write_pos < RARRAY_LEN(self)) {
@@ -1241,8 +1256,8 @@ ary_uniq_bang(mrb_state *mrb, mrb_value self)
 
   /* The kept prefix of `self` is the record of first occurrences, so the
      membership object holds `self` itself: under the set as a shared copy
-     that keeps every element alive while `hash` runs, under the walk as the
-     array whose prefix first() reads. */
+     that keeps every element alive while `hash` runs and that the body reads
+     from, under the walk as the array whose prefix first() reads. */
   ary_memb memb;
   ary_memb_init(mrb, &memb, &self, 1, len, len > SET_OP_HASH_THRESHOLD);
 
@@ -1269,7 +1284,10 @@ static mrb_value
 ary_uniq(mrb_state *mrb, mrb_value self)
 {
   mrb_value ary = mrb_ary_dup(mrb, self);
+  /* an element's #hash and #eql? must not reach the copy being narrowed */
+  mrb_ary_ptr(ary)->c = NULL; /* hide from ObjectSpace.each_object */
   ary_uniq_bang(mrb, ary);
+  mrb_ary_ptr(ary)->c = mrb->array_class;
   return ary;
 }
 

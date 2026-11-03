@@ -351,3 +351,51 @@ assert('sprintf - the widths a buffer can still be asked for keep working') do
   assert_equal 500, sprintf("%500s", "x").size
   assert_equal "     1.000000", sprintf("%13f", 1.0) if Object.const_defined?(:Float)
 end
+
+assert('sprintf("%*") takes a width or precision only as an int') do
+  # The value was cut to int before it was checked, so 2**32 + 3 was read as
+  # 3. Computed rather than written out, as above, for MRB_INT32 builds.
+  shift = 32
+  big = begin
+    (1 << shift) + 3
+  rescue RangeError
+    nil
+  end
+  skip "no integer past 32 bits" unless big
+  # RangeError where the value is a big integer rather than an mrb_int
+  assert_raise(ArgumentError, RangeError) { sprintf("%*d", big, 7) }
+  assert_raise(ArgumentError, RangeError) { sprintf("%*d", -big, 7) }
+  assert_raise(ArgumentError, RangeError) { sprintf("%.*d", big, 7) }
+  assert_raise(ArgumentError, RangeError) { sprintf("%.*d", -big, 7) }
+  assert_raise(ArgumentError, RangeError) { sprintf("%.*s", big, "abcdef") }
+end
+
+assert('sprintf("%.*") ignores the smallest negative precision') do
+  # an ignored precision kept its value, and the ".." of a negative number
+  # took 3 from it
+  int_min = -(1 << 30) * 2
+  assert_equal "..f", sprintf("%.*x", int_min, -1)
+  assert_equal "..f", sprintf("%.*x", -1, -1)
+end
+
+assert('sprintf keeps the result it builds out of a callback\'s reach') do
+  # A %s argument's to_s could find the half-built result through ObjectSpace
+  # and replace its buffer with a smaller one, which the next write overran.
+  skip unless Object.const_defined?(:ObjectSpace)
+  other = "B" * 32
+  evil = Object.new
+  def evil.other=(o)
+    @other = o
+  end
+  def evil.to_s
+    o = @other
+    ObjectSpace.each_object(String) do |s|
+      s.replace(o) if s.empty? && !s.frozen? && !s.equal?(o)
+    end
+    "C" * 64
+  end
+  evil.other = other
+  assert_equal "A" * 40 + "C" * 64, sprintf("A" * 40 + "%s", evil)
+  assert_equal "B" * 32, other
+  assert_equal String, sprintf("%s", 1).class
+end

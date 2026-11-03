@@ -195,6 +195,57 @@ assert('IO#puts with an element that replaces the array') do
   assert_equal "x\n" + "0\n" * 63, File.read($mrbtest_io_wfname)
 end
 
+assert('IO#puts keeps a nested array its element drops') do
+  # The element's #to_s drops the inner array from the outer one and runs GC
+  # while puts is still walking the inner one, which nothing else holds.
+  elem = Class.new do
+    attr_accessor :outer
+    def to_s
+      @outer[0] = nil
+      GC.start
+      $io_puts_keep = Array.new(2000) { ["r"] * 4 }
+      "d"
+    end
+  end
+  e = elem.new
+  e.outer = [[e, "a", "b"] + ["c"] * 30]
+  io = IO.new(IO.sysopen($mrbtest_io_wfname, 'w'), 'w')
+  io.puts e.outer
+  io.close
+  $io_puts_keep = nil
+  assert_equal "d\na\nb\n" + "c\n" * 30, File.read($mrbtest_io_wfname)
+end
+
+assert('IO writers do not write to a descriptor #to_s closed') do
+  # #to_s closes the stream and opens another file, which is handed the number
+  # the close freed. The write has to find the stream closed, not land there.
+  elem = Class.new do
+    attr_reader :other
+    def initialize(io, path); @io = io; @path = path; end
+    def to_s
+      @io.close
+      @other = File.open(@path, "w")
+      "leak"
+    end
+  end
+  dir = MRubyIOTestUtil.mkdtemp("mruby-io-test.XXXXXX")
+  path = "#{dir}/other"
+  begin
+    [[:write, false], [:print, false], [:<<, false], [:putc, false],
+     [:puts, false], [:puts, true]].each do |m, nest|
+      io = IO.new(IO.sysopen($mrbtest_io_wfname, 'w'), 'w')
+      e = elem.new(io, path)
+      label = "IO##{m}#{nest ? ' with an array' : ''}"
+      assert_raise(IOError, label) { io.__send__(m, nest ? [e] : e) }
+      e.other.close
+      assert_equal "", File.read(path), label
+    end
+  ensure
+    File.delete(path) rescue nil
+    MRubyIOTestUtil.rmdir dir
+  end
+end
+
 assert('IO#read', '15.2.20.5.14') do
   IO.open(IO.sysopen($mrbtest_io_rfname)) do |io|
     assert_raise(ArgumentError) { io.read(-5) }
@@ -648,6 +699,29 @@ assert('IO.popen with in option') do
       assert_equal "", r.read
     end
     assert_raise(ArgumentError) { IO.popen("hello", "r", in: Object.new) }
+  rescue NotImplementedError => e
+    skip e.message
+  end
+end
+
+assert('IO.popen with a redirect descriptor past int') do
+  # 2**32 + 1 was cut to 1, and the command wrote to the standard output.
+  # Computed, not written out, so the file still compiles where mrb_int is
+  # 32 bits.
+  # A big integer is not an mrb_int either, and is no redirect action.
+  shift = 32
+  big = nil
+  wide = begin
+    big = (1 << shift) + 1  # RangeError where mrb_int is 32 bits and bigint is absent
+    [][big]                 # nil for an mrb_int index, RangeError for a big integer
+    true
+  rescue RangeError
+    false
+  end
+  skip "needs 64-bit mrb_int" unless wide
+  begin
+    assert_raise(RangeError) { IO.popen("#{$cmd}echo mruby-io", "r", out: big) { |i| i.read } }
+    assert_raise(RangeError) { IO.popen($cat, "r", in: big) { |i| i.read } }
   rescue NotImplementedError => e
     skip e.message
   end

@@ -3041,6 +3041,7 @@ mpz_mod_limb(mpz_ctx_t *ctx, mpz_t *r, mpz_t *x, mp_limb m)
 /* Forward declarations for Barrett reduction functions */
 static void mpz_barrett_mu(mpz_ctx_t *ctx, mpz_t *mu, mpz_t *m);
 static void mpz_barrett_reduce(mpz_ctx_t *ctx, mpz_t *r, mpz_t *x, mpz_t *m, mpz_t *mu);
+static size_t mpz_bits(const mpz_t *x);
 
 static void
 mpz_mod(mpz_ctx_t *ctx, mpz_t *r, mpz_t *x, mpz_t *y)
@@ -3060,10 +3061,12 @@ mpz_mod(mpz_ctx_t *ctx, mpz_t *r, mpz_t *x, mpz_t *y)
   }
 
   /* Barrett reduction for moderate-sized moduli (>= 4 limbs where setup is worthwhile).
-   * Barrett's precondition is x < 2^(2*bits(m)); inputs beyond ~2*m.sz limbs
-   * violate it and the algorithm silently truncates high limbs. Fall through
-   * to general division for those. */
-  if (y->sz >= 4 && y->sz <= 16 && x->sz >= y->sz + 2 && x->sz <= 2 * y->sz) {
+   * Barrett's precondition is x < 2^(2*bits(m)); inputs beyond it make the
+   * algorithm silently truncate high bits. It is counted in bits, not limbs:
+   * x->sz <= 2*y->sz still lets x run past 2*bits(m) when the top limb of y
+   * is sparsely filled. Fall through to general division for those. */
+  if (y->sz >= 4 && y->sz <= 16 && x->sz >= y->sz + 2 &&
+      mpz_bits(x) <= 2 * mpz_bits(y)) {
     /* Barrett reads its operands as signed, so it is handed their
        magnitudes, as the division below is: given a negative x it found
        x < m and answered x unreduced. The sign goes on afterwards. */
@@ -4952,22 +4955,28 @@ mpz_barrett_reduce(mpz_ctx_t *ctx, mpz_t *r, mpz_t *x, mpz_t *m, mpz_t *mu)
   /* Step 3: q3 = floor(q2 / 2^(k+1)) */
   mpz_div_2exp(ctx, &q3, &q2, k + 1);
 
-  /* Step 4: r1 = x mod 2^(k+1) */
-  mpz_mod_2exp(ctx, &r1, x, k + 1);
+  /* Steps 4-6 recover r = x - q3*m modulo a power of two.  q3 falls
+     short of the quotient by at most 2, so r < 3m.  The textbook takes
+     2^(k+1) for that power, which holds 3m only for a base above 3; in
+     base 2, m near 2^k puts r past 2^(k+1) and the top bit is lost.
+     2^(k+2) holds 3m < 3*2^k for any m. */
 
-  /* Step 5: r2 = (q3 * m) mod 2^(k+1) */
+  /* Step 4: r1 = x mod 2^(k+2) */
+  mpz_mod_2exp(ctx, &r1, x, k + 2);
+
+  /* Step 5: r2 = (q3 * m) mod 2^(k+2) */
   mpz_mul(ctx, &r2, &q3, m);
-  mpz_mod_2exp(ctx, &r2, &r2, k + 1);
+  mpz_mod_2exp(ctx, &r2, &r2, k + 2);
 
   /* Step 6: r = r1 - r2 */
   if (mpz_cmp(ctx, &r1, &r2) >= 0) {
     mpz_sub(ctx, r, &r1, &r2);
   }
   else {
-    /* r1 < r2, so add 2^(k+1) to r1 */
+    /* r1 < r2, so add 2^(k+2) to r1 */
     mpz_t power;
     mpz_init_set_int(ctx, &power, 1);
-    mpz_mul_2exp(ctx, &power, &power, k + 1);
+    mpz_mul_2exp(ctx, &power, &power, k + 2);
     mpz_add(ctx, &r1, &r1, &power);
     mpz_sub(ctx, r, &r1, &r2);
     mpz_clear(ctx, &power);

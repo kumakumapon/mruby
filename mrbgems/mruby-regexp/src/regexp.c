@@ -1695,6 +1695,12 @@ matchdata_init_copy(mrb_state *mrb, mrb_value self)
   if (mrb_type(self) != mrb_type(orig) || mrb_obj_class(mrb, self) != mrb_obj_class(mrb, orig)) {
     mrb_raise(mrb, E_TYPE_ERROR, "initialize_copy should take same class object");
   }
+  /* A method holding the struct across a callback, as MatchData#regexp does
+     around Regexp#initialize, would write into it after a copy freed it, so a
+     MatchData takes a match once, as a Regexp takes a pattern once. */
+  if (DATA_PTR(self)) {
+    mrb_raise(mrb, E_TYPE_ERROR, "already initialized MatchData");
+  }
   mrb_match_data *src = DATA_GET_PTR(mrb, orig, &matchdata_type, mrb_match_data);
   if (!src) {
     mrb_raise(mrb, E_TYPE_ERROR, "uninitialized MatchData");
@@ -1705,7 +1711,6 @@ matchdata_init_copy(mrb_state *mrb, mrb_value self)
   *md = *src;
   md->captures = (int*)(md + 1);
   memcpy(md->captures, src->captures, len);
-  if (DATA_PTR(self)) matchdata_free(mrb, DATA_PTR(self));
   DATA_PTR(self) = md;
   DATA_TYPE(self) = &matchdata_type;
   /* The instance variables are what keep the two values reachable. */
@@ -2298,6 +2303,10 @@ re_gsub_walk(mrb_state *mrb, mrb_value re, mrb_value str, mrb_bool literal,
   int cap_size = pat->num_captures * 2;
   int captures[RE_MAX_CAPTURES * 2];
   mrb_value result = mrb_str_new_capa(mrb, RSTRING_LEN(str));
+  /* The block, a Hash's default proc and a piece's to_s run Ruby, which must
+     not reach the result under construction; the class is set back on
+     return. */
+  mrb_str_ptr(result)->c = NULL; /* hide from ObjectSpace.each_object */
   /* The match the block was given last, and the offset it was found from:
      what the closing search below starts from, or stands in for. */
   mrb_value last_md = mrb_nil_value();
@@ -2379,6 +2388,7 @@ re_gsub_walk(mrb_state *mrb, mrb_value re, mrb_value str, mrb_bool literal,
        which publishes what it finds or clears the globals for a miss. */
     exec_match(mrb, re, str, last, literal, literal);
   }
+  mrb_str_ptr(result)->c = mrb->string_class;
   return result;
 }
 
@@ -3530,6 +3540,9 @@ str_start_with_p(mrb_state *mrb, mrb_value self)
     return mrb_funcall_argv(mrb, self, MRB_SYM_Q(__start_with), argc, argv);
   }
   mrb_value args = mrb_ary_new_from_values(mrb, argc, argv);
+  /* The loop is bounded by argc, so the `__start_with?` it calls must not
+     reach the copy through ObjectSpace and shorten it. */
+  mrb_ary_ptr(args)->c = NULL; /* hide from ObjectSpace.each_object */
   for (mrb_int i = 0; i < argc; i++) {
     mrb_value arg = RARRAY_PTR(args)[i];
     if (regexp_arg_p(mrb, arg)) {

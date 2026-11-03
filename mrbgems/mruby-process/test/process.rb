@@ -510,3 +510,15 @@ assert('$? after IO.popen') do
   assert_equal pid, $?.pid
   assert_true $?.success?
 end
+
+%w[uid euid gid egid].each do |name|
+  assert("Process.#{name}") do
+    id = Process.__send__(name)
+    if ProcessTestUtil.windows?
+      assert_equal 0, id   # as CRuby reports it
+    else
+      assert_true Integer === id
+      assert_true id >= 0
+    end
+  end
+end
