@@ -22,6 +22,7 @@
    reports a child's exit. */
 #if defined(_WIN32)
   #include <winsock.h>    /* getsockopt(), to tell a socket from a descriptor */
+  #include <io.h>         /* _setmode() */
   #include <stdlib.h>
   #define WEXITSTATUS(x) (x)
 
@@ -56,6 +57,8 @@ struct mrb_data_type mrb_io_type = { "IO", io_free };
 
 static int io_modestr_to_flags(mrb_state *mrb, const char *modestr);
 static int io_mode_to_flags(mrb_state *mrb, mrb_value mode);
+static int io_fill_buf_comp(mrb_state *mrb, struct mrb_io *fptr);
+static void io_buf_shift(struct mrb_io_buf *buf, mrb_int n);
 static void fptr_finalize(mrb_state *mrb, struct mrb_io *fptr, int quiet);
 
 /* Every method that touches the stream starts here; only the ones that give a
@@ -152,13 +155,107 @@ io_modestr_to_flags(mrb_state *mrb, const char *mode)
         flags = (flags & ~OPEN_ACCESS_MODE_FLAGS) | O_RDWR;
         break;
       case ':':
-        /* XXX: PASSTHROUGH*/
+        /* the encoding follows ("r:UTF-8"); io_mode_binary_p() reads it */
+        return flags;
       default:
         mode_error(mrb, mode);
     }
   }
 
   return flags;
+}
+
+/* whether `p` (`len` bytes) spells `name`, letter case aside */
+static mrb_bool
+io_enc_name_p(const char *p, mrb_int len, const char *name)
+{
+  mrb_int i;
+
+  for (i = 0; i < len && name[i]; i++) {
+    if (TOLOWER(p[i]) != TOLOWER(name[i])) return FALSE;
+  }
+  return i == len && name[i] == '\0';
+}
+
+/* An encoding, as a mode names it after its ':' ("r:UTF-8",
+   "rb:BOM|UTF-8:UTF-8") or the encoding: and external_encoding: options do.
+   mruby reads UTF-8 and binary only: ASCII-8BIT and BINARY make the stream
+   binary, and "BOM|" has a UTF-8 byte order mark at the start skipped. Any
+   other name reads as UTF-8; CRuby too ignores a name it does not know. The
+   part after a second ':', the internal encoding, is mruby's own anyway.
+   `*named` is set, since a named encoding decides what a read answers. */
+static void
+io_enc_parse(const char *p, mrb_int len, mrb_bool *named, mrb_bool *binary, mrb_bool *bom)
+{
+  const char *colon = (const char*)memchr(p, ':', len);
+  if (colon) len = colon - p;
+  if (len >= 4 && io_enc_name_p(p, 4, "BOM|")) {
+    *bom = TRUE;
+    p += 4;
+    len -= 4;
+  }
+  if (len == 0) return;
+  *named = TRUE;
+  *binary = io_enc_name_p(p, len, "BINARY") || io_enc_name_p(p, len, "ASCII-8BIT");
+}
+
+/* Does the stream read binary strings? The mode ("rb", "wb+", ... or
+   File::BINARY) or the binmode: option says so, unless an encoding is named
+   ("r:BINARY", "rb:UTF-8", or the encoding: or external_encoding: option),
+   which decides, as in CRuby. `*fd_binary` tells whether the descriptor
+   itself is put in binary mode (no newline conversion), which "b" and a
+   binary encoding do, and `*bom` whether a byte order mark is skipped. */
+static mrb_bool
+io_mode_binary_p(mrb_state *mrb, mrb_value mode, mrb_value opt, mrb_bool *fd_binary, mrb_bool *bom)
+{
+  mrb_bool binary = FALSE, named = FALSE, enc_binary = FALSE;
+
+  *bom = FALSE;
+  if (mrb_string_p(mode)) {
+    const char *p = RSTRING_PTR(mode);
+    mrb_int len = RSTRING_LEN(mode);
+    const char *colon = (const char*)memchr(p, ':', len);
+    mrb_int flen = colon ? colon - p : len;
+
+    binary = memchr(p, 'b', flen) != NULL;
+    if (colon) io_enc_parse(colon + 1, len - flen - 1, &named, &enc_binary, bom);
+  }
+  else if (mrb_integer_p(mode)) {
+    binary = (mrb_integer(mode) & MRB_O_BINARY) != 0;
+  }
+  if (!mrb_nil_p(opt)) {
+    static const mrb_sym keys[] = { MRB_SYM(encoding), MRB_SYM(external_encoding) };
+    mrb_value v = mrb_hash_get(mrb, opt, mrb_symbol_value(MRB_SYM(binmode)));
+    if (mrb_test(v)) binary = TRUE;
+    for (int i = 0; i < 2; i++) {
+      v = mrb_hash_get(mrb, opt, mrb_symbol_value(keys[i]));
+      if (mrb_string_p(v)) io_enc_parse(RSTRING_PTR(v), RSTRING_LEN(v), &named, &enc_binary, bom);
+    }
+  }
+  *fd_binary = binary || enc_binary;
+  return named ? enc_binary : binary;
+}
+
+/* On Windows the CRT turns CRLF into LF on a descriptor left in text mode,
+   which is what a mode without "b" leaves it in: binary mode is the
+   descriptor's to keep, not only a flag of ours. */
+static void
+io_fd_binmode(struct mrb_io *fptr)
+{
+#ifdef _WIN32
+  /* a Winsock handle is no CRT descriptor, and IO#initialize runs before
+     the socket says it is one */
+  DWORD err;
+  int len = sizeof(err);
+  if (fptr->is_socket ||
+      getsockopt(fptr->fd, SOL_SOCKET, SO_ERROR, (char*)&err, &len) == 0) {
+    return;
+  }
+  if (fptr->fd >= 0) _setmode(fptr->fd, _O_BINARY);
+  if (fptr->fd2 >= 0) _setmode(fptr->fd2, _O_BINARY);
+#else
+  (void)fptr;
+#endif
 }
 
 static int
@@ -483,6 +580,7 @@ io_init_copy(mrb_state *mrb, mrb_value copy)
   fptr_copy->writable = fptr_orig->writable;
   fptr_copy->sync = fptr_orig->sync;
   fptr_copy->is_socket = fptr_orig->is_socket;
+  fptr_copy->binmode = fptr_orig->binmode;
 
   io_init_buf(mrb, fptr_copy);
 
@@ -582,6 +680,26 @@ check_file_descriptor(mrb_state *mrb, mrb_int fd)
   if (errno == EBADF) badfd_error(mrb);
 }
 
+/* "BOM|UTF-8": a UTF-8 byte order mark at the start is no text, and is
+   skipped as the stream opens, as CRuby does. A read may hand over less than
+   the whole mark, as a pipe's may, so reading goes on while what is there
+   could still be one. */
+static mrb_value
+io_skip_bom(mrb_state *mrb, void *p)
+{
+  static const char bom[] = "\xEF\xBB\xBF";
+  struct mrb_io *fptr = (struct mrb_io*)p;
+  struct mrb_io_buf *buf = fptr->buf;
+
+  while (buf->len < 3 && memcmp(buf->mem + buf->start, bom, buf->len) == 0) {
+    if (io_fill_buf_comp(mrb, fptr) == 0) break;  /* the end, or no room */
+  }
+  if (buf->len >= 3 && memcmp(buf->mem + buf->start, bom, 3) == 0) {
+    io_buf_shift(buf, 3);
+  }
+  return mrb_nil_value();
+}
+
 static mrb_value
 io_init(mrb_state *mrb, mrb_value io)
 {
@@ -593,6 +711,14 @@ io_init(mrb_state *mrb, mrb_value io)
     mrb_warn(mrb, "File.new() does not take block; use File.open() instead");
   }
   mrb_get_args(mrb, "i|oH", &fd, &mode, &opt);
+  if (mrb_hash_p(mode) && mrb_nil_p(opt)) {
+    /* IO.new(fd, autoclose: false): the keywords without a mode */
+    opt = mode;
+    mode = mrb_nil_value();
+  }
+  if (mrb_nil_p(mode) && !mrb_nil_p(opt)) {
+    mode = mrb_hash_get(mrb, opt, mrb_symbol_value(MRB_SYM(mode)));
+  }
   switch (fd) {
     case 0: /* STDIN_FILENO */
     case 1: /* STDOUT_FILENO */
@@ -603,6 +729,14 @@ io_init(mrb_state *mrb, mrb_value io)
       break;
   }
   int flags = io_mode_to_flags(mrb, mode);
+  /* the keyword options: autoclose: false keeps the descriptor open
+   * after close and binmode: true sets binary mode; the others (path:,
+   * ...) are accepted and left to the caller */
+  mrb_bool autoclose = TRUE;
+  if (!mrb_nil_p(opt)) {
+    mrb_value v = mrb_hash_get(mrb, opt, mrb_symbol_value(MRB_SYM(autoclose)));
+    if (!mrb_nil_p(v)) autoclose = mrb_test(v);
+  }
 
   struct mrb_io *fptr = (struct mrb_io*)DATA_PTR(io);
   if (fptr != NULL) {
@@ -617,7 +751,23 @@ io_init(mrb_state *mrb, mrb_value io)
   fptr->fd = (int)fd;
   fptr->readable = OPEN_READABLE_P(flags);
   fptr->writable = OPEN_WRITABLE_P(flags);
+  fptr->close_fd = autoclose;
+  fptr->close_fd2 = autoclose;
+  mrb_bool fd_binary, bom;
+  fptr->binmode = io_mode_binary_p(mrb, mode, opt, &fd_binary, &bom);
+  if (fd_binary) io_fd_binmode(fptr);
   io_init_buf(mrb, fptr);
+  if (bom && fptr->readable) {
+    mrb_bool error;
+    mrb_value exc = mrb_protect_error(mrb, io_skip_bom, fptr, &error);
+    if (error) {
+      /* the stream did not open: the descriptor stays the caller's to
+         close, as it is when IO.new raises before taking it */
+      fptr->fd = -1;
+      fptr->fd2 = -1;
+      mrb_exc_raise(mrb, exc);
+    }
+  }
   return io;
 }
 
@@ -789,9 +939,12 @@ io_s_sysopen(mrb_state *mrb, mrb_value klass)
 {
   mrb_value path = mrb_nil_value();
   mrb_value mode = mrb_nil_value();
-  mrb_int perm = -1;
+  mrb_value perm_v = mrb_nil_value();
 
-  mrb_get_args(mrb, "S|oi", &path, &mode, &perm);
+  /* a nil permission is the default one, as an omitted one is */
+  mrb_get_args(mrb, "o|oo", &path, &mode, &perm_v);
+  path = mrb_io_path(mrb, path);
+  mrb_int perm = mrb_nil_p(perm_v) ? -1 : mrb_as_int(mrb, perm_v);
   if (perm < 0) {
     perm = 0666;
   }
@@ -806,6 +959,32 @@ static void
 eof_error(mrb_state *mrb)
 {
   mrb_raise(mrb, E_EOF_ERROR, "end of file reached");
+}
+
+/* What a read hands back is binary (ASCII-8BIT in CRuby) when it was read
+   by its length in bytes, as #read(length), #sysread and #pread read, or
+   from a stream in binary mode; otherwise it keeps the default encoding. */
+static mrb_value
+io_str_binary(mrb_value str)
+{
+  if (mrb_string_p(str)) {
+    RSTR_ENCODING_SET(mrb_str_ptr(str), MRB_STR_ENCODING_BINARY);
+  }
+  return str;
+}
+
+static mrb_value
+io_str_read(struct mrb_io *fptr, mrb_value str)
+{
+  return fptr->binmode ? io_str_binary(str) : str;
+}
+
+/* A read by length is binary, but a buffer the caller hands in keeps its
+   own encoding, as in CRuby. */
+static mrb_value
+io_str_bytes(mrb_value str, mrb_bool outbuf_given)
+{
+  return outbuf_given ? str : io_str_binary(str);
 }
 
 /* The unbuffered readers (#sysread, #pread) hand the descriptor a string of
@@ -859,11 +1038,12 @@ io_sysread(mrb_state *mrb, mrb_value io)
 
   mrb_get_args(mrb, "i|S", &maxlen, &buf);
 
+  mrb_bool given = !mrb_nil_p(buf);
   buf = io_sysread_buf(mrb, buf, maxlen);
-  if (maxlen == 0) return buf;
+  if (maxlen == 0) return io_str_binary(buf);
   struct mrb_io *fptr = io_get_read_fptr(mrb, io);
   mrb_int n = mrb_hal_io_read(mrb, fptr->fd, RSTRING_PTR(buf), (size_t)maxlen);
-  return io_sysread_done(mrb, fptr, buf, n);
+  return io_str_bytes(io_sysread_done(mrb, fptr, buf, n), given);
 }
 
 static mrb_value
@@ -1789,6 +1969,40 @@ io_sync(mrb_state *mrb, mrb_value io)
   return mrb_bool_value(fptr->sync);
 }
 
+/*
+ * call-seq:
+ *   ios.binmode -> ios
+ *
+ * Puts the stream into binary mode and returns it.  Strings are bytes,
+ * so what changes is that a platform translating line endings in text
+ * mode (Windows) stops doing so.
+ *
+ *   f = File.new("testfile")
+ *   f.binmode.binmode?   #=> true
+ */
+static mrb_value
+io_binmode(mrb_state *mrb, mrb_value io)
+{
+  struct mrb_io *fptr = io_get_open_fptr(mrb, io);
+  fptr->binmode = 1;
+  io_fd_binmode(fptr);
+  return io;
+}
+
+/*
+ * call-seq:
+ *   ios.binmode? -> true or false
+ *
+ * Returns whether the stream is in binary mode: opened with a "b" mode,
+ * File::BINARY or binmode: true, or put into it by #binmode.
+ */
+static mrb_value
+io_binmode_p(mrb_state *mrb, mrb_value io)
+{
+  struct mrb_io *fptr = io_get_open_fptr(mrb, io);
+  return mrb_bool_value(fptr->binmode);
+}
+
 #ifndef MRB_USE_IO_PREAD_PWRITE
 # define io_pread   mrb_notimplement_m
 # define io_pwrite  mrb_notimplement_m
@@ -1814,11 +2028,12 @@ io_pread(mrb_state *mrb, mrb_value io)
   mrb_get_args(mrb, "io|S!", &maxlen, &off, &buf);
 
   off_t offset = (off_t)mrb_as_int(mrb, off);
+  mrb_bool given = !mrb_nil_p(buf);
   buf = io_sysread_buf(mrb, buf, maxlen);
-  if (maxlen == 0) return buf;
+  if (maxlen == 0) return io_str_binary(buf);
   struct mrb_io *fptr = io_get_read_fptr(mrb, io);
   mrb_int n = (mrb_int)pread(fptr->fd, RSTRING_PTR(buf), (size_t)maxlen, offset);
-  return io_sysread_done(mrb, fptr, buf, n);
+  return io_str_bytes(io_sysread_done(mrb, fptr, buf, n), given);
 }
 
 /*
@@ -1915,6 +2130,9 @@ io_ungetbyte(mrb_state *mrb, mrb_value io)
   mrb_value c = mrb_get_arg1(mrb);
   unsigned char byte_val;
 
+  if (mrb_nil_p(c)) {
+    return mrb_nil_value(); /* nil pushes nothing back, as in CRuby */
+  }
   if (mrb_string_p(c)) {
     if (RSTRING_LEN(c) == 0) {
       return mrb_nil_value(); /* Empty string, do nothing */
@@ -1922,7 +2140,7 @@ io_ungetbyte(mrb_state *mrb, mrb_value io)
     byte_val = (unsigned char)RSTRING_PTR(c)[0];
   }
   else {
-    mrb_int val = mrb_integer(c);
+    mrb_int val = mrb_as_int(mrb, c);
     byte_val = (unsigned char)(val & 0xff);
   }
 
@@ -2057,6 +2275,7 @@ io_read(mrb_state *mrb, mrb_value io)
   struct mrb_io *fptr = io_get_read_fptr(mrb, io);
 
   mrb_get_args(mrb, "|o?S", &len, &length_given, &outbuf);
+  mrb_bool given = !mrb_nil_p(outbuf);
   if (length_given) {
     if (mrb_nil_p(len)) {
       length_given = FALSE;
@@ -2067,14 +2286,14 @@ io_read(mrb_state *mrb, mrb_value io)
         mrb_raisef(mrb, E_ARGUMENT_ERROR, "negative length %i given", length);
       }
       if (length == 0) {
-        return io_reset_outbuf(mrb, outbuf, 0);
+        return io_str_bytes(io_reset_outbuf(mrb, outbuf, 0), given);
       }
     }
   }
 
   outbuf = io_reset_outbuf(mrb, outbuf, MRB_IO_BUF_SIZE);
   if (!length_given) {          /* read as much as possible */
-    return io_read_all(mrb, fptr, outbuf);
+    return io_str_read(fptr, io_read_all(mrb, fptr, outbuf));
   }
 
   struct mrb_io_buf *buf = fptr->buf;
@@ -2084,7 +2303,7 @@ io_read(mrb_state *mrb, mrb_value io)
     if (fptr->eof || length == 0) {
       if (RSTRING_LEN(outbuf) == 0)
         return mrb_nil_value();
-      return outbuf;
+      return io_str_bytes(outbuf, given);
     }
     if (buf->len < length) {
       length -= buf->len;
@@ -2092,7 +2311,7 @@ io_read(mrb_state *mrb, mrb_value io)
     }
     else {
       io_buf_cat(mrb, outbuf, buf, length);
-      return outbuf;
+      return io_str_bytes(outbuf, given);
     }
   }
 }
@@ -2115,7 +2334,7 @@ io_find_index(struct mrb_io *fptr, const char *rs, mrb_int rslen)
 }
 
 static mrb_value
-io_gets(mrb_state *mrb, mrb_value io)
+io_gets_str(mrb_state *mrb, mrb_value io)
 {
   mrb_value rs = mrb_nil_value();
   mrb_bool rs_given = FALSE;    /* newline break */
@@ -2128,16 +2347,10 @@ io_gets(mrb_state *mrb, mrb_value io)
 
   if (limit_given == FALSE) {
     if (rs_given) {
-      if (mrb_nil_p(rs)) {
-        rs_given = FALSE;
-      }
-      else if (mrb_integer_p(rs)) {
-        limit = mrb_integer(rs);
+      if (!mrb_nil_p(rs) && !mrb_string_p(rs)) {
+        limit = mrb_as_int(mrb, rs);
         limit_given = TRUE;
         rs = mrb_nil_value();
-      }
-      else if (!mrb_string_p(rs)) {
-        mrb_ensure_int_type(mrb, rs);
       }
     }
   }
@@ -2158,12 +2371,12 @@ io_gets(mrb_state *mrb, mrb_value io)
   }
 
   /* from now on rs_given==FALSE means no RS */
+  io_fill_buf(mrb, fptr);
+  if (fptr->eof) return mrb_nil_value();
+
   if (mrb_nil_p(rs) && !limit_given) {
     return io_read_all(mrb, fptr, mrb_str_new_capa(mrb, MRB_IO_BUF_SIZE));
   }
-
-  io_fill_buf(mrb, fptr);
-  if (fptr->eof) return mrb_nil_value();
 
   mrb_value outbuf;
   if (limit_given) {
@@ -2222,6 +2435,13 @@ io_gets(mrb_state *mrb, mrb_value io)
 }
 
 static mrb_value
+io_gets(mrb_state *mrb, mrb_value io)
+{
+  mrb_value str = io_gets_str(mrb, io);
+  return io_str_read(io_get_read_fptr(mrb, io), str);
+}
+
+static mrb_value
 io_readline(mrb_state *mrb, mrb_value io)
 {
   mrb_value result = io_gets(mrb, io);
@@ -2254,7 +2474,7 @@ io_getc(mrb_state *mrb, mrb_value io)
   if (fptr->eof) return mrb_nil_value();
 #ifdef MRB_UTF8_STRING
   const char *p = &buf->mem[buf->start];
-  if ((*p) & 0x80) {
+  if (!fptr->binmode && ((*p) & 0x80)) {   /* binary mode reads bytes */
     len = mrb_utf8len(p, p+buf->len);
     if (len == 1 && buf->len < 4) { /* partial UTF-8 */
       io_fill_buf_comp(mrb, fptr);
@@ -2265,7 +2485,7 @@ io_getc(mrb_state *mrb, mrb_value io)
 #endif
   mrb_value str = mrb_str_new(mrb, buf->mem+buf->start, len);
   io_buf_shift(buf, len);
-  return str;
+  return io_str_read(fptr, str);
 }
 
 static mrb_value
@@ -2398,6 +2618,8 @@ static const mrb_mt_entry io_rom_entries[] = {
   MRB_MT_ENTRY(io_readchar,          MRB_SYM(readchar),      MRB_ARGS_NONE()),  /* 15.2.20.5.15 */
   MRB_MT_ENTRY(io_readline,          MRB_SYM(readline), MRB_ARGS_OPT(2)),  /* 15.2.20.5.16 */
   MRB_MT_ENTRY(io_readlines,         MRB_SYM(readlines), MRB_ARGS_OPT(2)),  /* 15.2.20.5.17 */
+  MRB_MT_ENTRY(io_binmode,           MRB_SYM(binmode),       MRB_ARGS_NONE()),
+  MRB_MT_ENTRY(io_binmode_p,         MRB_SYM_Q(binmode),     MRB_ARGS_NONE()),
   MRB_MT_ENTRY(io_sync,              MRB_SYM(sync),          MRB_ARGS_NONE()),  /* 15.2.20.5.18 */
   MRB_MT_ENTRY(io_set_sync,          MRB_SYM_E(sync), MRB_ARGS_REQ(1)),  /* 15.2.20.5.19 */
   MRB_MT_ENTRY(io_sysread,           MRB_SYM(sysread), MRB_ARGS_ARG(1,1)),

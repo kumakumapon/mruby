@@ -2107,6 +2107,8 @@ false_always(mrc_node *tree)
   }
 }
 
+static void gen_anon_splat(mrc_codegen_scope *s, mrc_sym sym);
+
 static void
 gen_retval(mrc_codegen_scope *s, mrc_node *tree)
 {
@@ -2119,7 +2121,7 @@ gen_retval(mrc_codegen_scope *s, mrc_node *tree)
       } else {
         /* anonymous splat: load local variable '*' */
         pm_constant_id_t astr = MRC_OPSYM_2(mul);
-        gen_lvar(s, astr, 0);
+        gen_anon_splat(s, astr);
       }
       pop();
       genop_1(s, OP_ARYSPLAT, cursp());
@@ -2172,6 +2174,16 @@ gen_forward_arg(mrc_codegen_scope *s, mrc_sym sym, int val)
   else {
     gen_getupvar(s, cursp(), sym);
   }
+}
+
+/* Push the anonymous `*` or `**` parameter. Inside a block it is a variable
+   of the method around it, which a load from the block's own registers
+   would miss (register 0, self, is what it found). */
+static void
+gen_anon_splat(mrc_codegen_scope *s, mrc_sym sym)
+{
+  gen_forward_arg(s, sym, 1);
+  push();
 }
 
 /* The first `upto` of the arguments, which is all of them for gen_values()
@@ -2235,7 +2247,7 @@ gen_values_upto(mrc_codegen_scope *s, mrc_node *tree, int val, int limit, size_t
       } else {
         /* anonymous splat: load local variable '*' */
         pm_constant_id_t astr = MRC_OPSYM_2(mul);
-        gen_lvar(s, astr, 0);
+        gen_anon_splat(s, astr);
       }
       pop(); pop();
       genop_1(s, OP_ARYCAT, cursp());
@@ -2575,7 +2587,7 @@ gen_hash(mrc_codegen_scope *s, mrc_node *tree, int val, int limit)
       } else if (val) {
         /* anonymous keyword splat: load local variable '**' */
         pm_constant_id_t dastr = MRC_OPSYM_2(pow);
-        gen_lvar(s, dastr, 0);
+        gen_anon_splat(s, dastr);
       }
       if (val && (len > 0 || update)) {
         pop(); pop();
@@ -2606,12 +2618,10 @@ gen_hash(mrc_codegen_scope *s, mrc_node *tree, int val, int limit)
     }
     first = FALSE;
   }
-  if (val && len > limit) {
-    pop_n(len*2);
-    genop_2(s, OP_HASH, cursp(), len);
-    push();
-    return -1;
-  }
+  /* Once a `**` or a flush has started the hash, the pairs left over are
+     added to it whatever their count, as gen_values_upto() tests `first`
+     before its limit: a hash of their own would sit a register above the
+     one the caller reads. */
   if (update) {
     if (val && len > 0) {
       pop_n(len*2+1);
@@ -2619,6 +2629,12 @@ gen_hash(mrc_codegen_scope *s, mrc_node *tree, int val, int limit)
       push();
     }
     return -1;                  /* variable length */
+  }
+  if (val && len > limit) {
+    pop_n(len*2);
+    genop_2(s, OP_HASH, cursp(), len);
+    push();
+    return -1;
   }
   return len;
 }
@@ -4115,6 +4131,9 @@ lambda_body(mrc_codegen_scope *s, mrc_node *tree, mrc_node *body, pm_constant_id
       if (nint(parameters->requireds.nodes[i]) == PM_MULTI_TARGET_NODE) {
         CAST3(multi_target, parameters->requireds.nodes[i], m);
         for (size_t j = 0; j < m->lefts.size; j++) {
+          /* a nested pattern or a splat has no name of its own; the names
+             inside it come in with Prism's locals below */
+          if (nint(m->lefts.nodes[j]) != PM_REQUIRED_PARAMETER_NODE) continue;
           mrc_constant_id_list_append(s, lv, ((pm_required_parameter_node_t *)m->lefts.nodes[j])->name);
         }
       }
@@ -4123,6 +4142,9 @@ lambda_body(mrc_codegen_scope *s, mrc_node *tree, mrc_node *body, pm_constant_id
       if (nint(parameters->posts.nodes[i]) == PM_MULTI_TARGET_NODE) {
         CAST3(multi_target, parameters->posts.nodes[i], m);
         for (size_t j = 0; j < m->lefts.size; j++) {
+          /* a nested pattern or a splat has no name of its own; the names
+             inside it come in with Prism's locals below */
+          if (nint(m->lefts.nodes[j]) != PM_REQUIRED_PARAMETER_NODE) continue;
           mrc_constant_id_list_append(s, lv, ((pm_required_parameter_node_t *)m->lefts.nodes[j])->name);
         }
       }
@@ -4288,6 +4310,11 @@ lambda_body(mrc_codegen_scope *s, mrc_node *tree, mrc_node *body, pm_constant_id
     }
   }
 
+  if (blk) {
+    /* `redo` restarts the body, not OP_ENTER: entering twice would take the
+       already rearranged registers for the arguments again */
+    s->loop->pc1 = new_label(s);
+  }
   codegen(s, body, VAL);
   pop();
   if (s->pc > 0) {
@@ -5863,7 +5890,7 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       } else if (val) {
         /* anonymous splat: load local variable '*' */
         pm_constant_id_t astr = MRC_OPSYM_2(mul);
-        gen_lvar(s, astr, 0);
+        gen_anon_splat(s, astr);
       }
       break;
     }
@@ -6539,11 +6566,36 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
     }
     case PM_MATCH_WRITE_NODE:
     {
-      /* `regexp =~ string` whose regexp has named captures. mruby does not
-         bind the named captures to local variables (the bison compiler does
-         not either), so just emit the underlying =~ call and run the match. */
+      /* `/(?<name>..)/ =~ string`: each name is a local, bound to
+         `$~[:name]` when the match leaves a `$~` and to nil when it does
+         not, as CRuby decides it: on `$~`, not on what `=~` answers. */
       CAST(match_write);
-      codegen(s, (mrc_node *)cast->call, val);
+      codegen(s, (mrc_node *)cast->call, VAL);
+      int md = cursp();
+      genop_2(s, OP_GETGV, md, new_sym(s, MRC_SYM_2(last_match)));
+      push();
+      uint32_t nomatch = genjmp2_0(s, OP_JMPNIL, md, VAL);
+      for (size_t i = 0; i < cast->targets.size; i++) {
+        pm_local_variable_target_node_t *var = (pm_local_variable_target_node_t *)cast->targets.nodes[i];
+        genop_2(s, OP_MOVE, cursp(), md);
+        push();
+        genop_2(s, OP_LOADSYM, cursp(), new_sym(s, var->name));
+        push();
+        push(); pop();          /* space for a block */
+        pop_n(2);
+        genop_3(s, OP_SEND, cursp(), new_sym(s, MRC_OPSYM_2(aref)), 1);
+        gen_pattern_bind(s, var, cursp());
+      }
+      uint32_t done = genjmp(s, OP_JMP, JMPLINK_START);
+      dispatch(s, nomatch);
+      for (size_t i = 0; i < cast->targets.size; i++) {
+        pm_local_variable_target_node_t *var = (pm_local_variable_target_node_t *)cast->targets.nodes[i];
+        genop_1(s, OP_LOADNIL, cursp());
+        gen_pattern_bind(s, var, cursp());
+      }
+      dispatch(s, done);
+      pop();                    /* $~ */
+      if (!val) pop();
       break;
     }
     case PM_MATCH_PREDICATE_NODE:
@@ -6848,10 +6900,21 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       CAST(super);
       struct mscope m;
       int n = 0, nk = 0, st = 0;
+      int sp = cursp();
 
       search_mscope(s, &m);
       push();
       CAST3(arguments, cast->arguments, arguments);
+      if (arguments && (arguments->base.flags & PM_ARGUMENTS_NODE_FLAGS_CONTAINS_FORWARDING)) {
+        /* `...` leaves the array, the hash and the block in place, as in
+           gen_call() */
+        gen_values(s, (mrc_node *)arguments, VAL, 14);
+        push(); push(); pop(); pop();
+        s->sp = sp;
+        genop_2(s, OP_SUPER, cursp(), 0xFF);
+        if (val) push();
+        break;
+      }
       if (arguments) {
         st = n = gen_values(s, (mrc_node *)arguments, VAL, 14);
         if (n < 0) {

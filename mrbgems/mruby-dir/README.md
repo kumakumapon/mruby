@@ -2,13 +2,16 @@
 
 Dir class for mruby. Supported methods are:
 
+`.[]`
 `.chdir`
 `.chroot`
 `.delete`
+`.each_child`
 `.entries`
 `.exist?`
 `.foreach`
 `.getwd`
+`.glob`
 `.mkdir`
 `.open`
 `#close`
@@ -17,6 +20,8 @@ Dir class for mruby. Supported methods are:
 `#rewind`
 `#seek`
 `#tell`
+
+`Dir.glob` matches with `File.fnmatch`, so mruby-dir depends on mruby-io.
 
 ## What the port declares
 

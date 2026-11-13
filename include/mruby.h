@@ -388,6 +388,7 @@ struct mrb_state {
   struct mrb_context *c;
   struct mrb_context *root_c;
   struct iv_tbl *globals;                 /* global variable table */
+  struct kh_giv *giv;                     /* instance variables of objects without an iv slot (variable.c) */
 
   struct RObject *exc;                    /* exception */
 
@@ -416,6 +417,11 @@ struct mrb_state {
      mrb_ci_svar() are not made: a build with a gem that registers a virtual
      global still pays nothing until a program actually writes through it. */
   mrb_bool svar_used;
+
+  /* Whether Module#autoload has been called in this state.  Until it has,
+     no constant can be a pending autoload, so a constant lookup takes what
+     it finds without asking. */
+  mrb_bool autoload_used;
 
 #ifdef MRB_USE_REFINEMENTS
   struct RClass *refinement_class;

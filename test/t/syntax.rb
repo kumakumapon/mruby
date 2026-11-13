@@ -415,6 +415,17 @@ assert('redo', '11.5.2.4.5') do
     end
   end
   assert_equal [1, 2, 3, 4, 1, 2, 3, 4, 1, 4], a
+
+  # redo restarts the block body, so the arguments are taken only once and
+  # keep the values the body gave them
+  n = 0
+  r = Proc.new { |x, (z, w), o = 5, *rest, y, k: 1|
+    x += 10; o += 1; k += 1; z += 1
+    n += 1
+    redo if n < 3
+    [x, rest, y, z, w, o, k]
+  }.call(1, [5, 6], 7, 2, 3, 4)
+  assert_equal [31, [2, 3], 4, 8, 6, 10, 4], r
 end
 
 assert('Abbreviated variable assignment', '11.4.2.3.2') do
@@ -3243,4 +3254,41 @@ assert('case/in - a pattern in parentheses') do
   assert_equal :y, (case 3; in (1) | (2) then :n; in ((3)) then :y end)
   assert_equal :y, (case({a: 1}); in ({a: Integer}) then :y end)
   assert_equal :else, (case 5; in (1) then :n else :else end)
+end
+
+assert('anonymous * and ** passed on from inside a block') do
+  def anon_run; yield; end
+  def anon_yield_rest(*) = anon_run { yield(*) }
+  def anon_yield_kw(**) = anon_run { yield(**) }
+  def anon_yield_both(*, **) = anon_run { yield(*, **) }
+  def anon_nested(*, **) = anon_run { anon_run { yield(*, **) } }
+  def anon_call(*, **, &b) = anon_run { b.call(*, **) }
+  def anon_return(*) = anon_run { return [*] }
+  assert_equal [1, 2], anon_yield_rest(1, 2) { |*x| x }
+  assert_equal({k: 1}, anon_yield_kw(k: 1) { |**x| x })
+  assert_equal [[1], {k: 2}], anon_yield_both(1, k: 2) { |*x, **y| [x, y] }
+  assert_equal [[1], {k: 2}], anon_nested(1, k: 2) { |*x, **y| [x, y] }
+  assert_equal [[1], {k: 2}], anon_call(1, k: 2) { |*x, **y| [x, y] }
+  assert_equal [3, 4], anon_return(3, 4)
+end
+
+assert('super(...)') do
+  base = Class.new do
+    def f(*a, **k, &b) = [a, k, b ? b.call : nil]
+    def anon_run; yield; end
+  end
+  c = Class.new(base) { def f(...) = super(...) }
+  assert_equal [[1, 2], {k: 3}, :b], c.new.f(1, 2, k: 3) { :b }
+  assert_equal [[], {}, nil], c.new.f
+  c = Class.new(base) { def f(x, ...) = super(x, 0, ...) }
+  assert_equal [[1, 0, 2], {k: 3}, :b], c.new.f(1, 2, k: 3) { :b }
+  c = Class.new(base) { def f(...) = anon_run { super(...) } }
+  assert_equal [[1], {k: 3}, :b], c.new.f(1, k: 3) { :b }
+  c = Class.new(base) do
+    def f(...)
+      super(...)                # the value is not used
+      [:kept, super(...)]
+    end
+  end
+  assert_equal [:kept, [[1], {}, nil]], c.new.f(1)
 end

@@ -321,6 +321,104 @@ assert("exception raised from C after blocking past the timeslice is rescuable")
   assert_equal "caught raised after blocking", result
 end
 
+# A fiber is a point a task cannot be switched away from: Fiber#resume runs
+# it under a nested mrb_vm_exec, and the scheduler resumes a task at the
+# task's own context. A switch honored inside the fiber returned early from
+# that exec, so resume answered nil and the task died without a trace.
+# TaskTest.block(50) outlasts the timeslice, so a switch is pending after it.
+
+assert("a fiber body that outlives the timeslice runs to its end") do
+  skip unless Object.const_defined?(:Fiber)
+  result = nil
+  Task.new do
+    result = Fiber.new { TaskTest.block(50); :done }.resume
+  end
+  Task.run
+  assert_equal :done, result
+end
+
+assert("a fiber resumed with a switch pending runs to its end") do
+  skip unless Object.const_defined?(:Fiber)
+  result = nil
+  Task.new do
+    TaskTest.block(50)
+    result = Fiber.new { :done }.resume
+  end
+  Task.run
+  assert_equal :done, result
+end
+
+assert("a fiber resumed under a C frame with a switch pending runs to its end") do
+  skip unless Object.const_defined?(:Fiber)
+  result = nil
+  Task.new do
+    TaskTest.block(50)
+    result = TaskTest.yield_from_c { Fiber.new { :done }.resume }
+  end
+  Task.run
+  assert_equal :done, result
+end
+
+assert("Fiber.yield and a second resume across pending switches") do
+  skip unless Object.const_defined?(:Fiber)
+  seen = []
+  Task.new do
+    f = Fiber.new { Fiber.yield :first; TaskTest.block(50); :second }
+    seen << f.resume
+    TaskTest.block(50)
+    seen << f.resume
+    seen << f.alive?
+  end
+  Task.run
+  assert_equal [:first, :second, false], seen
+end
+
+assert("a switch pending inside a fiber is honored once the fiber returns") do
+  skip unless Object.const_defined?(:Fiber)
+  order = []
+  Task.new do
+    Fiber.new { TaskTest.block(50) }.resume
+    order << :first_task
+  end
+  Task.new { order << :second_task }
+  Task.run
+  assert_equal [:second_task, :first_task], order
+end
+
+assert("sleep inside a fiber parks the task and lets the others run") do
+  skip unless Object.const_defined?(:Fiber)
+  order = []
+  Task.new do
+    order << Fiber.new { usleep(20_000); order << :woke; :slept }.resume
+  end
+  Task.new { order << :other }
+  Task.run
+  assert_equal [:other, :woke, :slept], order
+end
+
+assert("Task.current inside a fiber resumed outside any task is the main task") do
+  skip unless Object.const_defined?(:Fiber)
+  assert_equal Task.current, Fiber.new { Task.current }.resume
+end
+
+assert("Task.current and Task.pass inside a fiber") do
+  skip unless Object.const_defined?(:Fiber)
+  current = nil
+  order = []
+  task = Task.new do
+    order << Fiber.new do
+      current = Task.current
+      Task.pass
+      order << :passed
+      :returned
+    end.resume
+  end
+  Task.new { order << :other }
+  Task.run
+  assert_equal task, current
+  assert_equal [:other, :passed, :returned], order
+end
+
 assert("exception raised from C after blocking is not leaked into Task#value") do
   child = nil
 
@@ -626,4 +724,287 @@ assert("def in instance_eval on an immediate still raises in a task") do
   Task.run
   assert_kind_of TypeError, err
   assert_false Integer.method_defined?(:u2_never_defined)
+end
+
+# Fiber.current gives a task's own context a Fiber object. That context is part
+# of the mrb_task, so the object must neither free it nor outlive it unawares.
+assert("Fiber.current in a task") do
+  skip unless Object.const_defined?(:Fiber)
+  fib = nil
+  same = nil
+  alive = nil
+  Task.new do
+    fib = Fiber.current
+    same = fib == Fiber.current
+    alive = fib.alive?
+  end
+  Task.run
+  assert_kind_of Fiber, fib
+  assert_true same
+  assert_true alive
+  assert_false fib.alive?
+  assert_raise(FiberError) { fib.resume }
+end
+
+assert("a Fiber from Fiber.current outlives its closed task") do
+  skip unless Object.const_defined?(:Fiber)
+  fib = nil
+  task = Task.new { fib = Fiber.current }
+  Task.run
+  task.close
+  GC.start
+  assert_false fib.alive?
+  assert_raise(FiberError) { fib.resume }
+  assert_raise(FiberError) { fib.transfer }
+  assert_kind_of String, fib.inspect
+  assert_raise(RuntimeError) { fib.__send__(:initialize) {} }
+end
+
+assert("a Fiber from Fiber.current outlives a synchronous execution") do
+  skip unless Object.const_defined?(:Fiber)
+  fib = TaskTest.run_sync { Fiber.current }
+  GC.start
+  assert_kind_of Fiber, fib
+  assert_false fib.alive?
+end
+
+assert("a fiber transfers back to Fiber.current of its own task") do
+  skip unless Object.const_defined?(:Fiber)
+  got = nil
+  Task.new do
+    task_fiber = Fiber.current
+    got = Fiber.new { task_fiber.transfer(:back) }.transfer
+  end
+  Task.run
+  assert_equal :back, got
+end
+
+assert("a task cannot switch to Fiber.current of another task") do
+  skip unless Object.const_defined?(:Fiber)
+  fib = nil
+  done = false
+  errs = []
+  Task.new do
+    fib = Fiber.current
+    Task.pass until done
+  end
+  Task.new do
+    Task.pass until fib
+    begin
+      fib.resume
+    rescue FiberError => e
+      errs << e
+    end
+    begin
+      fib.transfer
+    rescue FiberError => e
+      errs << e
+    end
+    done = true
+  end
+  Task.run
+  assert_equal 2, errs.size
+end
+
+assert("a task cannot resume Fiber.current of the root context") do
+  skip unless Object.const_defined?(:Fiber)
+  root = Fiber.current
+  err = nil
+  Task.new do
+    begin
+      root.resume
+    rescue FiberError => e
+      err = e
+    end
+  end
+  Task.run
+  assert_kind_of FiberError, err
+end
+
+# The svars array goes with the context; LeakSanitizer catches one left behind.
+assert("a task frees its special variables") do
+  closed = Task.new { TaskTest.set_svar }
+  Task.new { TaskTest.set_svar }  # freed with the heap
+  Task.run
+  closed.close
+  assert_nil TaskTest.run_sync { TaskTest.set_svar }
+end
+
+# Fiber.current gives a task's own context a Fiber object without making the
+# task a fiber: it stays preemptible, and its cooperative calls still park it.
+assert("a task that asked for Fiber.current is still preempted") do
+  skip unless Object.const_defined?(:Fiber)
+  order = []
+  Task.new do
+    Fiber.current
+    TaskTest.block(50)
+    order << :first_task
+  end
+  Task.new { order << :second_task }
+  Task.run
+  assert_equal [:second_task, :first_task], order
+end
+
+assert("Task.current and Task.pass after Fiber.current in a task") do
+  skip unless Object.const_defined?(:Fiber)
+  current = nil
+  passed = false
+  task = Task.new do
+    Fiber.current
+    current = Task.current
+    Task.pass
+    passed = true
+  end
+  Task.run
+  assert_equal task, current
+  assert_true passed
+end
+
+assert("Task.current after Fiber.current on the root context") do
+  skip unless Object.const_defined?(:Fiber)
+  main = Task.current
+  Fiber.current
+  assert_equal main, Task.current
+end
+
+assert("Task#join and Queue#pop inside a fiber") do
+  skip unless Object.const_defined?(:Fiber)
+  order = []
+  q = Task::Queue.new
+  worker = Task.new { usleep(10_000); order << :worker; q.push(:item) }
+  Task.new do
+    order << Fiber.new do
+      worker.join
+      q.pop
+    end.resume
+  end
+  Task.run
+  assert_equal [:worker, :item], order
+end
+
+assert("a task parked in nested fibers comes back through them") do
+  skip unless Object.const_defined?(:Fiber)
+  order = []
+  Task.new do
+    outer = Fiber.new do
+      inner = Fiber.new do
+        usleep(10_000)
+        Fiber.yield :yielded
+        :inner_done
+      end
+      order << inner.resume
+      Task.pass
+      order << inner.resume
+      :outer_done
+    end
+    order << outer.resume
+  end
+  Task.new { order << :other }
+  Task.run
+  assert_equal [:other, :yielded, :inner_done, :outer_done], order
+end
+
+assert("an exception raised after a fiber was parked reaches its resumer") do
+  skip unless Object.const_defined?(:Fiber)
+  err = nil
+  Task.new do
+    begin
+      Fiber.new { Task.pass; raise "after park" }.resume
+    rescue => e
+      err = e.message
+    end
+  end
+  Task.new {}
+  Task.run
+  assert_equal "after park", err
+end
+
+assert("what a parked fiber holds survives a GC") do
+  skip unless Object.const_defined?(:Fiber)
+  got = nil
+  Task.new do
+    got = Fiber.new do
+      s = "kept" * 10
+      usleep(10_000)
+      s
+    end.resume
+  end
+  Task.new do
+    100.times { "garbage" * 10 }
+    GC.start
+  end
+  Task.run
+  assert_equal "kept" * 10, got
+end
+
+assert("a fiber left parked by a closed task is over") do
+  skip unless Object.const_defined?(:Fiber)
+  fib = nil
+  pr = nil
+  task = Task.new do
+    fib = Fiber.new do
+      v = 42
+      pr = lambda { v }
+      Task.pass while true
+    end
+    fib.resume
+  end
+  Task.new do
+    Task.pass until pr
+    task.terminate
+  end
+  Task.run
+  task.close
+  GC.start
+  assert_false fib.alive?
+  assert_raise(FiberError) { fib.resume }
+  assert_equal 42, pr.call
+end
+
+assert("a task that terminates itself inside a fiber stops") do
+  skip unless Object.const_defined?(:Fiber)
+  fib = nil
+  after = false
+  task = Task.new do
+    fib = Fiber.new { Task.current.terminate; Task.pass; after = true }
+    fib.resume
+    after = true
+  end
+  Task.run
+  task.close
+  GC.start
+  assert_false after
+  assert_false fib.alive?
+end
+
+assert("a fiber under a C frame or entered by transfer stays unswitchable") do
+  skip unless Object.const_defined?(:Fiber)
+  order = []
+  raised = []
+  Task.new do
+    TaskTest.yield_from_c do
+      Fiber.new do
+        usleep(10_000)
+        order << :c_frame_slept
+        begin
+          Task.pass
+        rescue RuntimeError => e
+          raised << e.class
+        end
+      end.resume
+    end
+    back = Fiber.current
+    Fiber.new do
+      begin
+        Task.pass
+      rescue RuntimeError => e
+        raised << e.class
+      end
+      back.transfer
+    end.transfer
+  end
+  Task.new { order << :other }
+  Task.run
+  assert_equal [:c_frame_slept, :other], order
+  assert_equal [RuntimeError, RuntimeError], raised
 end

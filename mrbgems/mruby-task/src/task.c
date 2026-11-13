@@ -55,6 +55,46 @@ task_unshare_envs(mrb_state *mrb, struct mrb_context *c)
   mrb_env_detach_all(mrb, c, TRUE);
 }
 
+/* What a Fiber object from Fiber.current holds once its task is freed: a
+ * context that is over, so the object answers as a finished fiber does. */
+static const struct mrb_context task_gone_context = {
+  NULL, NULL, NULL, NULL, NULL, NULL, NULL, MRB_TASK_STOPPED
+};
+
+/* A task's context is part of its mrb_task, so a Fiber object from
+ * Fiber.current can outlive it. Called before the context goes away or is
+ * rebuilt. */
+static void
+task_release_fiber(struct mrb_context *c)
+{
+  if (c->fib) {
+    c->fib->cxt = (struct mrb_context*)&task_gone_context;
+    c->fib = NULL;
+  }
+}
+
+/* The fibers a stopped task leaves unfinished never run again, and their prev
+ * links would outlive the task's context. Envs are detached first and with
+ * the chain intact, as that can run the GC, which reaches them all through
+ * t->parked. Only called while the VM is alive, like task_unshare_envs(). */
+static void
+task_abandon_fibers(mrb_state *mrb, mrb_task *t)
+{
+  struct mrb_context *c;
+
+  for (c = t->parked; c != &t->c; c = c->prev) {
+    if (!c) return;
+    mrb_env_detach_all(mrb, c, TRUE);
+  }
+  for (c = t->parked; c != &t->c; ) {
+    struct mrb_context *prev = c->prev;
+    c->status = MRB_FIBER_TERMINATED;
+    c->prev = NULL;
+    c = prev;
+  }
+  t->parked = NULL;
+}
+
 /*
  * Task data type for GC
  */
@@ -70,6 +110,8 @@ mrb_task_free(mrb_state *mrb, void *ptr)
       mrb_gc_unregister(mrb, t->self);
     }
 
+    task_release_fiber(&t->c);
+
     /* Free context resources - always free if allocated */
     /* Main task never has allocated context (stbase/cibase are NULL) */
     if (t->c.stbase) {
@@ -78,6 +120,7 @@ mrb_task_free(mrb_state *mrb, void *ptr)
     if (t->c.cibase) {
       mrb_free(mrb, t->c.cibase);
     }
+    mrb_free(mrb, t->c.svars);
 
     /* Free the task structure itself */
     mrb_free(mrb, t);
@@ -183,6 +226,8 @@ mrb_task_mark_all(mrb_state *mrb)
 
       /* Mark fiber */
       mrb_gc_mark(mrb, (struct RBasic*)c->fib);
+      /* The fiber a slice stopped in, and through its resumers the rest */
+      if (t->parked) mrb_gc_mark(mrb, (struct RBasic*)t->parked->fib);
 
       /* Mark task-specific values */
       mrb_gc_mark_value(mrb, t->self);
@@ -272,6 +317,7 @@ static inline mrb_bool
 task_cleanup_if_stopped(mrb_state *mrb, mrb_task *t)
 {
   if (t->status == MRB_TASK_STATUS_DORMANT || t->c.status == MRB_TASK_STOPPED) {
+    task_abandon_fibers(mrb, t);
     /* Task is terminated but still in queue - remove it */
     mrb_task_excl_enter(mrb);
     mrb_task_q_delete(mrb, t);
@@ -372,6 +418,30 @@ task_init_context(mrb_state *mrb, mrb_task *t, const struct RProc *proc)
  * Scheduler core
  */
 
+/* The task whose slice this is, or NULL on the root context. mrb->c is the
+   task's own context, or a fiber the task is running: a fiber's context
+   lies in no mrb_task, so it is followed back through its resumers to the
+   task's, or to the root context when the fiber was resumed outside any
+   task. A transferred fiber has no resumer to follow, so the running task
+   is read off the ready queue, the way mrb_tick does. */
+mrb_task*
+mrb_task_running(mrb_state *mrb)
+{
+  struct mrb_context *c = mrb->c;
+
+  while (c->fib && !MRB_FLAG_TEST(c->fib, MRB_FL_FIBER_BORROWED)) {
+    if (!c->prev) {
+      for (mrb_task *t = q_ready_; t; t = t->next) {
+        if (t->status == MRB_TASK_STATUS_RUNNING) return t;
+      }
+      return NULL;
+    }
+    c = c->prev;
+  }
+  if (c == mrb->root_c) return NULL;
+  return MRB2TASK_C(c);
+}
+
 /* Wake up tasks waiting on join for a completed task */
 static void
 wake_up_join_waiters(mrb_state *mrb, mrb_task *completed_task)
@@ -390,8 +460,8 @@ wake_up_join_waiters(mrb_state *mrb, mrb_task *completed_task)
       /* If a higher-priority waiter is resumed from task context,
        * request a context switch after leaving the critical section. */
       if (mrb->c != mrb->root_c && !switching_) {
-        mrb_task *running = MRB2TASK(mrb);
-        if (curr->priority < running->priority) {
+        mrb_task *running = mrb_task_running(mrb);
+        if (running && curr->priority < running->priority) {
           switching_ = TRUE;
         }
       }
@@ -446,7 +516,9 @@ execute_task(mrb_state *mrb, mrb_task *t)
    * (ci == NULL). Retire such a task instead of dereferencing the hole
    * — checked BEFORE the context switch so the scheduler's own context
    * stays usable. */
-  if (t->c.ci == NULL || t->c.ci->proc == NULL) {
+  struct mrb_context *c = t->parked ? t->parked : &t->c;
+  if (c->ci == NULL || c->ci->proc == NULL) {
+    task_abandon_fibers(mrb, t);
     mrb_task_excl_enter(mrb);
     mrb_task_q_delete(mrb, t);
     t->status = MRB_TASK_STATUS_DORMANT;
@@ -467,14 +539,16 @@ execute_task(mrb_state *mrb, mrb_task *t)
   prev_ci = prev_c->ci;
   prev_cci = prev_c->ci->cci;
   t->c.prev = mrb->c;
-  mrb->c = &t->c;
+  /* Pick up where the last slice stopped, which may be inside a fiber */
+  mrb->c = c;
+  t->parked = NULL;
 
   /* Clear switching flag */
   switching_ = FALSE;
 
   /* Save proc and PC to locals before calling mrb_vm_exec */
-  const struct RProc *proc = t->c.ci->proc;
-  const mrb_code *pc = t->c.ci->pc;
+  const struct RProc *proc = mrb->c->ci->proc;
+  const mrb_code *pc = mrb->c->ci->pc;
 
   /* Set vmexec flag to prevent fiber_terminate from being called */
   t->c.vmexec = TRUE;
@@ -500,6 +574,19 @@ execute_task(mrb_state *mrb, mrb_task *t)
   /* Clear switching flag */
   switching_ = FALSE;
 
+  /* A slice can end inside a fiber resumed from this task. Nothing wrote a
+     barrier for that fiber's stack while it ran as the current context, and
+     it is no longer one. */
+  for (c = mrb->c; c; c = c->prev) {
+    if (c == &t->c) {
+      if (mrb->c != &t->c) {
+        t->parked = mrb->c;
+        mrb_write_barrier(mrb, (struct RBasic*)mrb->c->fib);
+      }
+      break;
+    }
+  }
+
   /* Restore context */
   mrb->c = prev_c;
   t->c.prev = NULL;
@@ -521,6 +608,7 @@ execute_task(mrb_state *mrb, mrb_task *t)
   /* Handle task termination */
   if (t->c.status == MRB_TASK_STOPPED) {
     switching_ = FALSE;
+    task_abandon_fibers(mrb, t);
     mrb_task_excl_enter(mrb);
     mrb_task_q_delete(mrb, t);
     t->status = MRB_TASK_STATUS_DORMANT;
@@ -796,15 +884,12 @@ sleep_us_impl(mrb_state *mrb, uint32_t usec)
     return;
   }
 
-  /* Check for C function boundary - cannot do cooperative context switch */
-  mrb_callinfo *ci;
-  for (ci = mrb->c->ci; ci >= mrb->c->cibase; ci--) {
-    if (ci->cci > 0) {
-      /* Inside C function - fall back to blocking sleep without context switch */
-      mrb_hal_task_sleep_us(mrb, usec);
-      switching_ = FALSE;
-      return;
-    }
+  /* Across a C function the task cannot be parked: fall back to a blocking
+     sleep without a context switch. */
+  if (mrb_task_across_c_boundary(mrb)) {
+    mrb_hal_task_sleep_us(mrb, usec);
+    switching_ = FALSE;
+    return;
   }
 
   /* A synchronous execution (mrb_execute_proc_synchronously) runs its
@@ -814,7 +899,7 @@ sleep_us_impl(mrb_state *mrb, uint32_t usec)
   task_check_scheduler_lock(mrb);
 
   /* In task context - get current running task */
-  t = MRB2TASK(mrb);
+  t = mrb_task_running(mrb);
 
   mrb_task_excl_enter(mrb);
 
@@ -871,16 +956,13 @@ mrb_f_sleep(mrb_state *mrb, mrb_value self)
       /* Root context has no task to suspend */
       return mrb_nil_value();
     }
-    mrb_callinfo *ci;
-    for (ci = mrb->c->ci; ci >= mrb->c->cibase; ci--) {
-      if (ci->cci > 0) {
-        mrb_raise(mrb, E_RUNTIME_ERROR, "can't sleep across C function boundary");
-      }
+    if (mrb_task_across_c_boundary(mrb)) {
+      mrb_raise(mrb, E_RUNTIME_ERROR, "can't sleep across C function boundary");
     }
     /* See sleep_us_impl: never park the temporary task of a synchronous
        execution. */
     task_check_scheduler_lock(mrb);
-    mrb_task *t = MRB2TASK(mrb);
+    mrb_task *t = mrb_task_running(mrb);
     mrb_task_excl_enter(mrb);
     mrb_task_q_delete(mrb, t);
     t->status = MRB_TASK_STATUS_SUSPENDED;
@@ -1029,8 +1111,9 @@ mrb_task_s_new(mrb_state *mrb, mrb_value self)
 static mrb_value
 mrb_task_s_current(mrb_state *mrb, mrb_value self)
 {
-  /* Check if we're in root context */
-  if (mrb->c == mrb->root_c) {
+  /* The root context, or a fiber resumed from it, is the main task's */
+  mrb_task *running = mrb_task_running(mrb);
+  if (!running) {
     /* Return main task wrapper (lazy-allocate if needed) */
     if (!mrb->task.main_task) {
       struct RClass *task_class = mrb_class_ptr(self);
@@ -1054,9 +1137,7 @@ mrb_task_s_current(mrb_state *mrb, mrb_value self)
     return mrb->task.main_task->self;
   }
 
-  /* Use pointer arithmetic to get task from context - O(1) */
-  mrb_task *t = MRB2TASK(mrb);
-  return t->self;
+  return running->self;
 }
 
 static mrb_value
@@ -1113,12 +1194,10 @@ mrb_task_s_pass(mrb_state *mrb, mrb_value self)
     task_run_one_iteration(mrb);
   }
   else {
-    /* Check for C function boundary - cannot yield from C function */
-    mrb_callinfo *ci;
-    for (ci = mrb->c->ci; ci >= mrb->c->cibase; ci--) {
-      if (ci->cci > 0) {
-        mrb_raise(mrb, E_RUNTIME_ERROR, "can't pass across C function boundary");
-      }
+    /* Across a C function there is no frame to come back to from the
+       scheduler. */
+    if (mrb_task_across_c_boundary(mrb)) {
+      mrb_raise(mrb, E_RUNTIME_ERROR, "can't pass across C function boundary");
     }
 
     /* In task context - trigger context switch */
@@ -1401,7 +1480,7 @@ mrb_task_join(mrb_state *mrb, mrb_value self)
   if (mrb->c == mrb->root_c) {
     mrb_raise(mrb, E_RUNTIME_ERROR, "join can only be called from running task");
   }
-  current = MRB2TASK(mrb);
+  current = mrb_task_running(mrb);
 
   /* Can't join self */
   if (t == current) {
@@ -1417,11 +1496,8 @@ mrb_task_join(mrb_state *mrb, mrb_value self)
      Without this, join parks the task and sets the switch flag, but the
      C caller runs on; the switch happens only when control returns to
      the VM, so the statement after join runs before the target ends. */
-  mrb_callinfo *ci;
-  for (ci = mrb->c->ci; ci >= mrb->c->cibase; ci--) {
-    if (ci->cci > 0) {
-      mrb_raise(mrb, E_RUNTIME_ERROR, "can't join across C function boundary");
-    }
+  if (mrb_task_across_c_boundary(mrb)) {
+    mrb_raise(mrb, E_RUNTIME_ERROR, "can't join across C function boundary");
   }
 
   /* See sleep_us_impl: never park the temporary task of a synchronous
@@ -1571,6 +1647,7 @@ mrb_execute_proc_synchronously(mrb_state *mrb, mrb_value proc_val, mrb_int argc,
   DATA_TYPE(task_obj) = NULL;
 
   /* Free context resources directly (bypass GC since we own this task) */
+  task_release_fiber(&t->c);
   task_unshare_envs(mrb, &t->c);
   if (t->c.stbase) {
     mrb_free(mrb, t->c.stbase);
@@ -1580,6 +1657,8 @@ mrb_execute_proc_synchronously(mrb_state *mrb, mrb_value proc_val, mrb_int argc,
     mrb_free(mrb, t->c.cibase);
     t->c.cibase = NULL;
   }
+  mrb_free(mrb, t->c.svars);
+  t->c.svars = NULL;
   mrb_free(mrb, t);
 
   /* 7. Restore context and unlock */
@@ -1749,6 +1828,8 @@ terminate_task_internal(mrb_state *mrb, mrb_task *t)
 
   mrb_bool was_running = (t->status == MRB_TASK_STATUS_RUNNING);
 
+  task_abandon_fibers(mrb, t);
+
   mrb_task_excl_enter(mrb);
   mrb_task_q_delete(mrb, t);
   t->status = MRB_TASK_STATUS_DORMANT;
@@ -1788,7 +1869,7 @@ mrb_close_task(mrb_state *mrb, mrb_value task)
   if (!t) return;
 
   if (t == mrb->task.main_task ||
-      (mrb->c != mrb->root_c && t == MRB2TASK(mrb))) {
+      (mrb->c != mrb->root_c && t == mrb_task_running(mrb))) {
     mrb_raise(mrb, E_RUNTIME_ERROR, "can't close current task");
   }
 
@@ -1846,6 +1927,8 @@ mrb_task_init_context(mrb_state *mrb, mrb_value task, struct RProc *proc)
   struct mrb_context *c = &t->c;
 
   /* Cleanup existing context if any */
+  task_abandon_fibers(mrb, t);
+  task_release_fiber(c);
   task_unshare_envs(mrb, c);
   if (c->stbase) {
     mrb_free(mrb, c->stbase);
@@ -1855,6 +1938,8 @@ mrb_task_init_context(mrb_state *mrb, mrb_value task, struct RProc *proc)
     mrb_free(mrb, c->cibase);
     c->cibase = NULL;
   }
+  mrb_free(mrb, c->svars);
+  c->svars = NULL;
 
   /* Re-initialize context */
   task_init_context(mrb, t, proc);
@@ -1872,6 +1957,7 @@ mrb_task_reset_context(mrb_state *mrb, mrb_value task)
   if (!t) return;
 
   struct mrb_context *c = &t->c;
+  task_abandon_fibers(mrb, t);
   c->ci = c->cibase;
   c->status = MRB_TASK_CREATED;
   if (c->ci) {

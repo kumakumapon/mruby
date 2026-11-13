@@ -39,6 +39,15 @@ assert('Dir.foreach') do
   assert_true a.include?("b")
 end
 
+assert('Dir.each_child') do
+  a = []
+  assert_nil Dir.each_child(DirTest.sandbox) { |s| a << s }
+  assert_true a.include?("a")
+  assert_true a.include?("b")
+  assert_false a.include?(".")
+  assert_false a.include?("..")
+end
+
 assert('Dir.getwd') do
   s = Dir.getwd
   assert_true s.kind_of? String
@@ -171,6 +180,28 @@ assert('Dir#seek') do
   rescue NotImplementedError => e
     skip e.message
   end
+end
+
+assert('Dir methods take an object with to_path for a path') do
+  # an object that stands for a path, as a Pathname does
+  path = Object.new
+  def path.to_path
+    DirTest.sandbox + "/topath"
+  end
+  assert_equal 0, Dir.mkdir(path)
+  assert_true Dir.exist?(path)
+  assert_true Dir.empty?(path)
+  assert_equal [".", ".."], Dir.entries(path).sort
+  assert_equal [], Dir.children(path)
+  d = Dir.new(path)
+  names = []
+  d.each { |name| names << name }
+  assert_equal [".", ".."], names.sort
+  d.close
+  Dir.chdir(path) { assert_true Dir.getwd.include?("topath") }
+  assert_equal 0, Dir.delete(path)
+  assert_false Dir.exist?(path)
+  assert_raise(TypeError) { Dir.exist?(1) }
 end
 
 assert('DirTest.teardown') do

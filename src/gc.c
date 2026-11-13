@@ -990,6 +990,9 @@ gc_mark_children(mrb_state *mrb, mrb_gc *gc, struct RBasic *obj)
   mrb_assert(is_gray(obj));
   paint_black(obj);
   mrb_gc_mark(mrb, (struct RBasic*)obj->c);
+  if (mrb_gc_giv_p(mrb, obj)) {
+    children += mrb_gc_mark_giv(mrb, obj);
+  }
   switch (obj->tt) {
   case MRB_TT_ICLASS:
     {
@@ -1226,6 +1229,9 @@ mrb_gc_mark(mrb_state *mrb, struct RBasic *obj)
   mrb_assert((obj)->tt != MRB_TT_FREE);
   switch (obj->tt) {
   case MRB_TT_STRING:
+    /* an instance variable can be a string with its own: not a depth to
+       recurse to, so this one goes by the gray list */
+    if (MRB_FLAG_TEST(obj, MRB_FL_HAS_GIV)) break;
     /* most strings have no children; handle fshared inline */
     paint_black(obj);
     mrb_gc_mark(mrb, (struct RBasic*)obj->c);
@@ -1257,6 +1263,9 @@ static void
 obj_free(mrb_state *mrb, struct RBasic *obj, mrb_bool end)
 {
   DEBUG(fprintf(stderr, "obj_free(%p,tt=%d)\n",obj,obj->tt));
+  if (mrb_gc_giv_p(mrb, obj)) {
+    mrb_gc_free_giv(mrb, obj);
+  }
   switch (obj->tt) {
   case MRB_TT_OBJECT:
     mrb_gc_free_iv(mrb, (struct RObject*)obj);
@@ -1296,9 +1305,15 @@ obj_free(mrb_state *mrb, struct RBasic *obj, mrb_bool end)
 
   case MRB_TT_FIBER:
     {
-      struct mrb_context *c = ((struct RFiber*)obj)->cxt;
+      struct RFiber *f = (struct RFiber*)obj;
+      struct mrb_context *c = f->cxt;
 
-      if (c && c != mrb->root_c) {
+      if (MRB_FLAG_TEST(f, MRB_FL_FIBER_BORROWED)) {
+        /* Tearing the heap down frees this object and a task's object in no
+           set order, so whichever goes first unlinks itself from the other. */
+        if (c->fib == f) c->fib = NULL;
+      }
+      else if (c) {
         if (!end && c->status != MRB_FIBER_TERMINATED) {
           /* Every surviving env escapes with its frame's container (see
              mrb_env_detach_all() in vm.c for the carrying policy); FALSE

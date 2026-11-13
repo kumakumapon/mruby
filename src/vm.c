@@ -310,9 +310,12 @@ mrb_vm_ci_proc_set(mrb_callinfo *ci, const struct RProc *p)
   CI_PROC_SET(ci, p);
 }
 
+static void ci_set_alias_owner(mrb_callinfo *ci, const struct RProc *alias);
+
 #define MRB_PROC_RESOLVE_ALIAS(ci, p) do {\
   if (MRB_PROC_ALIAS_P(p)) {\
     (ci)->mid = (p)->body.mid;\
+    ci_set_alias_owner(ci, p);\
     (p) = (p)->upper;\
   }\
 } while (0)
@@ -338,6 +341,31 @@ mrb_vm_ci_target_class_set(mrb_callinfo *ci, struct RClass *tc)
 }
 
 #define CI_ENV(ci) (((ci)->u.env && (ci)->u.env->tt == MRB_TT_ENV)? (ci)->u.env : NULL)
+
+/* A method called through an alias runs under the class its original was
+   found in, so that a `super` in it goes on from there. When that is a
+   module, it is the module's place in the receiver's ancestry, which the
+   class the alias was found in starts. */
+static void
+ci_set_alias_owner(mrb_callinfo *ci, const struct RProc *alias)
+{
+  struct RClass *owner = alias->e.target_class;
+
+  if (!owner) return;
+  /* a class prepended to since the alias was made keeps its methods in
+     its origin */
+  MRB_CLASS_ORIGIN(owner);
+  if (owner->tt == MRB_TT_MODULE || owner->tt == MRB_TT_ICLASS) {
+    struct RClass *mod = owner->tt == MRB_TT_MODULE ? owner : owner->c;
+    struct RClass *k = CI_TARGET_CLASS(ci);
+    while (k && !(k->tt == MRB_TT_ICLASS && k->c == mod)) {
+      k = k->super;
+    }
+    if (k) owner = k;
+    else if (owner->tt == MRB_TT_MODULE) return;
+  }
+  mrb_vm_ci_target_class_set(ci, owner);
+}
 
 struct REnv*
 mrb_vm_ci_env(const mrb_callinfo *ci)
@@ -1472,7 +1500,7 @@ prepare_missing(mrb_state *mrb, mrb_callinfo *ci, mrb_value recv, mrb_sym mid, m
 
   if (mrb_func_basic_p(mrb, recv, missing, mrb_obj_missing)) {
   method_missing:
-    if (super) mrb_no_method_error(mrb, mid, args, "no superclass method '%n' for %T", mid, recv);
+    if (super) mrb_no_method_error_recv(mrb, mid, recv, args, "no superclass method '%n' for %T", mid, recv);
     else mrb_method_missing(mrb, mid, recv, args);
     /* not reached */
   }
@@ -1793,7 +1821,7 @@ mrb_object_exec(mrb_state *mrb, mrb_value self, struct RClass *target_class)
 static mrb_noreturn void
 vis_error(mrb_state *mrb, mrb_sym mid, mrb_value args, mrb_value recv, mrb_bool priv)
 {
-  mrb_no_method_error(mrb, mid, args, "%s method '%n' called for %T", (priv ? "private" : "protected"), mid, recv);
+  mrb_no_method_error_recv(mrb, mid, recv, args, "%s method '%n' called for %T", (priv ? "private" : "protected"), mid, recv);
 }
 
 static mrb_value
@@ -1804,9 +1832,7 @@ send_method(mrb_state *mrb, mrb_value self, mrb_bool pub)
   mrb_sym name;
 
   if (ci->cci > CINFO_NONE) {
-#ifndef MRB_USE_REFINEMENTS
   funcall:;
-#endif
     const mrb_value *argv;
     mrb_int argc;
     mrb_value block;
@@ -1831,24 +1857,34 @@ send_method(mrb_state *mrb, mrb_value self, mrb_bool pub)
 
   struct RClass *c = mrb_class(mrb, self);
 #ifdef MRB_USE_REFINEMENTS
-  m = mrb_vm_find_method_in_scope(mrb, mrb_vm_caller_refinements(mrb), c, &c, name);
-  if (MRB_METHOD_UNDEF_P(m)) {
-    /* `method_missing` is sent by name: a funcall of the name itself would
-       look it up with no scope and reach a method the scope undefines */
-    const mrb_value *argv;
-    mrb_int argc;
-    mrb_value block;
-    mrb_get_args(mrb, "n*&", &name, &argv, &argc, &block);
-    mrb_value args = mrb_ary_new_from_values(mrb, argc, argv);
-    mrb_ary_unshift(mrb, args, mrb_symbol_value(name));
-    return mrb_funcall_with_block(mrb, self, MRB_SYM(method_missing), RARRAY_LEN(args), RARRAY_PTR(args), block);
-  }
+  struct RClass *scope = mrb_vm_caller_refinements(mrb);
+  m = mrb_vm_find_method_in_scope(mrb, scope, c, &c, name);
 #else
   m = mrb_vm_find_method(mrb, c, &c, name);
-  if (MRB_METHOD_UNDEF_P(m)) {            /* call method_missing */
-    goto funcall;
-  }
 #endif
+  if (MRB_METHOD_UNDEF_P(m)) {
+    /* call `method_missing` in this frame: the arguments are laid out as
+       it takes them, the name first, and keep their keyword hash, which a
+       funcall would pass as a positional hash.  It is looked up in the
+       caller's scope, as the name was. */
+    c = mrb_class(mrb, self);
+#ifdef MRB_USE_REFINEMENTS
+    m = mrb_vm_find_method_in_scope(mrb, scope, c, &c, MRB_SYM(method_missing));
+#else
+    m = mrb_vm_find_method(mrb, c, &c, MRB_SYM(method_missing));
+#endif
+    if (MRB_METHOD_UNDEF_P(m)) goto funcall;    /* just in case */
+    if (n == 15) {      /* a copy: the array may be the caller's own */
+      regs[0] = mrb_ary_new_from_values(mrb, RARRAY_LEN(regs[0]), RARRAY_PTR(regs[0]));
+      mrb_ary_set(mrb, regs[0], 0, mrb_symbol_value(name));
+    }
+    else {
+      regs[0] = mrb_symbol_value(name);
+    }
+    ci->mid = MRB_SYM(method_missing);
+    ci->u.target_class = c;
+    goto call;
+  }
 
   if (pub) {
     mrb_bool priv = TRUE;
@@ -1884,6 +1920,7 @@ send_method(mrb_state *mrb, mrb_value self, mrb_bool pub)
     ci->n--;
   }
 
+  call:
   if (MRB_METHOD_FUNC_P(m)) {
     check_argument_count(mrb, ci, MRB_MT_ASPEC(m.flags));
     return MRB_METHOD_FUNC(m)(mrb, self);
@@ -2523,23 +2560,39 @@ prepare_tagged_break(mrb_state *mrb, uint32_t tag, const mrb_callinfo *return_ci
 #define CALL_CODE_HOOKS() do { insn = BYTECODE_DECODER(*ci->pc); CODE_FETCH_HOOK(mrb, irep, ci->pc, regs); } while (0)
 
 #ifdef MRB_USE_TASK_SCHEDULER
-/* TRUE when the current context is executing across a C call boundary, i.e.
-   a C function on the stack re-entered the VM (mrb_funcall / mrb_yield /
-   mrb_vm_run). A task cannot be suspended at such a point: the C stack
-   frame between the scheduler's mrb_vm_exec and the current frame cannot
-   be saved or restored, and returning early from the inner mrb_vm_exec
-   would leave the call-info stack drifted, tripping the assertion in
-   mrb_vm_run (issues #6864, #6868). The scheduler defers the switch until
-   execution unwinds back to a frame with no C boundary. This mirrors the
-   cooperative guard in Task.pass, which raises rather than defers.
-   cibase is excluded: it is the entry frame of this mrb_vm_exec. */
-static mrb_bool
-task_across_c_boundary(mrb_state *mrb)
+/* TRUE when the current context cannot be switched away from, i.e. a
+   C stack frame stands between the scheduler's mrb_vm_exec and the current
+   Ruby frame: a C function on the stack re-entered the VM (mrb_funcall /
+   mrb_yield / mrb_vm_run). A task cannot be suspended at such a point: the
+   C frame cannot be saved or restored, and returning early from the inner
+   mrb_vm_exec would leave the call-info stack drifted, tripping the
+   assertion in mrb_vm_run (issues #6864, #6868). The scheduler defers the
+   switch until execution unwinds back to a frame with no C boundary. This
+   mirrors the cooperative guard in Task.pass, which raises rather than
+   defers. mruby-task's cooperative calls (sleep, pass, join) use the same
+   test.
+
+   Fiber#resume from Ruby stays in the same mrb_vm_exec, so the frames of a
+   fiber and of its resumers, back to the task's own context, are all on one
+   footing, and the scheduler resumes the task in the fiber it stopped in.
+   The walk answers TRUE for what it cannot vouch for: a fiber running under
+   an mrb_vm_exec of its own (c->vmexec, from mrb_fiber_resume()), a fiber
+   with no resumer to follow (Fiber#transfer), and a fiber resumed outside
+   any task, whose chain ends on the root context. cibase is excluded: it is
+   the entry frame of an mrb_vm_exec or of a fiber. */
+mrb_bool
+mrb_task_across_c_boundary(mrb_state *mrb)
 {
-  for (mrb_callinfo *ci = mrb->c->ci; ci > mrb->c->cibase; ci--) {
-    if (ci->cci > 0) return TRUE;
+  for (const struct mrb_context *c = mrb->c;; c = c->prev) {
+    for (const mrb_callinfo *ci = c->ci; ci > c->cibase; ci--) {
+      if (ci->cci > 0) return TRUE;
+    }
+    /* A borrowed context is the root's or a task's own (Fiber.current) */
+    if (!c->fib || MRB_FLAG_TEST(c->fib, MRB_FL_FIBER_BORROWED)) {
+      return c == mrb->root_c && c != mrb->c;
+    }
+    if (c->vmexec || !c->prev) return TRUE;
   }
-  return FALSE;
 }
 
 /* Defer task switches while a C-level ObjectSpace walk holds gc.iterating
@@ -2548,7 +2601,7 @@ task_across_c_boundary(mrb_state *mrb)
    iteration is still active drifts the call-info stack and eventually
    crashes (issue #6862). Switches resume at the next OP boundary after
    the walk releases gc.iterating. A pending switch is also deferred while
-   executing across a C call boundary (see task_across_c_boundary). A
+   executing across a C call boundary (see mrb_task_across_c_boundary). A
    pending MRB_TASK_STOPPED is not deferred, since the task is going away.
 
    A pending switch is likewise deferred while an exception is in flight
@@ -2585,7 +2638,7 @@ task_across_c_boundary(mrb_state *mrb)
 #define RETURN_IF_TASK_STOPPED(mrb) do { \
   if (((mrb)->task.switching && (mrb)->c != (mrb)->root_c && \
        !(mrb)->exc && \
-       !(mrb)->gc.iterating && !task_across_c_boundary(mrb)) || \
+       !(mrb)->gc.iterating && !mrb_task_across_c_boundary(mrb)) || \
       (mrb)->c->status == MRB_TASK_STOPPED) { \
     (mrb)->jmp = prev_jmp; \
     return mrb_nil_value(); \
