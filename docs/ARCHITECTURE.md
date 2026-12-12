@@ -286,15 +286,15 @@ struct mrb_irep {
 
 Ruby で実装された拡張メソッド：
 
-| ファイル | 内容 |
-|---------|------|
-| 10error.rb | Exception, NameError, NoMethodError |
-| array.rb | Array#each, Array#map (部分) |
-| enum.rb | Enumerable#each_with_index, select 等 |
-| hash.rb | Hash#each, Hash#select 等 |
-| string.rb | String#each_char, String#split 等 |
-| compar.rb | Comparable モジュール |
-| kernel.rb | Kernel#loop |
+| ファイル   | 内容                                  |
+| ---------- | ------------------------------------- |
+| 10error.rb | Exception, NameError, NoMethodError   |
+| array.rb   | Array#each, Array#map (部分)          |
+| enum.rb    | Enumerable#each_with_index, select 等 |
+| hash.rb    | Hash#each, Hash#select 等             |
+| string.rb  | String#each_char, String#split 等     |
+| compar.rb  | Comparable モジュール                 |
+| kernel.rb  | Kernel#loop                           |
 
 これらは C 実装のメソッドを補完し、Ruby で可読性高く実装。
 
@@ -320,7 +320,7 @@ mrbgems/your-gem/
 - リンク設定（linker_attrs）
 - テスト統合
 
-### 8. Tools (mrbgems/mruby-bin-*)
+### 8. Tools (mrbgems/mruby-bin-\*)
 
 #### mruby (mruby-bin-mruby/tools/mruby/mruby.c)
 
@@ -521,15 +521,15 @@ mruby はコアに DB 機能がない。
 
 int main() {
   mrb_state *mrb = mrb_open();
-  
+
   // Ruby コード実行
   mrb_load_string(mrb, "puts 42");
-  
+
   // C データ ↔ Ruby
   mrb_value ruby_hash = mrb_hash_new(mrb);
   mrb_hash_set(mrb, ruby_hash, mrb_str_new_cstr(mrb, "key"),
                mrb_fixnum_value(123));
-  
+
   mrb_close(mrb);
 }
 ```
@@ -743,6 +743,7 @@ Docker image (lean container)
 ---
 
 **参考資料**:
+
 - src/vm.c: 仮想マシン実装（約 3000+ 行）
 - src/gc.c: ガベージコレクション（約 500 行）
 - include/mruby/internal.h: 内部データ構造定義（43KB）
