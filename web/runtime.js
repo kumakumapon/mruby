@@ -1,5 +1,54 @@
 const limit = 128 * 1024;
 const timeout = 10_000;
+export const maxFiles = 32;
+
+export function validatePath(path) {
+  if (typeof path !== 'string' || !/^lib\/[\p{L}\p{N}_-]{1,64}\.rb$/u.test(path)) {
+    return 'パスは lib/名前.rb とし、名前は文字・数字・_・- の 1〜64 文字にしてください。';
+  }
+  return '';
+}
+
+// Paths are labels for in-memory sources. The last file is always the entry point.
+function validateProject(files, stdin) {
+  if (!Array.isArray(files) || !files.length || files.length > maxFiles) {
+    return 'ファイル数の上限は main.rb を含めて ' + maxFiles + ' 件です。';
+  }
+  if (typeof stdin !== 'string' || stdin.includes('\0')) return '標準入力が不正です。';
+  const encoder = new TextEncoder();
+  if (stdin.length > limit || encoder.encode(stdin).length > limit) {
+    return '標準入力の上限は 128 KiB です。';
+  }
+  const paths = new Set();
+  let total = 0;
+  for (const [index, file] of files.entries()) {
+    const { path, source, breakpoints = [] } = file ?? {};
+    if (typeof path !== 'string') return 'ファイル名を指定してください。';
+    const key = path.normalize();
+    if (paths.has(key)) return 'ファイル名が重複しています。';
+    paths.add(key);
+    if (index === files.length - 1) {
+      if (path !== 'main.rb') return '最後のファイルは main.rb にしてください。';
+    } else {
+      const error = validatePath(path);
+      if (error) return error;
+    }
+    if (typeof source !== 'string' || source.includes('\0')) {
+      return 'ソースは NUL 文字を含まない文字列にしてください。';
+    }
+    // Reject oversized input before allocating a UTF-8 copy.
+    if (source.length > limit - total || (total += encoder.encode(source).length) > limit) {
+      return 'ソースの上限は全ファイル合計で 128 KiB です。';
+    }
+    const lines = source.split('\n').length;
+    if (lines > 65535) return path + ' の行数の上限は 65,535 行です。';
+    if (!Array.isArray(breakpoints) || breakpoints.length > lines ||
+        breakpoints.some(n => !Number.isInteger(n) || n < 1 || n > lines)) {
+      return path + ' のブレークポイントが不正です。';
+    }
+  }
+  return '';
+}
 
 export function supportsDebug() {
   return typeof WebAssembly.Suspending === 'function' &&
@@ -26,16 +75,12 @@ export function createSession(report) {
     }), remaining);
   }
 
-  function start({ source, stdin = '', debug = false, breakpoints = [] }) {
+  function start({ source, stdin = '', debug = false, breakpoints = [], checkOnly = false,
+                   files = [{ path: 'main.rb', source, breakpoints }] }) {
     if (worker) finish({ type: 'stopped' });
-    const encoder = new TextEncoder();
-    if ([source, stdin].some(s => encoder.encode(s).length > limit) ||
-        source.split('\n').length > 65535) {
-      return finish({ type: 'error', message: '入力の上限は各 128 KiB、ソースは 65535 行までです。' });
-    }
-    if (source.includes('\0') || stdin.includes('\0')) {
-      return finish({ type: 'error', message: '入力に NUL 文字は使用できません。' });
-    }
+    const error = validateProject(files, stdin);
+    if (error) return finish({ type: 'error', message: error });
+    if (checkOnly) debug = false;
     if (debug && !supportsDebug()) {
       return finish({ type: 'error', message: 'このブラウザーは JSPI に対応していません。' });
     }
@@ -61,7 +106,8 @@ export function createSession(report) {
         report(data);
       };
       arm();
-      worker.postMessage({ id, source, stdin, debug, breakpoints });
+      // Structured cloning freezes this run's source order and breakpoints.
+      worker.postMessage({ id, files, stdin, debug, checkOnly });
     } catch (error) {
       finish({ type: 'error', message: error.message });
     }

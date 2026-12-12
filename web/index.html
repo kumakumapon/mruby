@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#12151c">
   <title>mruby Wasm Playground</title>
   <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./examples.css">
   <script type="module" src="./app.js"></script>
 </head>
 <body data-state="idle">
@@ -20,7 +21,16 @@
       </svg>
       mruby <span>Wasm Playground</span>
     </h1>
+    <select id="projects" aria-label="作業領域を切り替え" hidden></select>
     <div class="actions">
+      <button id="examples" type="button" aria-haspopup="dialog" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1Zm0 0v14"/></svg>
+        文法・ライブラリ
+      </button>
+      <button id="check" type="button" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 12 6 6L21 5"/></svg>
+        構文チェック
+      </button>
       <button id="run" type="button" disabled>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m6 4 13 8-13 8Z"/></svg>
         実行
@@ -36,12 +46,25 @@
     </div>
   </header>
   <main>
-    <section class="editor">
-      <div class="bar">
-        <h2><span class="ruby">◇</span> main.rb</h2>
+    <section class="editor" aria-label="エディター">
+      <div class="bar files">
+        <div id="tabs" role="tablist" aria-label="実行順のファイル"></div>
+        <button id="add-file" class="link" type="button" aria-label="ファイル追加" aria-haspopup="dialog" title="ライブラリを追加">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16M12 4v16"/></svg>
+          <span>ファイル追加</span>
+        </button>
         <output id="status" role="status">読み込み中</output>
       </div>
-      <div class="buffer">
+      <div id="file-tools" hidden>
+        <span>左から読み込み、最後に main.rb を実行</span>
+        <div id="library-tools">
+          <button id="move-left" type="button" aria-label="読み込み順を前に移動" title="前に移動">←</button>
+          <button id="move-right" type="button" aria-label="読み込み順を後ろに移動" title="後ろに移動">→</button>
+          <button id="rename-file" type="button" aria-haspopup="dialog">改名</button>
+          <button id="delete-file" type="button" aria-haspopup="dialog">削除</button>
+        </div>
+      </div>
+      <div id="buffer" class="buffer" role="tabpanel">
         <div id="gutter" aria-label="ブレークポイント"></div>
         <div class="code">
           <div id="marker" hidden></div>
@@ -56,7 +79,7 @@ calc(21)</textarea>
       </div>
       <div class="editor-info">
         <span id="hint">行番号を押してブレークポイントを設定</span>
-        <span id="unsupported" hidden>WebAssembly JSPI に未対応のため、通常の実行のみ利用できます。</span>
+        <span id="unsupported" hidden>WebAssembly JSPI に未対応のため、デバッグは利用できません。</span>
         <span id="position"></span>
       </div>
     </section>
@@ -69,7 +92,7 @@ calc(21)</textarea>
         <h2><span class="prompt">&gt;_</span> コンソール</h2>
         <button id="clear" class="link" type="button">クリア</button>
       </div>
-      <pre id="console" aria-label="コンソール出力" tabindex="0"></pre>
+      <pre id="console" aria-label="コンソール出力" tabindex="0" data-empty="実行結果がここに表示されます"></pre>
     </section>
     <aside>
       <h2 class="bar">デバッガー <span id="location"></span></h2>
@@ -95,6 +118,24 @@ calc(21)</textarea>
       <ol id="stack" class="list" data-empty="一時停止すると呼び出し元が表示されます"></ol>
     </aside>
   </main>
+  <dialog id="file-dialog" aria-labelledby="file-title">
+    <form id="file-form">
+      <h2 id="file-title"></h2>
+      <div id="name-field">
+        <label for="file-name">ファイル名</label>
+        <input id="file-name" autocomplete="off" autocapitalize="off" spellcheck="false"
+          aria-describedby="name-hint file-error" placeholder="lib/geometry.rb">
+        <p id="name-hint">lib/ と .rb の間に文字・数字・ハイフン・下線を使えます（1〜64 文字）。</p>
+        <p id="file-error" role="alert"></p>
+      </div>
+      <p id="delete-message" hidden></p>
+      <div class="dialog-actions">
+        <button id="cancel-file" type="button">キャンセル</button>
+        <button id="save-file" type="submit">追加</button>
+        <button id="confirm-delete" type="submit" hidden>削除</button>
+      </div>
+    </form>
+  </dialog>
   <footer>
     <span>ブラウザ内で実行 · 制限時間 10 秒</span>
     <a href="./LICENSES.txt" target="_blank" rel="noopener">ライセンス</a>

@@ -1,9 +1,21 @@
+// Prism reports one-based UTF-8 byte columns. Count code points for the
+// displayed column and UTF-16 code units for textarea.setSelectionRange().
+function sourcePosition(source, line, byteColumn) {
+  const lines = source.split('\n');
+  const text = lines[line - 1];
+  if (text === undefined || !byteColumn) return {};
+  const prefix = new TextEncoder().encode(text).subarray(0, byteColumn - 1);
+  const before = new TextDecoder('utf-8', { ignoreBOM: true }).decode(prefix);
+  const start = lines.slice(0, line - 1).reduce((n, row) => n + row.length + 1, 0);
+  return { column: [...before].length + 1, offset: start + before.length };
+}
+
 // One worker and one VM per invocation. Only a stopped VM receives commands.
-self.onmessage = async ({ data: { id, source, stdin, debug, breakpoints } }) => {
+self.onmessage = async ({ data: { id, files, stdin, debug, checkOnly } }) => {
   self.onmessage = null;
   const send = event => postMessage({ id, ...event });
   let diagnostics = '';
-  let line;
+  const errors = [];
   let bytes = 0;
   let pending = '';
   let stream;
@@ -53,21 +65,36 @@ self.onmessage = async ({ data: { id, source, stdin, debug, breakpoints } }) => 
     const { default: createVM } = debug ? await import('./debug.mjs') : await import('./run.mjs');
     const vm = await createVM({
       writeBytes, printErr, pause,
-      syntaxError(row, column, message) {
-        line = row;
-        printErr('SyntaxError: main.rb:' + row + ':' + column + ': ' + message);
+      syntaxError(file, line, byteColumn, reason) {
+        const source = files.find(f => f.path === file).source;
+        const pos = sourcePosition(source, line, byteColumn);
+        const label = [file, line, pos.column].filter(Boolean).join(':');
+        const message = 'SyntaxError: ' + label + ': ' + reason;
+        printErr(message);
+        errors.push({ file, line, ...pos, message });
       }
     });
-    const result = await vm.ccall('run_ruby', 'number', ['string', 'string', 'string'],
-      [source, stdin, breakpoints.join(',')], { async: debug });
+    // The bridge reads parallel lists of NUL-terminated strings. Passing byte
+    // arrays avoids ccall reserving four bytes per character on the Wasm stack.
+    const pack = strings => encoder.encode(strings.join('\0') + '\0');
+    const points = debug ? files.flatMap(({ breakpoints = [] }, index) =>
+      breakpoints.map(line => index + ':' + line)).join(',') : '';
+    const result = await vm.ccall('run_ruby', 'number',
+      ['number', 'array', 'array', 'array', 'array', 'number'],
+      [files.length, pack(files.map(f => f.path)), pack(files.map(f => f.source)),
+        pack([stdin]), pack([points]), Number(checkOnly)], { async: debug });
     flush();
     if (result) {
-      // mruby prints callers first, then the exception's location without indentation.
-      line ??= Number(diagnostics.match(/^main\.rb:(\d+)/m)?.[1]) || undefined;
-      send({ type: 'error', line, message: diagnostics || 'mruby の実行に失敗しました。' });
+      // The last mruby frame (unindented) is the site of the exception.
+      const frame = diagnostics.match(/^([^\s:]+):(\d+)/m);
+      const file = files.find(f => f.path === frame?.[1]);
+      const position = errors.length ? { ...errors[0], diagnostics: errors } :
+        file ? { file: file.path, line: Number(frame[2]) } : {};
+      send({ type: 'error', ...position,
+        message: diagnostics || 'mruby の実行に失敗しました。' });
     } else {
       if (diagnostics) send({ type: 'output', stream: 'stderr', text: diagnostics });
-      send({ type: 'done' });
+      send({ type: 'done', checkOnly });
     }
   } catch (error) {
     flush();

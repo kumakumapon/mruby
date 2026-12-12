@@ -14,11 +14,13 @@ enum { DBG_CONTINUE, DBG_STEP, DBG_NEXT };
 enum { DBG_LOCALS = 48, DBG_FRAMES = 24, DBG_TEXT = 128 };
 
 static struct {
-  /* The compiler stores line numbers in uint16_t. */
-  unsigned char breaks[UINT16_MAX / 8 + 1];
+  const struct source_file *files;
+  int file_count;
+  /* Each project file has its own bitmap of uint16_t line numbers. */
+  unsigned char breaks[MAX_FILES][UINT16_MAX / 8 + 1];
   mrb_bool has_breaks;
   int mode, stop_depth;
-  int last_line, last_depth;
+  int last_file, last_line, last_depth;
   uint32_t last_pc;
 } debugger;
 
@@ -111,25 +113,40 @@ debug_locals(mrb_state *mrb, const mrb_irep *irep, const mrb_value *regs)
   }
 }
 
+/* Ignore Ruby frames belonging to the console and built-in gems. Resolve
+ * paths to stable indices before another symbol lookup can reuse symbuf. */
+static int
+debug_file(const char *path)
+{
+  if (!strcmp(path, debugger.files[debugger.last_file].path)) return debugger.last_file;
+  for (int i = 0; i < debugger.file_count; i++) {
+    if (!strcmp(path, debugger.files[i].path)) return i;
+  }
+  return -1;
+}
+
 static void
-debug_stack(mrb_state *mrb, int line)
+debug_stack(mrb_state *mrb, int current_file, int line)
 {
   const mrb_callinfo *top = mrb->c->ci;
   for (int i = 0; i < DBG_FRAMES && i <= top - mrb->c->cibase; i++) {
     const mrb_callinfo *ci = top - i;
     if (!ci->proc || MRB_PROC_CFUNC_P(ci->proc)) continue;
     const mrb_irep *irep = ci->proc->body.irep;
+    int index = current_file;
     int32_t at = line;
     if (i) {
       /* In a caller the PC has advanced past the call instruction. */
       const char *file;
       if (!irep || !ci->pc || ci->pc <= irep->iseq ||
-          !mrb_debug_get_position(mrb, irep, ci->pc - irep->iseq - 1, &at, &file) ||
-          strcmp(file, "main.rb")) continue;
+          !mrb_debug_get_position(mrb, irep, ci->pc - irep->iseq - 1, &at, &file)) continue;
+      index = debug_file(file);
+      if (index < 0) continue;
     }
     char name[DBG_TEXT];
     if (ci->mid) debug_symbol(mrb, ci->mid, name, 0);
-    snapshot_frame(ci->mid ? name : ci == mrb->c->cibase ? "<main>" : "<block>", at);
+    snapshot_frame(ci->mid ? name : ci == mrb->c->cibase ? "<main>" : "<block>",
+                   debugger.files[index].path, at);
   }
 }
 
@@ -141,49 +158,56 @@ debug_fetch(mrb_state *mrb, const mrb_irep *irep, const mrb_code *pc, mrb_value 
   int32_t line;
   const char *file;
   uint32_t offset = pc - irep->iseq;
-  if (!mrb_debug_get_position(mrb, irep, offset, &line, &file) ||
-      line > UINT16_MAX || strcmp(file, "main.rb")) return;
+  if (!mrb_debug_get_position(mrb, irep, offset, &line, &file) || line > UINT16_MAX) return;
+  int index = debug_file(file);
+  if (index < 0) return;
 
   int depth = (int)(mrb->c->ci - mrb->c->cibase);
   /* A backwards edge can revisit a one-line loop. Returning from a call
    * into the middle of its source line is not a second visit. */
-  int same = depth == debugger.last_depth && line == debugger.last_line &&
+  int same = index == debugger.last_file && depth == debugger.last_depth && line == debugger.last_line &&
              offset > debugger.last_pc;
   /* A compiler-generated return after a loop may inherit the last body's
    * line even when the condition was false. Don't break there on exit. */
-  int exit_jump = depth == debugger.last_depth && offset > debugger.last_pc &&
+  int exit_jump = index == debugger.last_file && depth == debugger.last_depth && offset > debugger.last_pc &&
                   (*pc == OP_RETNIL || *pc == OP_RETURN);
   if ((depth < debugger.last_depth || exit_jump) && offset &&
       mrb_debug_get_line(mrb, irep, offset - 1) == line) same = 1;
+  debugger.last_file = index;
   debugger.last_line = line;
   debugger.last_depth = depth;
   debugger.last_pc = offset;
   if (same) return;
   if (debugger.mode == DBG_NEXT && depth > debugger.stop_depth) return;
-  if (debugger.mode == DBG_CONTINUE && !(debugger.breaks[line / 8] & (1u << (line % 8)))) return;
+  if (debugger.mode == DBG_CONTINUE && !(debugger.breaks[index][line / 8] & (1u << (line % 8)))) return;
 
   debugger.stop_depth = depth;
-  snapshot_begin(line);
+  snapshot_begin(debugger.files[index].path, line);
   debug_locals(mrb, irep, regs);
-  debug_stack(mrb, line);
+  debug_stack(mrb, index, line);
   debugger.mode = snapshot_pause();
   if (debugger.mode == DBG_CONTINUE && !debugger.has_breaks) mrb->code_fetch_hook = NULL;
 }
 
 static void
-debug_setup(mrb_state *mrb, const char *breakpoints)
+debug_setup(mrb_state *mrb, const struct source_file *files, int file_count, const char *breakpoints)
 {
   memset(&debugger, 0, sizeof(debugger));
+  debugger.files = files;
+  debugger.file_count = file_count;
   debugger.mode = DBG_STEP;
+  /* The worker serializes the immutable project indices as file:line. */
   const char *p = breakpoints;
   while (p && *p) {
     char *end;
-    long line = strtol(p, &end, 10);
-    while (*end == ' ' || *end == '\t') end++;
-    if (line > 0 && line <= UINT16_MAX && (!*end || *end == ',')) {
-      debugger.breaks[line / 8] |= 1u << (line % 8);
-      debugger.has_breaks = TRUE;
-      debugger.mode = DBG_CONTINUE;
+    long index = strtol(p, &end, 10);
+    if (end != p && *end == ':' && index >= 0 && index < file_count) {
+      long line = strtol(end + 1, &end, 10);
+      if (line > 0 && line <= UINT16_MAX && (!*end || *end == ',')) {
+        debugger.breaks[index][line / 8] |= 1u << (line % 8);
+        debugger.has_breaks = TRUE;
+        debugger.mode = DBG_CONTINUE;
+      }
     }
     p = strchr(end, ',');
     if (p) p++;
