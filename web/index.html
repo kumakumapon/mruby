@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#12151c">
+  <title>mruby Wasm Playground</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body data-state="idle">
+  <header>
+    <h1>
+      <svg class="gem" viewBox="0 0 40 36" aria-hidden="true">
+        <path fill="#ed4860" d="M0 12 9 1h22l9 11-20 23Z"/>
+        <path fill="#ff9b9a" d="m0 12 9-11 3 11 8-11 8 11 3-11 9 11Z"/>
+        <path fill="#ff697a" d="m12 12 8-11 8 11Z"/>
+        <path fill="#ac1f43" d="m28 12-8 23 20-23Z"/>
+        <path fill="#d02d4d" d="m0 12 20 23-8-23Z"/>
+      </svg>
+      mruby <span>Wasm Playground</span>
+    </h1>
+    <div class="actions">
+      <button id="run" type="button" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m6 4 13 8-13 8Z"/></svg>
+        実行
+      </button>
+      <button id="debug" type="button" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 14a6 6 0 0 0 12 0v-4H6Zm3-4V7a3 3 0 1 1 6 0v3M8 2l2 2m6-2-2 2M6 11 3 8m15 3 3-3M2 14h4m12 0h4M6 17l-3 3m15-3 3 3m-9-6v6"/></svg>
+        デバッグ
+      </button>
+      <button id="stop" type="button" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="1" fill="currentColor"/></svg>
+        停止
+      </button>
+    </div>
+  </header>
+  <main>
+    <section class="editor">
+      <div class="bar">
+        <h2><span class="ruby">◇</span> main.rb</h2>
+        <output id="status" role="status">読み込み中</output>
+      </div>
+      <div class="buffer">
+        <div id="gutter" aria-label="ブレークポイント"></div>
+        <div class="code">
+          <div id="marker" hidden></div>
+          <pre id="colors" aria-hidden="true"></pre>
+          <textarea id="source" aria-label="Ruby ソースコード" wrap="off"
+            spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off">def calc(x)
+  y = x * 2
+  puts y
+end
+calc(21)</textarea>
+        </div>
+      </div>
+      <div class="editor-info">
+        <span id="hint">行番号を押してブレークポイントを設定</span>
+        <span id="unsupported" hidden>WebAssembly JSPI に未対応のため、通常の実行のみ利用できます。</span>
+        <span id="position"></span>
+      </div>
+    </section>
+    <section class="input">
+      <h2 class="bar"><label for="stdin">標準入力</label></h2>
+      <textarea id="stdin" placeholder="gets で読み込む内容を実行前に入力" spellcheck="false"></textarea>
+    </section>
+    <section class="output">
+      <div class="bar">
+        <h2><span class="prompt">&gt;_</span> コンソール</h2>
+        <button id="clear" class="link" type="button">クリア</button>
+      </div>
+      <pre id="console" aria-label="コンソール出力" tabindex="0"></pre>
+    </section>
+    <aside>
+      <h2 class="bar">デバッガー <span id="location"></span></h2>
+      <div class="tools">
+        <button id="continue" type="button" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 5 11 7-11 7Zm15 0v14"/></svg>
+          続行
+        </button>
+        <button id="step" type="button" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M9 20h6"/></svg>
+          ステップイン
+        </button>
+        <button id="next" type="button" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13a9 9 0 0 1 18 0m-5-4 5 5 2-6M9 20h6"/></svg>
+          ステップオーバー
+        </button>
+      </div>
+      <h3>ブレークポイント <span id="count">0</span></h3>
+      <div id="breakpoints" class="list" data-empty="設定なし"></div>
+      <h3>ローカル変数</h3>
+      <dl id="locals" class="list" data-empty="一時停止すると値が表示されます"></dl>
+      <h3>コールスタック</h3>
+      <ol id="stack" class="list" data-empty="一時停止すると呼び出し元が表示されます"></ol>
+    </aside>
+  </main>
+  <footer>
+    <span>ブラウザ内で実行 · 制限時間 10 秒</span>
+    <a href="./LICENSES.txt" target="_blank" rel="noopener">ライセンス</a>
+  </footer>
+</body>
+</html>

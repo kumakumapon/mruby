@@ -78,14 +78,14 @@ make checkinstall
 
 ### ビルド時環境変数
 
-| 変数 | 説明 | 例 |
-|------|------|-----|
+| 変数           | 説明               | 例                        |
+| -------------- | ------------------ | ------------------------- |
 | `MRUBY_CONFIG` | ビルド設定ファイル | `debug`, `host-m32`, etc. |
-| `CC` | C コンパイラ | `gcc`, `clang` |
-| `CXX` | C++ コンパイラ | `g++`, `clang++` |
-| `LD` | リンカ | `gcc`, `clang` |
-| `CFLAGS` | C コンパイルフラグ | `-O2 -Wall` |
-| `LDFLAGS` | リンカフラグ | `-L/path/to/lib` |
+| `CC`           | C コンパイラ       | `gcc`, `clang`            |
+| `CXX`          | C++ コンパイラ     | `g++`, `clang++`          |
+| `LD`           | リンカ             | `gcc`, `clang`            |
+| `CFLAGS`       | C コンパイルフラグ | `-O2 -Wall`               |
+| `LDFLAGS`      | リンカフラグ       | `-L/path/to/lib`          |
 
 ### 例
 
@@ -144,7 +144,7 @@ $ rake all test
 ...
 Build summary:
   host  (-o build/host/bin/mruby)
-  
+
 Run tests ...
 
 [テスト結果]
@@ -268,11 +268,11 @@ rake test:mruby-fiber
 
 ### テスト対象範囲
 
-| テストタイプ | コマンド | ファイル | 内容 |
-|----------|---------|---------|------|
-| **ユニット** | `rake test` | test/t/*.rb | 各クラス/モジュール別 |
-| **バイナリ** | `rake bintest` | mrbgems/*/bintest/ | CLI ツール |
-| **統合** | `rake test` | test/t/ | 複数モジュール連携 |
+| テストタイプ | コマンド       | ファイル            | 内容                  |
+| ------------ | -------------- | ------------------- | --------------------- |
+| **ユニット** | `rake test`    | test/t/\*.rb        | 各クラス/モジュール別 |
+| **バイナリ** | `rake bintest` | mrbgems/\*/bintest/ | CLI ツール            |
+| **統合**     | `rake test`    | test/t/             | 複数モジュール連携    |
 
 ### 新しいテストの追加
 
@@ -484,7 +484,7 @@ MRB_API mrb_value mrb_awesome_new(mrb_state *mrb, const char *data);
 mrb_value
 mrb_awesome_new(mrb_state *mrb, const char *data)
 {
-  struct RAwesome *obj = mrb_obj_alloc(mrb, MRB_TT_OBJECT, 
+  struct RAwesome *obj = mrb_obj_alloc(mrb, MRB_TT_OBJECT,
                                        mrb->object_class);
   // 初期化コード
   return mrb_obj_value(obj);
@@ -657,7 +657,7 @@ http_get(mrb_state *mrb, mrb_value self)
 {
   const char *url;
   mrb_get_args(mrb, "z", &url);
-  
+
   // HTTP GET 実装
   return mrb_str_new_cstr(mrb, "response");
 }
@@ -864,22 +864,22 @@ docker-compose run test rake all test
 - クロスコンパイル: i686, armhf
 - 複数 Ruby バージョン
 
-**PR 提出時に自動実行**
+PR 提出時に自動実行
 
 ---
 
 ## リソース
 
-| リソース | URL/ファイル |
-|---------|-------------|
-| **公式サイト** | https://mruby.org |
-| **GitHub リポジトリ** | https://github.com/mruby/mruby |
-| **C API ドキュメント** | doc/guides/capi.md |
-| **Gem 開発ガイド** | doc/guides/mrbgems.md |
-| **ビルド設定** | doc/guides/compile.md |
-| **言語機能** | doc/guides/language.md |
-| **NEWS** | NEWS.md (変更履歴) |
-| **CONTRIBUTING** | CONTRIBUTING.md |
+| リソース               | URL/ファイル                     |
+| ---------------------- | -------------------------------- |
+| **公式サイト**         | <https://mruby.org>              |
+| **GitHub リポジトリ**  | <https://github.com/mruby/mruby> |
+| **C API ドキュメント** | doc/guides/capi.md               |
+| **Gem 開発ガイド**     | doc/guides/mrbgems.md            |
+| **ビルド設定**         | doc/guides/compile.md            |
+| **言語機能**           | doc/guides/language.md           |
+| **NEWS**               | NEWS.md (変更履歴)               |
+| **CONTRIBUTING**       | CONTRIBUTING.md                  |
 
 ---
 

@@ -5,13 +5,16 @@
 ## 最初に読む5ファイル（Critical）
 
 ### 1. README.md
+
 **ファイル**: `/home/user/mruby/README.md`
 
 **理由**:
+
 - プロジェクトの目的と利用例が簡潔に書かれている
 - ビルド方法の概要がある
 
 **注目する部分**:
+
 - Line 31-35: mruby の定義（軽量実装、ISO標準対応、バイトコード）
 - Line 37-42: ツール群の説明（mruby, mirb, mrbc, mrbtest）
 - Line 47-62: インストール方法
@@ -19,14 +22,17 @@
 ---
 
 ### 2. include/mruby.h
+
 **ファイル**: `/home/user/mruby/include/mruby.h`
 
 **理由**:
+
 - C API の全体像
 - 主要なデータ型、マクロ、関数宣言
 - mruby を埋め込む際の入り口
 
 **構成**（約 1500 行）:
+
 - Line 50-100: インクルード、基本マクロ
 - Line 200-400: 値表現（mrb_value, mrb_type）
 - Line 600-800: mrb_state 構造体定義
@@ -37,6 +43,7 @@
   - `mrb_define_class()`, `mrb_define_method()`
 
 **注目する関数**:
+
 ```c
 // ライフサイクル
 mrb_state* mrb_open(void);
@@ -59,20 +66,24 @@ mrb_value mrb_hash_new(mrb_state *mrb);
 ---
 
 ### 3. include/mruby/internal.h
+
 **ファイル**: `/home/user/mruby/include/mruby/internal.h`
 
 **理由**:
+
 - コア構造体の詳細定義
 - mrb_state, RBasic, RObject, RClass の完全な定義
 - 内部実装の全体像
 
 **構成**（43KB）:
+
 - VM コンテキスト構造体
 - メモリ管理構造体
 - クラス・オブジェクト構造体
 - ハッシュテーブル定義
 
 **注目する構造体**:
+
 ```c
 struct mrb_state {
   mrb_allocf allocf;             // メモリアロケータ
@@ -97,19 +108,23 @@ struct RClass {
 ---
 
 ### 4. src/vm.c（最初の 500 行）
+
 **ファイル**: `/home/user/mruby/src/vm.c`
 
 **理由**:
+
 - 仮想マシンの実行エンジンの入り口
 - バイトコード実行の中心ロジック
 - コンテキスト・スタック・フレーム管理
 
 **読み順**:
+
 1. Line 1-100: マクロ定義、定数
 2. Line 250-350: `mrb_vm_exec()` 関数の開始（メインループ）
 3. Line 400-500: オペコード処理の例（OP_MOVE, OP_LOADCONST等）
 
 **注目する関数**:
+
 ```c
 // メイン実行ループ
 mrb_value mrb_vm_exec(mrb_state *mrb, const mrb_irep *irep, mrb_value *regs);
@@ -128,20 +143,24 @@ struct mrb_callinfo {
 ---
 
 ### 5. Rakefile（最初の 50 行）
+
 **ファイル**: `/home/user/mruby/Rakefile`
 
 **理由**:
+
 - ビルドシステムの全体構成
 - タスク依存性の理解
 - ビルドフロー
 
 **構成**:
+
 - Line 1-10: 基本設定（MRUBY_ROOT, MRUBY_BUILD_HOST_IS_CYGWIN）
 - Line 11-20: `require "mruby/build"` でビルドシステムロード
 - Line 20-45: 設定ファイル読み込み
 - Line 50-70: タスク定義（:all, :test, :clean）
 
 **注目する部分**:
+
 ```ruby
 # ビルド設定ファイルロード
 MRUBY_CONFIG = MRuby::Build.mruby_config_path  # デフォルト: build_config/default.rb
@@ -164,55 +183,55 @@ load "#{MRUBY_ROOT}/tasks/test.rake"
 
 ### エントリーポイント (Project)
 
-| ツール | ファイル | 説明 | 重要度 |
-|--------|---------|------|--------|
-| **mruby** | mrbgems/mruby-bin-mruby/tools/mruby/mruby.c | インタプリタ | Critical |
-| **mirb** | mrbgems/mruby-bin-mirb/tools/mirb/ | REPL | Important |
-| **mrbc** | mrbgems/mruby-bin-mrbc/tools/mrbc/ | コンパイラ | Important |
+| ツール    | ファイル                                    | 説明         | 重要度    |
+| --------- | ------------------------------------------- | ------------ | --------- |
+| **mruby** | mrbgems/mruby-bin-mruby/tools/mruby/mruby.c | インタプリタ | Critical  |
+| **mirb**  | mrbgems/mruby-bin-mirb/tools/mirb/          | REPL         | Important |
+| **mrbc**  | mrbgems/mruby-bin-mrbc/tools/mrbc/          | コンパイラ   | Important |
 
 ### コア実装 (VM & GC)
 
-| ファイル | 行数 | 説明 | 重要度 |
-|---------|------|------|--------|
-| src/vm.c | 3000+ | 仮想マシン実行エンジン | **Critical** |
-| src/gc.c | 800+ | ガベージコレクション | **Critical** |
-| src/class.c | 4000+ | クラス・モジュールシステム | **Critical** |
-| include/mruby/value.h | 500+ | 値表現（Boxing） | Important |
+| ファイル              | 行数  | 説明                       | 重要度       |
+| --------------------- | ----- | -------------------------- | ------------ |
+| src/vm.c              | 3000+ | 仮想マシン実行エンジン     | **Critical** |
+| src/gc.c              | 800+  | ガベージコレクション       | **Critical** |
+| src/class.c           | 4000+ | クラス・モジュールシステム | **Critical** |
+| include/mruby/value.h | 500+  | 値表現（Boxing）           | Important    |
 
 ### 標準型実装
 
-| ファイル | 説明 | 重要度 |
-|---------|------|--------|
-| src/array.c | 配列実装 | Important |
-| src/hash.c | ハッシュ実装 | Important |
-| src/string.c | 文字列実装 | Important |
-| src/numeric.c | 数値型実装 | Important |
-| src/object.c | オブジェクト基盤 | Important |
-| src/kernel.c | Kernel メソッド | Important |
+| ファイル      | 説明             | 重要度    |
+| ------------- | ---------------- | --------- |
+| src/array.c   | 配列実装         | Important |
+| src/hash.c    | ハッシュ実装     | Important |
+| src/string.c  | 文字列実装       | Important |
+| src/numeric.c | 数値型実装       | Important |
+| src/object.c  | オブジェクト基盤 | Important |
+| src/kernel.c  | Kernel メソッド  | Important |
 
 ### 標準ライブラリ (Ruby)
 
-| ファイル | 説明 | 重要度 |
-|---------|------|--------|
-| mrblib/enum.rb | Enumerable 実装 | Important |
-| mrblib/array.rb | Array メソッド補完 | Reference |
-| mrblib/hash.rb | Hash メソッド補完 | Reference |
+| ファイル         | 説明                | 重要度    |
+| ---------------- | ------------------- | --------- |
+| mrblib/enum.rb   | Enumerable 実装     | Important |
+| mrblib/array.rb  | Array メソッド補完  | Reference |
+| mrblib/hash.rb   | Hash メソッド補完   | Reference |
 | mrblib/string.rb | String メソッド補完 | Reference |
 
 ### コンパイラ・パーサー
 
-| パッケージ | ファイル | 説明 | 重要度 |
-|----------|---------|------|--------|
-| mruby-compiler | mrbgems/mruby-compiler/ | Prism パーサー+コード生成 | Critical |
-| (presym) | lib/mruby/presym.rb | シンボル事前割り当て | Important |
-| (codegen) | mrbgems/mruby-compiler/core/codegen.c | IREP 生成 | Important |
+| パッケージ     | ファイル                              | 説明                      | 重要度    |
+| -------------- | ------------------------------------- | ------------------------- | --------- |
+| mruby-compiler | mrbgems/mruby-compiler/               | Prism パーサー+コード生成 | Critical  |
+| (presym)       | lib/mruby/presym.rb                   | シンボル事前割り当て      | Important |
+| (codegen)      | mrbgems/mruby-compiler/core/codegen.c | IREP 生成                 | Important |
 
 ### ビルドシステム
 
-| ファイル | 説明 | 重要度 |
-|---------|------|--------|
-| lib/mruby/build.rb | ビルド設定・実行 | Important |
-| lib/mruby/gem.rb | Gem 管理 | Important |
+| ファイル            | 説明             | 重要度    |
+| ------------------- | ---------------- | --------- |
+| lib/mruby/build.rb  | ビルド設定・実行 | Important |
+| lib/mruby/gem.rb    | Gem 管理         | Important |
 | lib/mruby/source.rb | ソースコンパイル | Reference |
 
 ---
@@ -240,12 +259,14 @@ int main(int argc, char **argv)
 ```
 
 **主要処理**:
+
 - Line 23-36: `struct _args` 定義（コマンド引数保持）
 - Line 46-67: usage() → ヘルプ表示
 - Line 69-77: mrb_extension_p() → .mrb 判定
 - Line 200-280: parse_args() → 引数パース実装
 
 **注目する呼び出し**:
+
 ```c
 // src/state.c で定義
 mrb_state *mrb_open(void);
@@ -332,6 +353,7 @@ mruby.c:main()
 ```
 
 **読むべきファイル順**:
+
 1. mrbgems/mruby-bin-mruby/tools/mruby/mruby.c:main() - エントリーポイント
 2. src/load.c:mrb_load_detect_file_cxt() - ファイルロード
 3. mrbgems/mruby-compiler/core/codegen.c - コード生成（簡単な例から）
@@ -367,6 +389,7 @@ src/array.c:mrb_ary_each() [C 実装]
 ```
 
 **読むべきファイル**:
+
 1. src/array.c - Array メソッド実装
 2. include/mruby/array.h - Array 構造体定義
 3. include/mruby/value.h - mrb_value boxing
@@ -380,6 +403,7 @@ h.each { |k, v| puts "#{k}: #{v}" }
 ```
 
 **読むべきファイル**:
+
 1. src/hash.c - Hash メソッド実装
 2. include/mruby/hash.h - Hash 構造体
 3. include/mruby/khash.h - Khash（ハッシュテーブル実装）
@@ -399,6 +423,7 @@ f.resume(5)  # → 10
 ```
 
 **読むべきファイル**:
+
 1. mrbgems/mruby-fiber/src/fiber.c - Fiber 実装
 2. mrbgems/mruby-fiber/mrbgem.rake - Gem ビルド
 3. src/proc.c - Proc（Fiber は Proc ベース）
@@ -408,9 +433,10 @@ f.resume(5)  # → 10
 
 ## 認証処理の追い方
 
-**mruby コアに認証機構なし**
+mruby コアに認証機構なし
 
 セキュリティが必要な場合：
+
 1. ホストアプリケーションで認証実装
 2. Gem で認証 Gem を追加
 3. C API で認証関数を Ruby に公開
@@ -578,6 +604,7 @@ lib/mruby/gem.rb でビルド統合
 ---
 
 **次のステップ**:
+
 - DEVELOPMENT_GUIDE.md で開発環境構築を学ぶ
 - 実際にビルド・テストを実行する
 - 小規模な機能追加で理解を深める

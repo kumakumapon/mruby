@@ -21,16 +21,16 @@
 
 ## 4. 主な機能
 
-| 機能 | 説明 |
-|------|------|
-| **Ruby 4.x 互換インタプリタ** | Ruby 4.x の構文とセマンティクスに準拠、ISO 15.3 標準に対応 |
-| **バイトコード コンパイル** | `mrbc` により Ruby スクリプトを .mrb (RiteBinary) 形式にコンパイル |
-| **C API** | mruby_state を介して C/C++ から Ruby オブジェクトを操作可能 |
-| **Gem パッケージ管理** | mrbgems による拡張ライブラリ（C/Ruby 混在可能） |
-| **対話シェル** | `mirb` により REPL 環境を提供 |
-| **デバッガ** | `mrdb` によるステップ実行、ブレークポイント設定 |
-| **クロスコンパイル対応** | 複数プラットフォーム向けビルド設定を持つ |
-| **単一ファイル化** | Amalgamation により mruby.c と mruby.h の単一ファイルに統合可能 |
+| 機能                          | 説明                                                               |
+| ----------------------------- | ------------------------------------------------------------------ |
+| **Ruby 4.x 互換インタプリタ** | Ruby 4.x の構文とセマンティクスに準拠、ISO 15.3 標準に対応         |
+| **バイトコード コンパイル**   | `mrbc` により Ruby スクリプトを .mrb (RiteBinary) 形式にコンパイル |
+| **C API**                     | mruby_state を介して C/C++ から Ruby オブジェクトを操作可能        |
+| **Gem パッケージ管理**        | mrbgems による拡張ライブラリ（C/Ruby 混在可能）                    |
+| **対話シェル**                | `mirb` により REPL 環境を提供                                      |
+| **デバッガ**                  | `mrdb` によるステップ実行、ブレークポイント設定                    |
+| **クロスコンパイル対応**      | 複数プラットフォーム向けビルド設定を持つ                           |
+| **単一ファイル化**            | Amalgamation により mruby.c と mruby.h の単一ファイルに統合可能    |
 
 ## 5. システム全体像
 
@@ -61,17 +61,17 @@
 
 ## 6. 使用技術
 
-| 分類 | 技術 | このプロジェクトでの役割 |
-|------|------|--------|
-| **実装言語** | C99 | コア VM、GC、標準クラス実装 |
-| **スクリプト言語** | Ruby | 標準メソッド、テストケース記述 |
-| **ビルドシステム** | Rake（Ruby） | ビルド、テスト、ドキュメント生成 |
-| **パーサー** | Prism (C言語) | Ruby コードの構文解析、AST 生成 |
-| **コンパイラ** | mruby-compiler | Ruby → バイトコード (IREP) コンパイル |
-| **ドキュメント** | YARD | C/Ruby API ドキュメント生成 |
-| **CI/CD** | GitHub Actions | 複数OS/コンパイラでの自動テスト |
-| **コード品質** | prek (pre-commit hook) | リント、フォーマット、YAML 検証 |
-| **ファジング** | libFuzzer (OSS-Fuzz) | セキュリティテスト |
+| 分類               | 技術                   | このプロジェクトでの役割              |
+| ------------------ | ---------------------- | ------------------------------------- |
+| **実装言語**       | C99                    | コア VM、GC、標準クラス実装           |
+| **スクリプト言語** | Ruby                   | 標準メソッド、テストケース記述        |
+| **ビルドシステム** | Rake（Ruby）           | ビルド、テスト、ドキュメント生成      |
+| **パーサー**       | Prism (C言語)          | Ruby コードの構文解析、AST 生成       |
+| **コンパイラ**     | mruby-compiler         | Ruby → バイトコード (IREP) コンパイル |
+| **ドキュメント**   | YARD                   | C/Ruby API ドキュメント生成           |
+| **CI/CD**          | GitHub Actions         | 複数OS/コンパイラでの自動テスト       |
+| **コード品質**     | prek (pre-commit hook) | リント、フォーマット、YAML 検証       |
+| **ファジング**     | libFuzzer (OSS-Fuzz)   | セキュリティテスト                    |
 
 ## 7. ディレクトリ構成
 
@@ -204,11 +204,11 @@ mrb_close() - クリーンアップ・メモリ解放
 int main() {
   // mruby_state を開く
   mrb_state *mrb = mrb_open();
-  
+
   // Ruby コードを実行
   const char *code = "puts 'Hello'";
   mrb_load_string(mrb, code);
-  
+
   // クローズ
   mrb_close(mrb);
 }
@@ -216,18 +216,18 @@ int main() {
 
 ## 9. 主要ユースケース
 
-| ユースケース | エントリーポイント | 主要モジュール | 説明 |
-|------------|------------|------------|------|
-| **Ruby スクリプト実行** | mruby.c:main() | src/vm.c, src/load.c | コマンドラインから .rb スクリプトを実行 |
-| **バイトコード実行** | mruby.c:main(-b) | src/load.c, src/dump.c | コンパイル済み .mrb ファイルを実行 |
-| **対話型実行** | mirb.c | src/vm.c, src/compile.c | REPL シェルで Ruby コードを実行 |
-| **C から Ruby 呼び出し** | C API: mrb_funcall() | include/mruby.h | C/C++ コードから Ruby メソッドを呼び出し |
-| **Ruby から C 呼び出し** | mrbgem.rake | lib/mruby/gem.rb | Gem 内の C 関数を Ruby から呼び出し |
-| **バイトコード生成** | mrbc.c:main() | src/compile.c | Ruby スクリプトを .mrb にコンパイル |
-| **スクリプト検証** | mruby.c:main(-c) | src/compile.c | Ruby スクリプトの文法チェック |
-| **クラス定義・拡張** | src/class.c | include/mruby/class.h | C から Ruby クラスを定義・拡張 |
-| **文字列・配列操作** | src/string.c, src/array.c | include/mruby/value.h | Ruby オブジェクトの生成・操作 |
-| **例外処理** | src/error.c | include/mruby/error.h | Ruby 例外のスロー・キャッチ |
+| ユースケース             | エントリーポイント        | 主要モジュール          | 説明                                     |
+| ------------------------ | ------------------------- | ----------------------- | ---------------------------------------- |
+| **Ruby スクリプト実行**  | mruby.c:main()            | src/vm.c, src/load.c    | コマンドラインから .rb スクリプトを実行  |
+| **バイトコード実行**     | mruby.c:main(-b)          | src/load.c, src/dump.c  | コンパイル済み .mrb ファイルを実行       |
+| **対話型実行**           | mirb.c                    | src/vm.c, src/compile.c | REPL シェルで Ruby コードを実行          |
+| **C から Ruby 呼び出し** | C API: mrb_funcall()      | include/mruby.h         | C/C++ コードから Ruby メソッドを呼び出し |
+| **Ruby から C 呼び出し** | mrbgem.rake               | lib/mruby/gem.rb        | Gem 内の C 関数を Ruby から呼び出し      |
+| **バイトコード生成**     | mrbc.c:main()             | src/compile.c           | Ruby スクリプトを .mrb にコンパイル      |
+| **スクリプト検証**       | mruby.c:main(-c)          | src/compile.c           | Ruby スクリプトの文法チェック            |
+| **クラス定義・拡張**     | src/class.c               | include/mruby/class.h   | C から Ruby クラスを定義・拡張           |
+| **文字列・配列操作**     | src/string.c, src/array.c | include/mruby/value.h   | Ruby オブジェクトの生成・操作            |
+| **例外処理**             | src/error.c               | include/mruby/error.h   | Ruby 例外のスロー・キャッチ              |
 
 ## 10. データの流れ
 
@@ -295,19 +295,19 @@ mruby が埋め込まれるホストアプリケーションの機能に依存�
 
 ### 12.1 ビルド時設定
 
-| 環境変数/設定 | 用途 | デフォルト |
-|-------------|------|--------|
-| `MRUBY_CONFIG` | ビルド設定ファイル選択 | build_config/default.rb |
-| `CC` | C コンパイラ | gcc |
-| `CXX` | C++ コンパイラ | g++ |
-| `LD` | リンカ | gcc |
-| `CFLAGS` | C コンパイルフラグ | 空 |
-| `LDFLAGS` | リンカフラグ | 空 |
-| `MRB_COMPILER_PRISM` | Prism コンパイラ使用 | no |
+| 環境変数/設定        | 用途                   | デフォルト              |
+| -------------------- | ---------------------- | ----------------------- |
+| `MRUBY_CONFIG`       | ビルド設定ファイル選択 | build_config/default.rb |
+| `CC`                 | C コンパイラ           | gcc                     |
+| `CXX`                | C++ コンパイラ         | g++                     |
+| `LD`                 | リンカ                 | gcc                     |
+| `CFLAGS`             | C コンパイルフラグ     | 空                      |
+| `LDFLAGS`            | リンカフラグ           | 空                      |
+| `MRB_COMPILER_PRISM` | Prism コンパイラ使用   | no                      |
 
 ### 12.2 実行時設定（build_config 内）
 
-**build_config/*.rb** で指定:
+**build_config/\*.rb** で指定:
 
 - `conf.cc` - コンパイラ設定
 - `conf.linker` - リンカ設定
@@ -319,13 +319,13 @@ mruby が埋め込まれるホストアプリケーションの機能に依存�
 
 ### 12.3 コンパイル時マクロ
 
-| マクロ | 効果 | 用途 |
-|-------|------|------|
-| `MRB_GC_STRESS` | 全アロケーション時に GC | メモリリークテスト |
-| `MRB_USE_DEBUG_HOOK` | デバッグフック有効 | デバッガ対応 |
-| `MRB_GC_FIXED_ARENA` | GC Arena を固定 | リアルタイムシステム |
-| `MRB_NO_STDIO` | stdio なしビルド | 組込システム |
-| `MRB_NO_GEMS` | Gem 機能無効 | 最小構成 |
+| マクロ               | 効果                    | 用途                 |
+| -------------------- | ----------------------- | -------------------- |
+| `MRB_GC_STRESS`      | 全アロケーション時に GC | メモリリークテスト   |
+| `MRB_USE_DEBUG_HOOK` | デバッグフック有効      | デバッガ対応         |
+| `MRB_GC_FIXED_ARENA` | GC Arena を固定         | リアルタイムシステム |
+| `MRB_NO_STDIO`       | stdio なしビルド        | 組込システム         |
+| `MRB_NO_GEMS`        | Gem 機能無効            | 最小構成             |
 
 ## 13. テスト
 
@@ -344,13 +344,13 @@ rake bintest
 
 ### 13.2 テスト構成
 
-| テスト種別 | 場所 | 内容 | 実行コマンド |
-|----------|------|------|----------|
-| **ユニット** | test/t/*.rb | クラス/モジュール毎のテスト | rake test |
-| **バイナリ** | mrbgems/*/bintest/ | コマンドラインツール | rake bintest |
-| **統合** | test/t/ | 複数モジュール連携 | rake test |
-| **Fuzz** | oss-fuzz/ | セキュリティテスト | GitHub Actions |
-| **カバレッジ** | (自動計測) | コードカバレッジ | GitHub Actions |
+| テスト種別     | 場所                | 内容                        | 実行コマンド   |
+| -------------- | ------------------- | --------------------------- | -------------- |
+| **ユニット**   | test/t/\*.rb        | クラス/モジュール毎のテスト | rake test      |
+| **バイナリ**   | mrbgems/\*/bintest/ | コマンドラインツール        | rake bintest   |
+| **統合**       | test/t/             | 複数モジュール連携          | rake test      |
+| **Fuzz**       | oss-fuzz/           | セキュリティテスト          | GitHub Actions |
+| **カバレッジ** | (自動計測)          | コードカバレッジ            | GitHub Actions |
 
 ### 13.3 テストフレームワーク
 
@@ -394,18 +394,18 @@ end
 
 ## 15. 用語集
 
-| 用語 | 説明 |
-|------|------|
-| **mruby_state** | Ruby インタプリタのグローバル状態。メモリ、GC、クラスシステムを保持 |
-| **IREP** | Intermediate Representation（中間表現）。バイトコード形式 |
-| **RiteBinary** | .mrb ファイル形式。コンパイル済み IREP |
-| **Gem / mrbgem** | mruby の拡張パッケージ。C/Ruby 混在可能 |
-| **Boxing** | オブジェクトポインタと値を統一表現すること（NaN boxing等） |
-| **GC Arena** | GC 保護領域。C API から確保したオブジェクトを GC から保護 |
+| 用語             | 説明                                                                               |
+| ---------------- | ---------------------------------------------------------------------------------- |
+| **mruby_state**  | Ruby インタプリタのグローバル状態。メモリ、GC、クラスシステムを保持                |
+| **IREP**         | Intermediate Representation（中間表現）。バイトコード形式                          |
+| **RiteBinary**   | .mrb ファイル形式。コンパイル済み IREP                                             |
+| **Gem / mrbgem** | mruby の拡張パッケージ。C/Ruby 混在可能                                            |
+| **Boxing**       | オブジェクトポインタと値を統一表現すること（NaN boxing等）                         |
+| **GC Arena**     | GC 保護領域。C API から確保したオブジェクトを GC から保護                          |
 | **Mark & Sweep** | GC アルゴリズム。マーク フェーズで参照を辿り、スイープフェーズで未使用メモリを回収 |
-| **Presym** | Pre-allocated Symbols。シンボル管理の最適化 |
-| **Amalgamation** | 単一ファイル化。全ソースを mruby.c, mruby.h に統合 |
-| **Toolchain** | コンパイラ、リンカ、アーカイバ等のツール設定 |
+| **Presym**       | Pre-allocated Symbols。シンボル管理の最適化                                        |
+| **Amalgamation** | 単一ファイル化。全ソースを mruby.c, mruby.h に統合                                 |
+| **Toolchain**    | コンパイラ、リンカ、アーカイバ等のツール設定                                       |
 
 ## 16. 不明点・確認が必要なこと
 
@@ -429,6 +429,7 @@ end
 ---
 
 **次のステップ**：
+
 - ARCHITECTURE.md で詳細なシステムアーキテクチャを確認
 - CODE_READING_GUIDE.md でコード読み順を理解
 - DEVELOPMENT_GUIDE.md で開発環境の構築方法を習得

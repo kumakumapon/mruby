@@ -12,6 +12,8 @@
   </a>
 </div>
 
+[WebAssembly playground — build and debug Ruby in the browser](web/README.md)
+
 ### Table of contents
 
 - [What is mruby](#what-is-mruby)
