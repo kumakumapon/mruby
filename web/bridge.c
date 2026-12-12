@@ -5,15 +5,22 @@
 #include <mruby/string.h>
 #include <string.h>
 
+enum { MAX_FILES = 32 };
+struct source_file {
+  const char *path;
+  const char *source;
+  size_t length;
+};
+
 #ifdef WEB_DEBUG
-EM_JS(void, snapshot_begin, (int line), {
-  Module.snapshot = {type: 'paused', line, locals: [], stack: []};
+EM_JS(void, snapshot_begin, (const char *path, int line), {
+  Module.snapshot = {type: 'paused', file: UTF8ToString(path), line, locals: [], stack: []};
 });
 EM_JS(void, snapshot_local, (const char *name, const char *value), {
   Module.snapshot.locals.push({name: UTF8ToString(name), value: UTF8ToString(value)});
 });
-EM_JS(void, snapshot_frame, (const char *name, int line), {
-  Module.snapshot.stack.push({name: UTF8ToString(name), line});
+EM_JS(void, snapshot_frame, (const char *name, const char *path, int line), {
+  Module.snapshot.stack.push({name: UTF8ToString(name), file: UTF8ToString(path), line});
 });
 EM_ASYNC_JS(int, snapshot_pause, (void), {
   return await Module.pause(Module.snapshot);
@@ -78,46 +85,82 @@ install_console(mrb_state *mrb)
     "end\n");
 }
 
-EM_JS(void, syntax_error, (int line, int column, const char *message), {
-  Module.syntaxError(line, column, UTF8ToString(message));
+EM_JS(void, syntax_error, (const char *path, int line, int column, const char *message), {
+  Module.syntaxError(UTF8ToString(path), line, column, UTF8ToString(message));
 });
 
-EMSCRIPTEN_KEEPALIVE int
-run_ruby(const char *source, const char *stdin_text, const char *breakpoints)
+/* Fresh contexts isolate top-level locals. The shared VM keeps definitions
+ * made by the libraries available to later files. */
+static int
+load_source(mrb_state *mrb, const struct source_file *file, mrb_bool check)
 {
+  int arena = mrb_gc_arena_save(mrb);
+  mrb_ccontext *ctx = mrb_ccontext_new(mrb);
+  if (!ctx) return 1;
+  ctx->capture_errors = TRUE;
+  ctx->no_exec = check;
+  mrb_ccontext_filename(mrb, ctx, file->path);
+#ifdef WEB_DEBUG
+  ctx->no_optimize = TRUE;
+#endif
+  struct mrb_parser_state *parser = mrb_parse_nstring(mrb, file->source, file->length, ctx);
+  int failed = !parser || parser->nerr;
+  if (parser && parser->nerr) {
+    const struct mrb_parser_message *first = &parser->error_buffer[0];
+    syntax_error(file->path, first->lineno, first->column, first->message ? first->message : "syntax error");
+    mrb_parser_free(parser);
+  }
+  else if (parser) {
+    mrb_load_exec(mrb, parser, ctx); /* consumes parser, even with no_exec */
+  }
+  mrb_ccontext_free(mrb, ctx);
+  mrb_gc_arena_restore(mrb, arena);
+  return failed || mrb->exc;
+}
+
+EMSCRIPTEN_KEEPALIVE int
+run_ruby(int file_count, const char *paths, const char *sources, const char *stdin_text,
+         const char *breakpoints, int check_only)
+{
+  if (file_count < 1 || file_count > MAX_FILES) return 1;
+  /* The worker supplies one NUL-terminated string per file in each buffer,
+   * in load order, with main.rb last. The buffers live for the whole call. */
+  struct source_file files[MAX_FILES];
+  for (int i = 0; i < file_count; i++) {
+    files[i].path = paths;
+    files[i].source = sources;
+    files[i].length = strlen(sources);
+    paths += strlen(paths) + 1;
+    sources += files[i].length + 1;
+  }
+
   mrb_state *mrb = mrb_open();
   if (MRB_OPEN_FAILURE(mrb)) {
     if (mrb) mrb_close(mrb);
     return 1;
   }
-  input = stdin_text;
-  install_console(mrb);
-  mrb_ccontext *ctx = mrb_ccontext_new(mrb);
-  if (!ctx || mrb->exc) {
-    mrb_print_error(mrb);
-    mrb_close(mrb);
-    return 1;
+  /* Collect a diagnostic for each invalid file before any user code runs. */
+  int failed = 0;
+  for (int i = 0; i < file_count && !mrb->exc; i++) {
+    failed |= load_source(mrb, &files[i], TRUE);
   }
-  ctx->capture_errors = TRUE;
-  mrb_ccontext_filename(mrb, ctx, "main.rb");
+  if (!failed && !check_only) {
+    input = stdin_text;
+    install_console(mrb);
 #ifdef WEB_DEBUG
-  ctx->no_optimize = TRUE;
-  debug_setup(mrb, breakpoints);
+    debug_setup(mrb, files, file_count, breakpoints);
 #endif
-  struct mrb_parser_state *parser = mrb_parse_nstring(mrb, source, strlen(source), ctx);
-  if (parser && parser->nerr) {
-    const struct mrb_parser_message *first = &parser->error_buffer[0];
-    syntax_error(first->lineno, first->column, first->message ? first->message : "syntax error");
-    mrb_parser_free(parser);
-    mrb_ccontext_free(mrb, ctx);
-    mrb_close(mrb);
-    return 1;
+    for (int i = 0; i < file_count && !mrb->exc && !failed; i++) {
+      failed = load_source(mrb, &files[i], FALSE);
+    }
+#ifdef WEB_DEBUG
+    mrb->code_fetch_hook = NULL;
+#endif
   }
-  mrb_load_exec(mrb, parser, ctx); /* consumes parser */
-  mrb->code_fetch_hook = NULL;
-  int failed = mrb->exc != NULL;
-  if (failed) mrb_print_error(mrb);
-  mrb_ccontext_free(mrb, ctx);
+  if (mrb->exc) {
+    mrb_print_error(mrb);
+    failed = 1;
+  }
   mrb_close(mrb);
   return failed;
 }

@@ -20,7 +20,11 @@ link() {
 }
 link run
 link debug -DWEB_DEBUG -sJSPI -sJSPI_EXPORTS=run_ruby
-cp web/index.html web/style.css web/*.js "$site/"
+cp web/index.html web/*.css web/*.js "$site/"
+# Only publish the names of gems linked by this build. The catalog determines
+# which features to show, and exercises its examples against the actual VM.
+ruby -rjson -e 'puts "export const activeGems = #{File.readlines(ARGV[0], chomp: true).to_json};"' \
+  build/web/mrbgems/active_gems.txt > "$site/gems.js"
 sdk=$(dirname "$(command -v emcc)")
 {
   for notice in LICENSE LEGAL mrbgems/mruby-compiler/vendor/prism/LICENSE.md; do

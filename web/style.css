@@ -13,7 +13,7 @@
 * { box-sizing: border-box; }
 body { max-width: 1920px; margin: auto; padding: 0 1.25rem; }
 h1, h2, h3, pre, p, ol, dl, dd { margin: 0; padding: 0; }
-header, footer, .bar, .actions, .tools, .editor-info, li {
+header, footer, .bar, .actions, .tools, .editor-info {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -23,6 +23,17 @@ h1 { display: flex; align-items: center; font-size: 1.45rem; letter-spacing: -.0
 .gem { width: 2.1rem; margin-right: .6rem; }
 h1 span { color: var(--muted); font: 500 1rem system-ui; margin-left: .65rem; letter-spacing: -.02em; }
 .actions, .tools { gap: .5rem; }
+.actions { margin-left: auto; }
+#projects {
+  width: min(14rem, 28vw);
+  background: var(--panel);
+  color: inherit;
+  border: 1px solid var(--edge);
+  border-radius: .5rem;
+  font: .85rem system-ui;
+  padding: .55rem;
+}
+header:has(#projects:not([hidden])) h1 span { display: none; }
 button {
   display: inline-flex;
   align-items: center;
@@ -39,10 +50,12 @@ button {
 }
 button:hover:not(:disabled) { background: #303a4b; }
 button:disabled { opacity: .5; cursor: default; }
+button[hidden] { display: none; }
 button svg { width: 1.05rem; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; fill: none; }
-#run { background: var(--red); color: #23070d; border-color: transparent; }
-#run:hover:not(:disabled) { background: #ff8395; }
-#stop:enabled, .ruby, .stderr, [data-state=error] #status { color: var(--red); }
+#run, #confirm-delete, #save-file { background: var(--red); color: #23070d; border-color: transparent; }
+#run:hover:not(:disabled), #confirm-delete:hover, #save-file:hover { background: #ff8395; }
+#stop:enabled, #delete-file, .stderr, [data-state=error] #status { color: var(--red); }
+#examples { color: #b7d9ff; }
 main {
   display: grid;
   height: calc(100dvh - 7.7rem);
@@ -72,13 +85,72 @@ aside { grid-area: debug; overflow: auto; }
   flex: none;
 }
 h2 { font-size: .87rem; font-weight: 600; }
-.editor h2, #location { font-family: var(--mono); }
-.ruby, .prompt { margin-right: .4rem; font: bold 1rem var(--mono); }
+#location { font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 65%; }
+.prompt { margin-right: .4rem; font: bold 1rem var(--mono); }
 .prompt, [data-state=done] #status { color: #7de0be; }
 #status, .link, .editor-info, footer, #location { color: var(--muted); font-size: .78rem; }
 #status::before { display: inline-block; content: ""; margin-right: .5rem; width: .45rem; height: .45rem; border-radius: 50%; background: currentColor; }
 [data-state=paused] #status, #location { color: #ffcf85; }
 [data-state=running] #status { color: #80cafe; }
+.files { padding-left: 0; gap: .55rem; }
+#tabs { display: flex; position: relative; height: 100%; overflow-x: auto; scrollbar-width: thin; }
+#tabs button {
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  border-right: 1px solid var(--edge);
+  border-radius: 0;
+  padding: 0 1rem;
+  font: .9rem var(--mono);
+  max-width: min(100%, 19rem);
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: none;
+}
+#tabs button:focus-visible { outline-offset: -3px; }
+#tabs button:hover { background: #232a36; }
+#tabs button[aria-selected=true] { color: inherit; background: var(--panel); box-shadow: inset 0 2px var(--red); }
+#tabs button::before { content: '◇'; margin-right: .5rem; color: var(--red); }
+#status { white-space: nowrap; margin-left: auto; }
+#add-file { flex: none; gap: .25rem; }
+#file-tools:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: .35rem .7rem;
+  border-bottom: 1px solid var(--edge);
+  font-size: .74rem;
+  color: var(--muted);
+  min-height: 2.65rem;
+}
+#library-tools { flex: none; }
+#library-tools button { font-size: .78rem; padding: .25rem .5rem; color: #e6ebf4; }
+#file-dialog {
+  width: min(92vw, 26rem);
+  padding: 1.5rem;
+  border: 1px solid #3c4555;
+  border-radius: .8rem;
+  background: var(--panel);
+  color: inherit;
+  box-shadow: 0 1rem 3rem #0006;
+}
+#file-dialog::backdrop { background: #03060d99; }
+#file-dialog h2 { margin-bottom: 1rem; font-size: 1.05rem; }
+#file-dialog p, #name-field label { color: var(--muted); font-size: .85rem; line-height: 1.65; overflow-wrap: anywhere; }
+#file-name {
+  display: block;
+  width: 100%;
+  border: 1px solid #3c4555;
+  border-radius: .5rem;
+  color: inherit;
+  background: #0e1118;
+  padding: .65rem .8rem;
+  margin: .35rem 0;
+  font: 1rem var(--mono);
+}
+#file-dialog #file-error { color: var(--red); margin-top: .5rem; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: .6rem; margin-top: 1.5rem; }
 .buffer, .code { display: flex; flex: 1; min-width: 0; min-height: 0; overflow: hidden; position: relative; }
 #gutter { position: relative; flex: none; min-width: 3.8rem; border-right: 1px solid var(--edge); overflow: hidden; }
 #gutter button {
@@ -127,7 +199,19 @@ textarea:focus { box-shadow: inset 0 0 0 1px #799ec5; }
 .comment { color: #8f9cb1; }
 .editor-info { padding: .45rem 1rem; border-top: 1px solid var(--edge); }
 #console { white-space: pre-wrap; overflow-wrap: anywhere; }
-#console:empty::before { content: "実行結果がここに表示されます"; }
+#console:empty::before { content: attr(data-empty); }
+.diagnostic {
+  display: inline;
+  color: var(--red);
+  max-width: 100%;
+  padding: 0 .35rem;
+  margin-right: .5rem;
+  font: inherit;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+  text-underline-offset: .15em;
+}
 #console:empty, ::placeholder, .list:empty { color: #93a0b5; font: .83rem/1.6 system-ui; }
 .link { background: transparent; border: none; padding: .3rem; }
 .tools { padding: 1rem .75rem; gap: .35rem; }
@@ -139,28 +223,54 @@ h3 { padding: .85rem 1rem .3rem; border-top: 1px solid var(--edge); font-size: .
 #count { color: var(--muted); margin-left: .4rem; }
 .list { padding: .5rem 1rem 1rem; font: .88rem/1.6 var(--mono); max-height: 25vh; overflow: auto; overflow-wrap: anywhere; }
 .list:empty::before { content: attr(data-empty); }
-#breakpoints button { margin: 0 .3rem .3rem 0; padding: .25rem .5rem; font: .84rem var(--mono); }
+#breakpoints button { margin: 0 .3rem .3rem 0; padding: .25rem .5rem; font: .84rem var(--mono); max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 #breakpoints button::before { content: "●"; color: var(--red); }
 dl:not(:empty) { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: .45rem; }
 dd { color: #9ae1bb; white-space: pre-wrap; }
-li { gap: .5rem; padding-bottom: .35rem; }
-li code { flex-shrink: 0; }
+#stack { list-style: none; }
+#stack button {
+  padding: .3rem 0;
+  width: 100%;
+  justify-content: space-between;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  font: inherit;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#stack button:hover code { text-decoration: underline; }
+#stack code { text-align: right; }
 footer { padding: .75rem 0; }
 a { color: inherit; text-underline-offset: .2em; }
 a:hover { color: white; }
+@media (max-width: 1100px) {
+  .actions button { padding-inline: .65rem; }
+  #projects { width: 11rem; }
+}
 @media (max-width: 930px) {
   body { padding: 0 .75rem; }
+  .actions { width: 100%; }
+  .actions button { flex: auto; }
+  #projects { width: min(14rem, 50vw); }
   main { height: auto; grid-template-columns: 1fr 1fr; grid-template-rows: 50dvh 12rem auto;
     grid-template-areas: "editor editor" "output input" "debug debug"; }
   .tools button { flex-direction: row; }
 }
 @media (max-width: 660px) {
   header { gap: .7rem; padding: .8rem 0; }
-  .actions { width: 100%; }
-  .actions button { padding: .65rem .35rem; flex: auto; }
-  main { grid-template-columns: 100%; grid-template-rows: max(18rem, 43dvh) 7rem 11rem auto;
+  .actions { display: grid; grid-template-columns: repeat(6, 1fr); gap: .4rem; }
+  .actions button { padding: .55rem .2rem; grid-column: span 2; font-size: .8rem; }
+  #examples, #check { grid-column: span 3; }
+  main { grid-template-columns: 100%; grid-template-rows: max(21rem, 45dvh) 7rem 11rem auto;
     grid-template-areas: "editor" "input" "output" "debug"; }
   #source, #colors { padding-inline: .65rem; }
+  #add-file span { display: none; }
+  #add-file { padding: .4rem; }
+  .files { padding-right: .5rem; gap: .2rem; }
+  #tabs button { padding-inline: .5rem; font-size: .8rem; }
+  #file-tools:not([hidden]) { padding: .3rem .5rem; font-size: .68rem; }
+  #library-tools button { padding: .35rem; }
   #stdin { font-size: 1rem; }
   .editor-info, footer { font-size: .69rem; }
   .tools button { flex-direction: column; font-size: .7rem; }

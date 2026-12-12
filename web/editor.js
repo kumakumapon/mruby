@@ -1,0 +1,342 @@
+import { maxFiles, validatePath } from './runtime.js';
+
+const byId = id => document.getElementById(id);
+
+function element(tag, text) {
+  const item = document.createElement(tag);
+  item.textContent = text;
+  return item;
+}
+
+// Each workspace owns its files, including their cursor, viewport and stops.
+// Renaming and reordering only change the path or order of these same objects.
+function makeFile({ path, source = '', breakpoints = [] }) {
+  const lines = source.split('\n').length;
+  const stops = new Set(breakpoints.filter(line => line > 0 && line <= lines));
+  return { path, source, breakpoints: stops, start: 0, end: 0, top: 0, left: 0 };
+}
+
+export function setupEditor({ canDebug, onChange }) {
+  const source = byId('source');
+  const input = byId('stdin');
+  const gutter = byId('gutter');
+  const colors = byId('colors');
+  const marker = byId('marker');
+  const tabs = byId('tabs');
+  const projects = byId('projects');
+  const workspaces = [];
+  let project;
+  let lineCount;
+  let location;
+  let currentLine = 0;
+
+  // Highlight common tokens for readability. The textarea is the only source
+  // of program text; never interpret user code or VM output as HTML.
+  function highlight() {
+    const code = source.value;
+    const enabled = code.length < 32000;
+    source.classList.toggle('highlighted', enabled);
+    colors.replaceChildren();
+    if (!enabled) return;
+    const tokens = /#.*|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\b(?:def|end|if|else|elsif|unless|case|when|do|while|until|class|module|return|begin|rescue|ensure|break|next|nil|true|false|puts|print|gets|raise|\d+(?:\.\d+)?)\b|\b\w+(?=\()/g;
+    const fragment = document.createDocumentFragment();
+    let offset = 0;
+    for (const { index, 0: token } of code.matchAll(tokens)) {
+      const span = element('span', token);
+      span.className = token[0] === '#' ? 'comment' :
+        /^["']/.test(token) ? 'string' : /^\d/.test(token) ? 'number' :
+        code[index + token.length] === '(' ? 'method' : 'keyword';
+      fragment.append(code.slice(offset, index), span);
+      offset = index + token.length;
+    }
+    fragment.append(code.slice(offset), '\n');
+    colors.append(fragment);
+  }
+
+  // A virtual gutter keeps a file with many short lines cheap to edit.
+  function drawEditor(center = false) {
+    const style = getComputedStyle(source);
+    const height = parseFloat(style.lineHeight);
+    const top = parseFloat(style.paddingTop);
+    const y = top + (currentLine - 1) * height;
+    if (center && currentLine) {
+      if (y < source.scrollTop || y + height > source.scrollTop + source.clientHeight) {
+        source.scrollTop = y - source.clientHeight / 2;
+      }
+      source.scrollLeft = 0;
+    }
+    colors.style.width = source.clientWidth + 'px';
+    colors.style.height = source.clientHeight + 'px';
+    colors.scrollTop = source.scrollTop;
+    colors.scrollLeft = source.scrollLeft;
+    marker.hidden = !currentLine;
+    marker.style.top = (y - source.scrollTop) + 'px';
+
+    const first = Math.max(1, Math.floor((source.scrollTop - top) / height) + 1);
+    const end = Math.min(lineCount, first + Math.ceil(source.clientHeight / height) + 1);
+    const nodes = document.createDocumentFragment();
+    for (let n = first; n <= end; n++) {
+      const button = element('button', n);
+      button.dataset.line = n;
+      button.style.top = (top + (n - 1) * height - source.scrollTop) + 'px';
+      button.setAttribute('aria-label', n + ' 行目のブレークポイント');
+      button.setAttribute('aria-pressed', project.active.breakpoints.has(n));
+      if (n === currentLine) button.setAttribute('aria-current', 'line');
+      button.disabled = source.readOnly || !canDebug;
+      nodes.append(button);
+    }
+    gutter.replaceChildren(nodes);
+  }
+
+  function drawBreakpoints() {
+    const list = byId('breakpoints');
+    list.replaceChildren();
+    for (const file of project.files) {
+      for (const line of [...file.breakpoints].sort((a, b) => a - b)) {
+        const label = file.path + ':' + line;
+        const button = element('button', label + ' ×');
+        button.disabled = source.readOnly;
+        button.setAttribute('aria-label', label + ' のブレークポイントを解除');
+        button.onclick = () => toggleBreakpoint(file, line);
+        list.append(button);
+      }
+    }
+    byId('count').textContent = list.childElementCount;
+  }
+
+  function toggleBreakpoint(file, line) {
+    if (file.breakpoints.has(line)) file.breakpoints.delete(line);
+    else file.breakpoints.add(line);
+    drawBreakpoints();
+    drawEditor();
+  }
+  gutter.onclick = event => {
+    const line = Number(event.target.dataset.line);
+    if (line && canDebug && !source.readOnly) toggleBreakpoint(project.active, line);
+  };
+  gutter.onwheel = event => {
+    if (source.scrollHeight > source.clientHeight) {
+      event.preventDefault();
+      source.scrollTop += event.deltaY;
+    }
+  };
+  source.onscroll = () => drawEditor();
+  new ResizeObserver(() => drawEditor()).observe(source);
+
+  function updatePosition() {
+    const lines = source.value.slice(0, source.selectionStart).split('\n');
+    byId('position').textContent = lines.length + ' 行 ' + (Array.from(lines.at(-1)).length + 1) + ' 列';
+  }
+  document.addEventListener('selectionchange', updatePosition);
+
+  function updateCode() {
+    const file = project.active;
+    file.source = source.value;
+    lineCount = file.source.split('\n').length;
+    for (const line of file.breakpoints) {
+      if (line > lineCount) file.breakpoints.delete(line);
+    }
+    gutter.style.width = (String(lineCount).length + 5) + 'ch';
+    highlight();
+    updatePosition();
+  }
+
+  source.oninput = () => {
+    updateCode();
+    onChange();
+  };
+
+  function insert(code) {
+    source.focus();
+    source.setRangeText(code, source.selectionStart, source.selectionEnd, 'end');
+    source.oninput();
+  }
+
+  function controls() {
+    const { files, active } = project;
+    const index = files.indexOf(active);
+    const locked = source.readOnly;
+    projects.disabled = locked;
+    byId('add-file').disabled = locked || files.length >= maxFiles;
+    byId('file-tools').hidden = files.length === 1;
+    byId('library-tools').hidden = active.path === 'main.rb';
+    byId('rename-file').disabled = byId('delete-file').disabled = locked;
+    byId('move-left').disabled = locked || index === 0;
+    byId('move-right').disabled = locked || index >= files.length - 2;
+  }
+
+  function drawTabs() {
+    tabs.replaceChildren();
+    project.files.forEach((file, index) => {
+      const active = file === project.active;
+      const tab = element('button', file.path);
+      tab.id = 'file-' + index;
+      tab.title = file.path;
+      tab.dataset.path = file.path;
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-controls', 'buffer');
+      tab.setAttribute('aria-selected', active);
+      tab.tabIndex = active ? 0 : -1;
+      tab.onclick = () => {
+        select(file);
+        tabs.children[index].focus({ preventScroll: true });
+      };
+      if (active) byId('buffer').setAttribute('aria-labelledby', tab.id);
+      tabs.append(tab);
+    });
+    controls();
+    const tab = tabs.querySelector('[aria-selected="true"]');
+    tabs.scrollLeft = tab.offsetLeft + tab.offsetWidth / 2 - tabs.clientWidth / 2;
+  }
+
+  tabs.onkeydown = event => {
+    const n = project.files.length;
+    const index = project.files.indexOf(project.active);
+    const keys = { ArrowLeft: (index + n - 1) % n, ArrowRight: (index + 1) % n, Home: 0, End: n - 1 };
+    if (Object.hasOwn(keys, event.key)) {
+      event.preventDefault();
+      tabs.children[keys[event.key]].click();
+    }
+  };
+
+  function remember() {
+    Object.assign(project.active, {
+      start: source.selectionStart, end: source.selectionEnd, direction: source.selectionDirection,
+      top: source.scrollTop, left: source.scrollLeft
+    });
+  }
+
+  function select(file) {
+    if (project.active === file) return;
+    if (project.active) remember();
+    project.active = file;
+    source.value = file.source;
+    source.setSelectionRange(file.start, file.end, file.direction);
+    source.setAttribute('aria-label', file.path + ' の Ruby ソースコード');
+    drawTabs();
+    updateCode();
+    source.scrollTop = file.top;
+    source.scrollLeft = file.left;
+    currentLine = location?.file === file.path ? location.line : 0;
+    drawEditor();
+  }
+
+  function switchProject(index) {
+    if (project) {
+      remember();
+      project.stdin = input.value;
+    }
+    project = workspaces[index];
+    projects.value = index;
+    projects.hidden = workspaces.length === 1;
+    input.value = project.stdin;
+    const file = project.active ?? project.files.at(-1);
+    project.active = null;
+    select(file);
+    if (workspaces.length > 1) onChange(true);
+  }
+  projects.onchange = () => switchProject(projects.selectedIndex);
+
+  function openProject(files, title) {
+    const index = workspaces.length;
+    workspaces.push({ files: files.map(makeFile), stdin: '' });
+    const label = index ? '作例 ' + index + (title ? ' · ' + title : '') : '自分のコード';
+    projects.add(new Option(label, index));
+    switchProject(index);
+  }
+
+  function move(delta) {
+    const { files, active } = project;
+    const i = files.indexOf(active);
+    if (i + delta < 0 || i + delta >= files.length - 1) return;
+    files.splice(i, 1);
+    files.splice(i + delta, 0, active);
+    drawTabs();
+    onChange();
+  }
+  byId('move-left').onclick = () => move(-1);
+  byId('move-right').onclick = () => move(1);
+
+  const dialog = byId('file-dialog');
+  const name = byId('file-name');
+  const error = byId('file-error');
+  function editFile(action) {
+    const deleting = action === 'delete';
+    const adding = action === 'add';
+    byId('file-title').textContent = deleting ? 'ファイルの削除' : adding ? 'ライブラリの追加' : 'ファイル名の変更';
+    byId('name-field').hidden = byId('save-file').hidden = deleting;
+    byId('delete-message').hidden = byId('confirm-delete').hidden = !deleting;
+    byId('delete-message').textContent = project.active.path + ' とそのブレークポイントを削除します。この操作は取り消せません。';
+    byId('save-file').textContent = adding ? '追加' : '変更';
+    error.textContent = '';
+    name.value = adding ? 'lib/library.rb' : project.active.path;
+    dialog.showModal();
+    if (deleting) byId('cancel-file').focus();
+    else {
+      name.focus();
+      name.setSelectionRange(4, name.value.length - 3);
+    }
+    byId('file-form').onsubmit = event => {
+      event.preventDefault();
+      const { files, active } = project;
+      if (deleting) {
+        files.splice(files.indexOf(active), 1);
+        select(files.at(-1));
+      } else {
+        const path = name.value;
+        const duplicate = files.some(file => file.path.normalize() === path.normalize() && (adding || file !== active));
+        error.textContent = validatePath(path) || (duplicate ? '同じ名前のファイルがすでにあります。' : '');
+        if (error.textContent) return name.focus();
+        if (adding) {
+          const file = makeFile({ path });
+          files.splice(files.length - 1, 0, file);
+          select(file);
+        } else {
+          active.path = path;
+          source.setAttribute('aria-label', path + ' の Ruby ソースコード');
+          drawTabs();
+        }
+      }
+      dialog.close();
+      onChange();
+      source.focus();
+    };
+  }
+  byId('add-file').onclick = () => editFile('add');
+  byId('rename-file').onclick = () => editFile('rename');
+  byId('delete-file').onclick = () => editFile('delete');
+  byId('cancel-file').onclick = () => dialog.close();
+
+  function reveal(position, focus = false) {
+    location = position;
+    const file = project.files.find(file => file.path === position.file);
+    if (!file) return;
+    select(file);
+    currentLine = position.line;
+    drawEditor(true);
+    if (focus) source.focus();
+    // Compiler offsets have already been converted from UTF-8 bytes to UTF-16.
+    if (position.offset != null) {
+      source.setSelectionRange(position.offset, position.offset);
+      updatePosition();
+    }
+  }
+
+  function resetLocation(locked) {
+    location = null;
+    currentLine = 0;
+    source.readOnly = input.readOnly = locked;
+    controls();
+    drawBreakpoints();
+    drawEditor();
+  }
+
+  function snapshot() {
+    return project.files.map(({ path, source, breakpoints }) => ({
+      path, source, breakpoints: [...breakpoints]
+    }));
+  }
+
+  openProject([{ path: 'main.rb', source: source.value }]);
+  return { insert, openProject, reveal, resetLocation, snapshot };
+}

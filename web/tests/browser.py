@@ -44,28 +44,30 @@ def serve():
             server.shutdown()
 
 
+def click(page, button, state):
+    page.locator("#" + button).click()
+    expect(page.locator("body")).to_have_attribute("data-state", state, timeout=15_000)
+
+
 def check_ui(page, debug):
-    body = page.locator("body")
     output = page.locator("#console")
-
-    def click(button, state):
-        page.locator("#" + button).click()
-        expect(body).to_have_attribute("data-state", state, timeout=15_000)
-
     page.locator("#source").fill('puts "こんにちは、" + gets.chomp')
     page.locator("#stdin").fill("世界\n")
     start = perf_counter()
-    click("run", "done")
+    click(page, "run", "done")
     expect(output).to_have_text("こんにちは、世界")
     print(f"First Run (click to output): {(perf_counter() - start) * 1000:.0f} ms")
 
     # An unbounded program must not block the main thread or poison the next VM.
     page.locator("#source").fill("loop do\nend")
-    click("run", "running")
-    click("stop", "stopped")
+    click(page, "run", "running")
+    click(page, "stop", "stopped")
     page.locator("#source").fill('puts "again"')
-    click("run", "done")
+    click(page, "run", "done")
     expect(output).to_have_text("again")
+    click(page, "check", "done")
+    expect(page.locator("#status")).to_have_text("構文 OK")
+    expect(output).to_be_empty()
 
     if not debug:
         expect(page.locator("#unsupported")).to_be_visible()
@@ -76,20 +78,134 @@ def check_ui(page, debug):
     breakpoint = page.locator('#gutter button[data-line="3"]')
     breakpoint.click()
     expect(breakpoint).to_have_attribute("aria-pressed", "true")
-    click("debug", "paused")
+    click(page, "debug", "paused")
     expect(output).to_be_empty()
     expect(page.locator("#locals")).to_contain_text("42")
     expect(page.locator("#stack")).to_contain_text("calc")
     expect(page.locator("#stack")).to_contain_text("main.rb:3")
-    click("continue", "done")
+    click(page, "continue", "done")
     expect(output).to_have_text("42")
 
     # Reaching the breakpoint cannot depend on finishing the program first.
     page.locator("#source").fill("n = 0\nwhile true\n  n += 1\nend")
-    click("debug", "paused")
+    click(page, "debug", "paused")
     expect(page.locator("#location")).to_have_text("main.rb:3")
-    click("stop", "stopped")
+    click(page, "stop", "stopped")
     expect(output).to_be_empty()
+
+
+def check_examples_ui(page, debug):
+    page.reload()
+    source = page.locator("#source")
+    output = page.locator("#console")
+    search = page.locator("#example-search")
+    preview = page.locator("#example-code")
+    source.fill("# before\n# after")
+    source.evaluate("el => el.setSelectionRange(9, 9)")
+    page.locator("#examples").click()
+    search.fill("条件分岐")
+    page.locator('#example-list [data-example="if"]').click()
+    assert "if " in preview.input_value() and preview.input_value().endswith("end")
+    search.fill("Math.sqrt")
+    page.locator('#example-list [data-example="math"]').click()
+    assert "Math.sqrt(" in preview.input_value()
+    expect(page.locator("#example-expected")).to_be_visible()
+    expect(page.locator("#example-pause")).to_be_visible()
+    snippet = "puts Math.sqrt(25)\n"
+    preview.fill(snippet + "raise")
+    preview.evaluate("(el, n) => el.setSelectionRange(0, n)", len(snippet))
+    page.locator("#example-insert").click()
+    edited = "# before\n" + snippet + "# after"
+    expect(source).to_have_value(edited)
+    expect(output).to_be_empty()
+    click(page, "run", "done")
+    expect(output).to_have_text("5.0")
+
+    page.locator("#clear").click()
+    page.locator("#examples").click()
+    search.fill("require_relative")
+    page.locator('#example-list [data-example="require_relative"]').click()
+    expect(page.locator("#example-unavailable")).to_be_visible()
+    page.locator('[data-alternative="geometry"]').click()
+    page.locator("#example-open").click()
+    expect(output).to_be_empty()
+    expect(page.locator("#projects")).to_have_value("1")
+    if debug:
+        click(page, "debug", "paused")
+        expect(page.locator('#tabs [aria-selected="true"]')).to_have_attribute(
+            "data-path", "lib/geometry.rb")
+        expect(output).to_be_empty()
+        expect(source).not_to_be_editable()
+        expect(page.locator("#delete-file")).to_be_disabled()
+        page.locator("#stack li button").filter(has_text="main.rb:3").first.click()
+        expect(page.locator('#tabs [aria-selected="true"]')).to_have_attribute("data-path", "main.rb")
+        click(page, "continue", "paused")
+        expect(output).to_have_text("5.0")
+        click(page, "continue", "done")
+    else:
+        click(page, "run", "done")
+    expect(output).to_have_text("5.0\n13.0")
+    page.locator("#projects").select_option("0")
+    expect(source).to_have_value(edited)
+
+
+def check_files_ui(page, debug):
+    def name_file(action, path):
+        page.locator("#" + action).click()
+        page.locator("#file-name").fill(path)
+        page.locator("#save-file").click()
+
+    source = page.locator("#source")
+    output = page.locator("#console")
+    first_line = page.locator('#gutter button[data-line="1"]')
+    source.fill('print "C"')
+    name_file("add-file", "lib/a.rb")
+    source.fill('print "A"')
+    name_file("add-file", "lib/a.rb")
+    expect(page.locator("#file-error")).to_be_visible()
+    page.locator("#cancel-file").click()
+    name_file("add-file", "lib/b.rb")
+    source.fill('puts "日本語" + )')
+    page.locator('#tabs [data-path="main.rb"]').click()
+    click(page, "check", "error")
+    expect(page.locator("#diagnostic")).to_contain_text("lib/b.rb:1:14")
+    expect(output).to_contain_text("SyntaxError")
+    page.locator('#tabs [data-path="main.rb"]').click()
+    page.locator("#diagnostic").click()
+    expect(source).to_have_value('puts "日本語" + )')
+    assert source.evaluate("el => el.selectionStart") == 13
+
+    source.fill('print "B"')
+    page.locator("#move-left").click()
+    click(page, "run", "done")
+    expect(output).to_have_text("BAC")
+    page.locator('#tabs [data-path="lib/b.rb"]').click()
+    if debug:
+        first_line.click()
+    name_file("rename-file", "lib/new.rb")
+    if debug:
+        expect(first_line).to_have_attribute("aria-pressed", "true")
+        click(page, "debug", "paused")
+        expect(page.locator("#location")).to_have_text("lib/new.rb:1")
+        click(page, "continue", "done")
+        expect(output).to_have_text("BAC")
+    page.locator('#tabs [data-path="lib/new.rb"]').click()
+    page.locator("#delete-file").click()
+    page.locator("#confirm-delete").click()
+    expect(page.locator('#tabs [data-path="lib/new.rb"]')).to_have_count(0)
+    name_file("add-file", "lib/new.rb")
+    expect(first_line).to_have_attribute("aria-pressed", "false")
+    expect(page.locator("#breakpoints button")).to_have_count(0)
+    source.fill('def fail_here\n  raise "oops"\nend')
+    page.locator('#tabs [data-path="main.rb"]').click()
+    source.fill("fail_here")
+    click(page, "run", "error")
+    expect(page.locator("#diagnostic")).to_have_text("lib/new.rb:2")
+    expect(output).to_contain_text("oops")
+    page.locator('#tabs [data-path="main.rb"]').click()
+    page.locator("#diagnostic").click()
+    expect(page.locator('#tabs [aria-selected="true"]')).to_have_attribute("data-path", "lib/new.rb")
+    expect(page.locator('#gutter [aria-current="line"]')).to_have_attribute("data-line", "2")
 
 
 class Session:
@@ -125,6 +241,96 @@ class Session:
 
     def resume(self, action, expected="done"):
         return self.command("resume", action, expected)
+
+    def project(self, files, expected="done", **options):
+        return self.command("start", dict(files=files, **options), expected)
+
+
+def ruby(path, source, *breakpoints):
+    return dict(path=path, source=source, breakpoints=breakpoints)
+
+
+def check_files(vm):
+    main = ruby("main.rb", "puts Counter.n")
+    one = ruby("lib/先.rb", 'print "1"\nclass Counter; def self.n; 7; end; end\nsecret = 42')
+    two = ruby("lib/two.rb", 'print "2"')
+    for libs, order in [([one, two], "12"), ([two, one], "21")]:
+        vm.project([*libs, main])
+        assert vm.output == order + "7\n", vm.output
+    # The class survives across files, but a top-level local must not.
+    unbound = [one, ruby("main.rb", "puts secret")]
+    assert vm.project(unbound, checkOnly=True)["checkOnly"] and not vm.output
+    error = vm.project(unbound, "error")
+    assert error["file"] == "main.rb" and "secret" in error["message"], error
+
+    bad = ruby("lib/bad.rb", '# 😀\nputs "日本語" + )')
+    for check in (True, False):
+        error = vm.project([one, bad, ruby("main.rb", "x = )")], "error", checkOnly=check)
+        assert not vm.output, "The first library ran before all files compiled"
+        assert [(d["file"], d["line"]) for d in error["diagnostics"]] == [
+            ("lib/bad.rb", 2), ("main.rb", 1)], error
+        # Column is 1-based in characters. Offset counts UTF-16 units including the emoji.
+        assert (error["file"], error["line"], error["column"], error["offset"]) == (
+            "lib/bad.rb", 2, 14, 18), error
+    broken = ruby("lib/problem.rb", 'def problem\n  raise "failure"\nend')
+    error = vm.project([broken, ruby("main.rb", "problem")], "error")
+    assert (error["file"], error["line"]) == ("lib/problem.rb", 2), error
+    assert "failure" in error["message"], error
+
+    for path in ("/lib/f.rb", "lib/../f.rb", "https://example.invalid/f.rb", "lib/先.rb"):
+        vm.project([one, ruby(path, ""), main], "error")
+        assert not vm.output, path
+    for files in [
+        [ruby("lib/a.rb", "#" * 65536), ruby("main.rb", "#" * 65537)],
+        [ruby("lib/a.rb", "\n" * 65535), main],
+        [ruby(f"lib/f{i}.rb", "") for i in range(32)] + [main],
+    ]:
+        error = vm.project(files, "error")
+        assert "上限" in error["message"], error
+
+
+def check_examples(vm, debug):
+    examples = vm.page.evaluate("""async () => {
+        const {examples} = await import(new URL('./examples.js', location.href));
+        return examples.filter(item => item.available);
+    }""")
+    assert {item["category"] for item in examples} == {"文法", "ライブラリ"}
+    for item in examples:
+        vm.project(item["files"])
+        assert vm.output == item["expected"], (item["id"], vm.output)
+        if debug:
+            [(path, line)] = [(f["path"], n) for f in item["files"] for n in f["breakpoints"]]
+            pause = vm.project(item["files"], line, debug=True)
+            assert pause["file"] == path, (item["id"], pause)
+            names = {v["name"] for v in pause["locals"]}
+            assert set(item["variables"]) <= names, (item["id"], names)
+            vm.command("stop", None, "stopped")
+    print(f"{len(examples)} available examples matched Wasm output")
+    if debug:
+        geometry = next(item for item in examples if item["id"] == "geometry")
+        check_geometry(vm, geometry["files"])
+
+
+def check_geometry(vm, files):
+    lib, main = files
+    pause = vm.project(files, 4, debug=True)
+    for x, y, squared, output in [(3, 4, 25, ""), (5, 12, 169, "5.0\n")]:
+        if output:
+            pause = vm.resume("continue", 4)
+        assert pause["file"] == "lib/geometry.rb" and vm.output == output, pause
+        values = {v["name"]: v["value"] for v in pause["locals"]}
+        assert [values[k] for k in ("x", "y", "squared")] == list(map(str, (x, y, squared)))
+        stack = [(f["file"], f["line"]) for f in pause["stack"]]
+        assert stack[:2] == [("lib/geometry.rb", 4), ("main.rb", 3)], stack
+    vm.resume("continue")
+    assert vm.output == "5.0\n13.0\n", vm.output
+
+    caller = [dict(lib, breakpoints=[]), dict(main, breakpoints=[3])]
+    for command, path, line in [("step", "lib/geometry.rb", 3), ("next", "main.rb", 4)]:
+        assert vm.project(caller, 3, debug=True)["file"] == "main.rb"
+        assert vm.resume(command, line)["file"] == path
+        assert not vm.output
+        vm.command("stop", None, "stopped")
 
 
 def check_run(vm):
@@ -236,10 +442,14 @@ def main():
     if not path and args.browser == "chromium":
         path = os.getenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
     with sync_playwright() as pw, (nullcontext(args.url) if args.url else serve()) as url:
-        browser = getattr(pw, args.browser).launch(executable_path=path)
+        proxy = os.getenv("PLAYWRIGHT_PROXY") if args.url else None
+        browser = getattr(pw, args.browser).launch(
+            executable_path=path, proxy={"server": proxy} if proxy else None)
         errors = []
         page = browser.new_page()
         page.on("pageerror", lambda e: errors.append(str(e)))
+        requests = []
+        page.context.on("request", lambda r: requests.append((r.method, r.url)))
         page.goto(url)
         debug = page.evaluate("""async () => {
             const {supportsDebug} = await import(new URL('./runtime.js', location.href));
@@ -248,8 +458,12 @@ def main():
         print(args.browser, browser.version, "JSPI:", debug)
         assert debug or args.browser != "chromium", "Chromium CI must exercise JSPI"
         check_ui(page, debug)
+        check_examples_ui(page, debug)
+        check_files_ui(page, debug)
         vm = Session(page)
         check_run(vm)
+        check_files(vm)
+        check_examples(vm, debug)
         if debug:
             check_debug(vm)
         check_timeout(vm, debug)
@@ -260,6 +474,8 @@ def main():
             page.add_init_script("delete WebAssembly.Suspending; delete WebAssembly.promising;")
             page.reload()
             check_ui(page, False)
+        for method, target in requests:
+            assert method == "GET" and target.startswith(url) and not urlsplit(target).query, target
         assert not errors, errors
         browser.close()
         print("PASS")
