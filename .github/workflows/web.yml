@@ -1,0 +1,84 @@
+name: WebAssembly playground
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      pages_enabled: ${{ steps.pages.outputs.enabled }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+        with:
+          ruby-version: "3.3"
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Build mruby for the web
+        env:
+          EMSDK_VERSION: "4.0.23"
+        run: |
+          sdk="$RUNNER_TEMP/emsdk"
+          git clone --depth 1 --branch "$EMSDK_VERSION" https://github.com/emscripten-core/emsdk.git "$sdk"
+          test "$(git -C "$sdk" rev-parse HEAD)" = c0bb220cb6e6f4e0fabb6f6db9efd53390ef5e56
+          "$sdk/emsdk" install "$EMSDK_VERSION"
+          "$sdk/emsdk" activate "$EMSDK_VERSION"
+          source "$sdk/emsdk_env.sh"
+          web/build.sh
+      - name: Install Playwright browsers
+        run: |
+          python3 -m pip install playwright==1.62.0
+          python3 -m playwright install --with-deps chromium firefox webkit
+      - name: Test in Chromium
+        run: python3 web/tests/browser.py --browser chromium
+      - name: Test in Firefox
+        run: python3 web/tests/browser.py --browser firefox
+      - name: Test in WebKit
+        run: python3 web/tests/browser.py --browser webkit
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+        with:
+          path: build/web/site
+      - name: Check Pages availability
+        id: pages
+        if: >-
+          github.repository == 'kumakumapon/mruby' && github.ref == 'refs/heads/master' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          enabled=$(gh api "repos/$GITHUB_REPOSITORY" --jq .has_pages)
+          case "$enabled" in
+            true) ;;
+            false) echo "::warning::GitHub Pages is disabled. Enable Pages with GitHub Actions as the source and run this workflow again to deploy." ;;
+            *) echo "::error::Unexpected Pages availability response"; exit 1 ;;
+          esac
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.pages_enabled == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
