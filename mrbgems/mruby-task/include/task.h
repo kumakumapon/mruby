@@ -33,6 +33,16 @@ enum {
   MRB_TASK_REASON_QUEUE = 0x08,  /* Waiting for queue item */
 };
 
+/*
+ * When a Task#raise reaches the task (the modes of CRuby's
+ * Thread.handle_interrupt)
+ */
+enum {
+  MRB_TASK_RAISE_IMMEDIATE   = 0,  /* wherever the task stopped */
+  MRB_TASK_RAISE_ON_BLOCKING = 1,  /* only at a wait */
+  MRB_TASK_RAISE_NEVER       = 2,  /* held until the mode changes */
+};
+
 struct mrb_task_queue;
 
 /*
@@ -51,6 +61,8 @@ typedef struct mrb_task {
   uint8_t status;                  /* Current status (TASKSTATUS enum) */
   uint8_t reason;                  /* Wait reason (TASKREASON enum) */
   volatile uint8_t timeslice;      /* Remaining ticks while RUNNING */
+  uint8_t raise_mode;              /* MRB_TASK_RAISE_* */
+  mrb_bool raise_woken;            /* woken from a wait to take t->raise */
   mrb_value name;                  /* Optional task name */
 
   /* Wait-specific data - mutually exclusive based on reason field */
@@ -70,6 +82,7 @@ typedef struct mrb_task {
 
   struct mrb_context c;            /* Execution context (stack, callinfo, etc) */
   struct mrb_context *parked;      /* Fiber the last slice stopped in, else NULL */
+  struct RObject *raise;           /* Exception to raise when next resumed, else NULL */
 } mrb_task;
 
 /* Normalize a freshly computed wakeup deadline so it can never equal the
@@ -116,6 +129,12 @@ mrb_task_normalize_wakeup(uint32_t deadline)
  * GC integration
  */
 void mrb_task_mark_all(mrb_state *mrb);
+
+/* Raise the pending Task#raise of t, if its mode lets it reach a wait. Every
+ * place that parks a task calls this first. */
+void mrb_task_raise_at_wait(mrb_state *mrb, mrb_task *t);
+/* Set the raise mode of t and answer the old one */
+uint8_t mrb_task_set_raise_mode(mrb_state *mrb, mrb_task *t, uint8_t mode);
 
 /*
  * Core task scheduler API
@@ -245,7 +264,7 @@ MRB_API mrb_task_queue_push_result mrb_task_queue_push(mrb_state *mrb, mrb_value
  * Nesting-safe scheduler-IRQ exclusion.
  *
  * The HAL primitives (mrb_task_disable_irq/mrb_task_enable_irq) are not
- * required to nest (sigprocmask on POSIX, plain interrupt enable/disable
+ * required to nest (plain interrupt enable/disable
  * on microcontrollers): a naive inner enable would reopen the exclusion
  * for its outer section. Nesting does happen — GC marking
  * (mrb_task_mark_all) excludes the tick, and a GC cycle can be triggered

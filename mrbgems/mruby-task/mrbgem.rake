@@ -5,6 +5,8 @@ MRuby::Gem::Specification.new('mruby-task') do |spec|
 
   # The tests resume fibers and ask for Fiber.current inside tasks.
   spec.add_test_dependency 'mruby-fiber', core: 'mruby-fiber'
+  # Task::Queue storage tests set instance variables.
+  spec.add_test_dependency 'mruby-metaprog', core: 'mruby-metaprog'
 
   # Enable task scheduler globally (required for vm.c integration)
   spec.build.defines << 'MRB_USE_TASK_SCHEDULER'
@@ -19,6 +21,12 @@ MRuby::Gem::Specification.new('mruby-task') do |spec|
     end
 
     ports = spec.build.effective_ports
+
+    # ports/posix/ runs its ticker on a pthread; a libc older than glibc
+    # 2.34 keeps pthread_create in a library of its own
+    if ports.include?('posix') && !spec.for_windows?
+      spec.linker.libraries << 'pthread'
+    end
 
     # ports/glib/ needs glib-2.0 (GSource, GMainContext, GRecMutex) and
     # gthread-2.0 (GThread). On modern distros gthread-2.0 is a transparent

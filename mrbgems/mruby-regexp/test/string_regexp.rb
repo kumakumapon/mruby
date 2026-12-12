@@ -1398,3 +1398,347 @@ assert("String#sub / #gsub / #scan / #split raise where a search hits a limit") 
   assert_equal ["b", fits + "c"], t.scan(re)
   assert_equal [], t.split(re)
 end
+
+assert("String#split updates $~ across limit, capture, zero-width, and \\K edge cases") do
+  # limit == 0 and limit < 0 end on a miss and clear $~
+  "seed" =~ /seed/
+  assert_equal ["a", "b", "c"], "a,b,c".split(/,/)
+  assert_nil $~
+
+  "seed" =~ /seed/
+  assert_equal ["a", "b", ""], "a,b,".split(/,/, -1)
+  assert_nil $~
+
+  # limit == 1 returns without searching and leaves $~ untouched
+  "seed" =~ /seed/
+  assert_equal ["a,b,c"], "a,b,c".split(/,/, 1)
+  assert_equal "seed", $~[0]
+
+  # limit > 1 stops early and publishes the last separator match
+  assert_equal ["a", "b,c"], "a,b,c".split(/,/, 2)
+  assert_equal ",", $~[0]
+  assert_equal 1, $~.begin(0)
+  assert_equal 2, $~.end(0)
+
+  # captures (including unmatched optional groups) and $~
+  assert_equal ["a", ",", "b", ";", "c"], "a,b;c".split(/(,)|(;)/)
+  assert_nil $~
+
+  assert_equal ["a", ",", "b;c"], "a,b;c".split(/(,)|(;)/, 2)
+  assert_equal ",", $~[0]
+  assert_equal ",", $~[1]
+  assert_nil $~[2]
+
+  # a walk that ends on an empty match at the end clears $~ too: CRuby
+  # searches once more from past the end, and misses
+  "seed" =~ /seed/
+  assert_equal ["a"], "a".split(/$/)
+  assert_nil $~
+
+  "seed" =~ /seed/
+  assert_equal ["a", "b"], "ab".split(/(?:)/)
+  assert_nil $~
+
+  "seed" =~ /seed/
+  assert_equal [], "abc".split(/.*/)
+  assert_nil $~
+
+  "seed" =~ /seed/
+  assert_equal [], "".split(/x*/)
+  assert_nil $~
+
+  # \K preserves match start/end on early stop and clears on miss
+  assert_equal ["a", ",cd"], "ab,cd".split(/a\Kb/, 2)
+  assert_equal "b", $~[0]
+  assert_equal 1, $~.begin(0)
+  assert_equal 2, $~.end(0)
+
+  "seed" =~ /seed/
+  assert_equal ["a", ",cd"], "ab,cd".split(/a\Kb/)
+  assert_nil $~
+
+  # mutating source after split does not affect returned captures or fields
+  src = ("x" * 40) + "," + ("y" * 40) + "," + ("z" * 40)
+  parts = src.split(/(,)/)
+  src.replace("mutated")
+  assert_equal [("x" * 40), ",", ("y" * 40), ",", ("z" * 40)], parts
+end
+
+assert("String#sub! / #gsub! single-pass miss, match, captures, and argument conversion") do
+  # miss clears $~ and returns nil without mutating
+  "seed" =~ /seed/
+  s = "hello world".dup
+  assert_nil s.sub!(/xyz/, "!")
+  assert_equal "hello world", s
+  assert_nil $~
+
+  "seed" =~ /seed/
+  assert_nil s.gsub!(/xyz/, "!")
+  assert_equal "hello world", s
+  assert_nil $~
+
+  "seed" =~ /seed/
+  assert_nil s.gsub!(/xyz/) { flunk "block called on miss" }
+  assert_equal "hello world", s
+  assert_nil $~
+
+  "seed" =~ /seed/
+  assert_nil s.gsub!(/xyz/, "xyz" => "!")
+  assert_equal "hello world", s
+  assert_nil $~
+
+  # match publishes captures in $~ and returns self
+  s = "a1 b2 c3".dup
+  assert_same s, s.sub!(/([a-z])(\d)/, '\2\1')
+  assert_equal "1a b2 c3", s
+  assert_equal "a1", $~[0]
+  assert_equal "a", $~[1]
+  assert_equal "1", $~[2]
+
+  s = "a1 b2 c3".dup
+  assert_same s, s.gsub!(/([a-z])(\d)/, '\2\1')
+  assert_equal "1a 2b 3c", s
+  assert_equal "c3", $~[0]
+  assert_equal "c", $~[1]
+  assert_equal "3", $~[2]
+
+  # non-String replacement converted via to_s even on miss, after frozen check
+  calls = 0
+  rep = Object.new
+  rep.define_singleton_method(:to_s) do
+    calls += 1
+    "X"
+  end
+  assert_nil "abc".dup.sub!(/z/, rep)
+  assert_equal 1, calls
+  assert_nil "abc".dup.gsub!(/z/, rep)
+  assert_equal 2, calls
+  assert_raise(FrozenError) { "abc".freeze.sub!(/z/, rep) }
+  assert_raise(FrozenError) { "abc".freeze.gsub!(/z/, rep) }
+  assert_equal 2, calls
+  s = "abc".dup
+  assert_same s, s.sub!(/b/, 9)
+  assert_equal "a9c", s
+  s = "aba".dup
+  assert_same s, s.gsub!(/a/, 9)
+  assert_equal "9b9", s
+
+  # raising during replacement expansion preserves $~ / $& for the successful match
+  "seed" =~ /seed/
+  assert_raise(IndexError) { "abc".dup.sub!(/(b)/, '\k<missing>') }
+  assert_equal "b", $&
+  assert_equal "b", $~[1]
+
+  "seed" =~ /seed/
+  assert_raise(IndexError) { "abc".dup.gsub!(/(b)/, '\k<missing>') }
+  assert_equal "b", $&
+  assert_equal "b", $~[1]
+
+  "seed" =~ /seed/
+  assert_raise(RuntimeError) { "abc".dup.sub!(/(b)/, '\k<unclosed') }
+  assert_equal "b", $&
+
+  "seed" =~ /seed/
+  assert_raise(RuntimeError) { "abc".dup.gsub!(/(b)/, '\k<unclosed') }
+  assert_equal "b", $&
+
+  # raising on a later execution-limit error preserves $~ / $& from the last match
+  if Regexp.const_defined?(:STACK_LIMIT)
+    boom = "b" + ("a" * (2 * Regexp::STACK_LIMIT)) + "c"
+    pat = /b|(?:(?>a))*c/
+    "seed" =~ /seed/
+    assert_raise(RegexpError) { boom.split(pat) }
+    assert_equal "b", $&
+
+    "seed" =~ /seed/
+    assert_raise(RegexpError) { boom.dup.gsub!(pat, "X") }
+    assert_equal "b", $&
+  end
+end
+
+assert("Regexp.escape batched fast path preserves plain, special, and embedded NUL") do
+  assert_equal "", Regexp.escape("")
+  assert_equal "abcdef0123_", Regexp.escape("abcdef0123_")
+  assert_equal "a\0b", Regexp.escape("a\0b")
+  assert_equal "a\\.\0b\\nc", Regexp.escape("a.\0b\nc")
+  assert_equal "\\n\\t\\r\\f\\v", Regexp.escape("\n\t\r\f\v")
+  assert_equal "\\\\\\.\\*\\+\\?\\|\\(\\)\\[\\]\\{\\}\\^\\$\\#\\-\\ ",
+               Regexp.escape("\\.*+?|()[]{}^$#- ")
+  assert_equal "\\.start", Regexp.escape(".start")
+  assert_equal "end\\.", Regexp.escape("end.")
+  assert_equal "a\\ b\\-c\\#d", Regexp.escape("a b-c#d")
+end
+
+assert("String#gsub literal uses two-end search on repetitive subjects") do
+  s = "a" * 10000
+  assert_equal s, s.gsub("aaaaaab", "x")
+  assert_nil $~
+  assert_equal ("a" * 9994) + "x", (s + "b").gsub("aaaaaab", "x")
+  assert_equal "aaaaaab", $~[0]
+end
+
+assert("String#scan with literal String fast path") do
+  # Normal, non-overlapping, metacharacters, $~, MatchData#regexp
+  assert_equal ["ab", "ab"], "abxab".scan("ab")
+  assert_equal 3, $~.begin(0)
+  assert_equal 5, $~.end(0)
+  assert_equal(/ab/, $~.regexp)
+
+  assert_equal ["aa"], "aaa".scan("aa")
+  assert_equal [".*", ".*"], ".*foo.*".scan(".*")
+  assert_equal(/\.\*/, $~.regexp)
+
+  # Miss clears $~
+  "abc" =~ /b/
+  assert_equal [], "abc".scan("z")
+  assert_nil $~
+
+  # Empty literal pattern
+  assert_equal ["", "", "", ""], "abc".scan("")
+  assert_equal 3, $~.begin(0)
+  assert_equal(//, $~.regexp)
+  assert_equal [""], "".scan("")
+  assert_equal 0, $~.begin(0)
+
+  # Many matches (exercises GC arena restore inside loop)
+  many = ("ab" * 300).scan("ab")
+  assert_equal 300, many.size
+  assert_equal "ab", many[299]
+
+  if __ENCODING__ == "UTF-8"
+    assert_equal ["あ", "あ"], "あいうあ".scan("あ")
+    assert_equal 3, $~.begin(0)
+    assert_equal(/あ/, $~.regexp)
+    assert_equal ["", "", "", ""], "あいう".scan("")
+    assert_equal 3, $~.begin(0)
+
+    # Binary subject and raw-byte / invalid UTF-8 literals
+    assert_equal ["", "", "", ""], "あ".b.scan("")
+    assert_equal ["\x81".b], "あ".b.scan("\x81")
+    assert_equal ["\x81".b], "あ".b.scan("\x81".b)
+    assert_equal [], "あ".scan("\x81")
+    assert_equal [], "あ".scan("\x81".b)
+    assert_equal [], "あ".scan("\xE3".b)
+    assert_equal ["あ"], "あ".scan("\xE3\x81\x82".b)
+
+    # Invalid UTF-8 subject still raises ArgumentError
+    assert_raise(ArgumentError) { "\xFF".scan("a") }
+    assert_raise(ArgumentError) { ("a" + "\xFF").scan("a") }
+  end
+end
+
+assert("String#sub and String#sub! block/Hash forms without temp subseqs") do
+  # Block: shorter, equal, longer replacements
+  assert_equal "hXo", "hello".sub(/ell/) { "X" }
+  assert_equal "hELLo", "hello".sub(/ell/) { |m| m.upcase }
+  assert_equal "h123456o", "hello".sub(/ell/) { "123456" }
+  assert_equal "Xhello", "hello".sub(/\A/) { "X" }
+  assert_equal "helloX", "hello".sub(/\z/) { "X" }
+
+  # Hash: hit and miss
+  assert_equal "h1o", "hello".sub(/ell/, { "ell" => "1" })
+  assert_equal "ho", "hello".sub(/ell/, {})
+
+  # sub! with block and Hash
+  s = "hello".dup
+  assert_equal "h123456o", s.sub!(/ell/) { "123456" }
+  assert_equal "h123456o", s
+  s = "hello".dup
+  assert_equal "h1o", s.sub!(/ell/, { "ell" => "1" })
+  assert_equal "h1o", s
+
+  # sub! block changing receiver content and encoding in place (same byte length)
+  if __ENCODING__ == "UTF-8" && "".respond_to?(:encoding)
+    s = "あxい".dup
+    s.sub!(/x/) { s.replace(s.b); "Y" }
+    assert_equal "あYい".b, s
+    assert_equal Encoding::BINARY, s.encoding
+
+    # Binary source with high bytes in sub (block) preserves BINARY
+    b = "\xFFx\xFE".b
+    r = b.sub(/x/) { "Y" }
+    assert_equal "\xFFY\xFE".b, r
+    assert_equal Encoding::BINARY, r.encoding
+  end
+end
+
+assert("String#sub/gsub/sub!/gsub!, start_with?, Regexp.union, and MatchData tail captures") do
+  # sub/sub! with longer, shorter, and empty non-backslash replacements (re_sub_build path)
+  s = ("a" * 50 + "X" + "b" * 50)
+  assert_equal ("a" * 50 + "YYYYYYYYYY" + "b" * 50), s.sub(/X/, "YYYYYYYYYY")
+  assert_equal ("a" * 50 + "YYYYYYYYYY" + "b" * 50), s.sub("X", "YYYYYYYYYY")
+  assert_equal ("a" * 50 + "b" * 50), s.sub(/X/, "")
+  assert_equal ("a" * 50 + "b" * 50), s.sub("X", "")
+
+  # sub! and gsub! on large shared strings + frozen check (mrb_str_replace_str path)
+  base = "hello world " * 40
+  a = base.dup
+  assert_equal base.sub("world", "mruby"), a.sub!("world", "mruby")
+  assert_equal base.sub("world", "mruby"), a
+  b = base.dup
+  assert_equal base.gsub("world", "mruby"), b.gsub!("world", "mruby")
+  assert_equal base.gsub("world", "mruby"), b
+  assert_equal "hello world " * 40, base
+  # Frozen receiver raises before/during sub!/gsub!
+  f = "hello world".dup.freeze
+  assert_raise(FrozenError) { f.sub!(/world/, "x") }
+  assert_raise(FrozenError) { f.gsub!(/world/, "x") }
+  # Frozen mid-block raises in str_assign
+  m = "hello world".dup
+  assert_raise(FrozenError) { m.sub!(/world/) { m.freeze; "x" } }
+
+  # Encoding preservation on binary subjects (re_mark_spliced after re_sub_build)
+  if "".respond_to?(:b) && "".respond_to?(:encoding)
+    r1 = "\xFF".b.sub("\xFF", "a")
+    assert_equal "a".b, r1
+    assert_equal Encoding::BINARY, r1.encoding
+
+    r2 = "\xFF".b.sub(/\xFF/n, "a")
+    assert_equal "a".b, r2
+    assert_equal Encoding::BINARY, r2.encoding
+
+    r3 = "\xFF".b.dup
+    r3.sub!("\xFF", "longer_ascii")
+    assert_equal "longer_ascii".b, r3
+    assert_equal Encoding::BINARY, r3.encoding
+
+    r4 = "\xFFx\xFF".b.gsub("\xFF", "a")
+    assert_equal "axa".b, r4
+    assert_equal Encoding::BINARY, r4.encoding
+
+    r5 = "abc".sub("b", "\xFF".b)
+    assert_equal "a\xFFc".b, r5
+    assert_equal Encoding::BINARY, r5.encoding
+
+    if __ENCODING__ == "UTF-8"
+      r6 = "abc".sub("b", "x".b)
+      assert_equal "axc", r6
+      assert_equal Encoding::UTF_8, r6.encoding
+    end
+  end
+
+  # start_with? single Regexp fast path (no RArray allocation) + multi-arg fallback
+  assert_true "foobar".start_with?(/foo/)
+  assert_equal "foo", $~[0]
+  assert_false "foobar".start_with?(/bar/)
+  assert_nil $~
+  assert_true "foobar".start_with?("baz", /foo/)
+  assert_false "foobar".start_with?("baz", /bar/)
+
+  # Regexp.union direct escaping via re_escape_cat
+  u = Regexp.union("a.b", "c+d\n\t", /e\d+/, "plain")
+  assert_true u.match?("a.b")
+  assert_false u.match?("axb")
+  assert_true u.match?("c+d\n\t")
+  assert_true u.match?("e42")
+  assert_true u.match?("plain")
+
+  # MatchData tail captures[] array across dup/clone/equality/many groups
+  md = "a1b2c3d4".match(/(a)(1)(b)(2)(c)(3)(d)(4)/)
+  dup_md = md.dup
+  assert_equal md, dup_md
+  assert_equal ["a", "1", "b", "2", "c", "3", "d", "4"], dup_md.captures
+  assert_equal "a1b2c3d4", dup_md[0]
+  assert_equal [0, 8], dup_md.offset(0)
+  assert_equal [7, 8], dup_md.offset(8)
+end

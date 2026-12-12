@@ -7,6 +7,23 @@ class IOError < StandardError; end
 class EOFError < IOError; end
 
 class IO
+  # What read_nonblock and write_nonblock raise when nothing can be done
+  # without waiting: IO::WaitReadable and IO::WaitWritable are what a caller
+  # rescues, and the EAGAIN errors are them, under Errno::EAGAIN where
+  # mruby-errno is in the build, else under IOError.
+  module WaitReadable; end
+  module WaitWritable; end
+
+  class EAGAINWaitReadable < (Object.const_defined?(:Errno) ? Errno::EAGAIN : IOError)
+    include WaitReadable
+  end
+
+  class EAGAINWaitWritable < (Object.const_defined?(:Errno) ? Errno::EAGAIN : IOError)
+    include WaitWritable
+  end
+end
+
+class IO
   #
   # call-seq:
   #   IO.open(fd, mode="r" [, opt])                -> io
@@ -45,6 +62,12 @@ class IO
   # Runs the specified command as a subprocess; the subprocess's standard input
   # and output will be connected to the returned IO object.
   #
+  # A command of "-" forks this program instead: the parent gets the IO
+  # object and the child nil, its standard input and output being the
+  # other ends. With a block the child runs the block with nil and exits.
+  # Where a process cannot fork, as on Windows, it raises
+  # NotImplementedError.
+  #
   #   p IO.popen("date").read   #=> "Wed Apr  9 08:56:30 CDT 2003\n"
   #   IO.popen("dc", "r+") {|f|
   #     f.puts "5 2 *"
@@ -57,6 +80,16 @@ class IO
       raise NotImplementedError, "popen is not supported on this platform"
     end
     io = self._popen(command, mode, **opts)
+    if io.nil?                  # the child of IO.popen("-")
+      $$ = Process.pid if $$    # mruby-process keeps $$, as Process.fork does
+      return nil unless block
+      begin
+        yield nil
+      rescue Exception => e
+        __exit_child(e)
+      end
+      __exit_child(nil)
+    end
     return io unless block
 
     begin
@@ -196,23 +229,28 @@ class IO
 
   #
   # call-seq:
-  #   IO.write(name, string, [offset], mode: mode)   -> integer
+  #   IO.write(name, string, [offset], mode: mode, perm: perm)   -> integer
   #
   # Opens the file, writes string to it and closes it, and returns the
   # number of bytes written. Without an offset the file is truncated
   # first; with one, string is written there and the rest of the file is
-  # kept. The file is created when it does not exist.
+  # kept. The file is created when it does not exist, with the permission
+  # bits of perm (0666 by default) less the umask; an existing file keeps
+  # its own.
   #
   #   IO.write("testfile", "abc")      #=> 3
   #   IO.write("testfile", "Z", 1)     #=> 1, the file holds "aZc"
+  #   IO.write("secret", "k", perm: 0600)
   #
-  def self.write(path, string, offset=nil, mode: nil, **opts)
+  def self.write(path, string, offset=nil, mode: nil, perm: nil, **opts)
     mode ||= offset ? File::WRONLY | File::CREAT : "w"
     fd = -1
     io = nil
     n = 0
     begin
-      fd = IO.sysopen(path, mode)
+      fd = IO.sysopen(path, mode, perm)
+      # the descriptor is ours, so the close closes it whatever autoclose: says
+      opts[:autoclose] = true
       io = IO.open(fd, mode, **opts)
       io.seek(offset) if offset
       n = io.write(string.to_s)
@@ -228,12 +266,14 @@ class IO
 
   #
   # call-seq:
-  #   IO.binwrite(name, string, [offset])   -> integer
+  #   IO.binwrite(name, string, [offset], mode: mode, perm: perm)   -> integer
   #
   # IO.write in binary mode.
   #
-  def self.binwrite(path, string, offset=nil)
-    write(path, string, offset, mode: offset ? File::WRONLY | File::CREAT | File::BINARY : "wb")
+  def self.binwrite(path, string, offset=nil, mode: nil, **opts)
+    mode ||= offset ? File::WRONLY | File::CREAT | File::BINARY : "wb"
+    opts[:binmode] = true
+    write(path, string, offset, mode: mode, **opts)
   end
 
 
@@ -382,6 +422,42 @@ class IO
   alias_method :to_i, :fileno
   # Alias for isatty - returns true if ios is associated with a terminal device
   alias_method :tty?, :isatty
+end
+
+class IO
+  ##
+  # call-seq:
+  #   io.wait_readable(timeout = nil) -> io or nil
+  #
+  # Waits until the stream can be read without blocking, for at most
+  # timeout seconds (nil: as long as it takes), and answers the stream, or
+  # nil when the time ran out. CRuby has it in io/wait. The answer is read
+  # off this stream's own entry in what IO.select answers, which can be
+  # empty lists where a port's select is cut short.
+  def wait_readable(timeout = nil)
+    ready = IO.select([self], nil, nil, timeout)
+    ready && !ready[0].empty? ? self : nil
+  end
+
+  ##
+  # call-seq:
+  #   io.wait_writable(timeout = nil) -> io or nil
+  #
+  # The same for a write.
+  def wait_writable(timeout = nil)
+    ready = IO.select(nil, [self], nil, timeout)
+    ready && !ready[1].empty? ? self : nil
+  end
+
+  ##
+  # call-seq:
+  #   io.ready? -> true or false
+  #
+  # Whether a read would not block now.
+  def ready?
+    ready = IO.select([self], nil, nil, 0)
+    ready ? !ready[0].empty? : false
+  end
 end
 
 # Standard input stream - connected to file descriptor 0

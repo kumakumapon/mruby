@@ -1,0 +1,34 @@
+# The vendored Prism is changed only by `rake prism:vendor`: check that it
+# is still the release its REVISION names.
+name: Prism
+
+on:
+  push:
+    paths:
+      - "mrbgems/mruby-compiler/vendor/prism/**"
+      - "tasks/prism.rake"
+  pull_request:
+    paths:
+      - "mrbgems/mruby-compiler/vendor/prism/**"
+      - "tasks/prism.rake"
+
+# A newer push to the same branch or pull request supersedes the runs
+# still waiting or running for an older one; stable branches keep all.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ startsWith(github.ref, 'refs/heads/stable') && github.sha || '' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify the vendored Prism
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare with the release
+        run: rake prism:verify

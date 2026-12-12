@@ -65,6 +65,9 @@
  */
 #define MRC_ARGS_BLOCK()    ((mrc_aspec)1)
 
+/* Function does not accept a block (&nil) */
+#define MRC_ARGS_NOBLOCK()  ((mrc_aspec)(1 << 23))
+
 /**
  * Function accepts any number of arguments
  */
@@ -2439,6 +2442,7 @@ gen_assignment(mrc_codegen_scope *s, mrc_node *tree, mrc_node *rhs, int sp, int 
       genop_2(s, OP_MOVE, cursp(), sp);
       push();  /* reserve the value register so nregs accounts for it */
       if (n == 1) {
+        push(); pop();  /* and the block slot the OP_SETIDX fallback sets */
         pop_n(3);
         genop_1(s, OP_SETIDX, cursp());
       }
@@ -2692,6 +2696,9 @@ gen_call_assign(mrc_codegen_scope *s, mrc_node *tree, int val, int safe, int rec
   }
   if (safe) {
     int recv = cursp()-1;
+    /* nil&.x = v is nil: the jump below skips the move of v to the result
+       slot, which would otherwise keep whatever it held */
+    if (val) genop_1(s, OP_LOADNIL, top);
     gen_move(s, cursp(), recv, 1);
     skip = genjmp2_0(s, OP_JMPNIL, cursp(), val);
   }
@@ -3961,7 +3968,8 @@ lambda_body(mrc_codegen_scope *s, mrc_node *tree, mrc_node *body, pm_constant_id
   }
 
 
-  size_t i, ma, mma, oa, ra, pa, ppa, ka, kd, ba, forwarding;;
+  size_t i, ma, mma, oa, ra, pa, ppa, ka, kd, ba, forwarding;
+  mrc_bool noblock = FALSE, nokey = FALSE;
   forwarding = 0;
   int block_reg = 0;
   pm_constant_id_list_t *lv = (pm_constant_id_list_t *)codegen_palloc(s, sizeof(pm_constant_id_list_t));
@@ -4028,7 +4036,9 @@ lambda_body(mrc_codegen_scope *s, mrc_node *tree, mrc_node *body, pm_constant_id
     }
     ka = parameters->keywords.size;
     kd = parameters->keyword_rest ? 1 : 0;
-    ba = parameters->block ? 1 : 0;
+    /* &nil takes no register: OP_ENTER rejects a block (the noblock flag) */
+    noblock = parameters->block && nint(parameters->block) == PM_NO_BLOCK_PARAMETER_NODE;
+    ba = (parameters->block && !noblock) ? 1 : 0;
     nregs = ma + mma + oa + ra + pa + ppa + ka + kd + ba;
     mrc_constant_id_list_init_capacity(s, lv, nregs);
     // mandatory
@@ -4080,6 +4090,16 @@ lambda_body(mrc_codegen_scope *s, mrc_node *tree, mrc_node *body, pm_constant_id
               mrc_constant_id_list_append(s, lv, dastr);
               write_dastr = false;
             }
+            break;
+          }
+          case PM_NO_KEYWORDS_PARAMETER_NODE: {
+            /* **nil: the dictionary, named for Proc#parameters, must stay
+               empty (OP_KEYEND below) */
+            pm_constant_id_t nokey_sym = pm_constant_pool_insert_constant(&s->c->p->metadata_arena, &s->c->p->constant_pool,
+                                           (const uint8_t*)"**nil", 5);
+            mrc_constant_id_list_append(s, lv, nokey_sym);
+            write_dastr = false;
+            nokey = TRUE;
             break;
           }
           case PM_FORWARDING_PARAMETER_NODE: {
@@ -4194,10 +4214,11 @@ lambda_body(mrc_codegen_scope *s, mrc_node *tree, mrc_node *body, pm_constant_id
     if (ma > 0x1f || oa > 0x1f || pa > 0x1f || ka > 0x1f) {
       codegen_error(s, "too many formal arguments");
     }
-    /* (23bits = 5:5:1:5:5:1:1) */
+    /* (24bits = 1:5:5:1:5:5:1:1) */
     ra = ra|forwarding;
     ba = ba|forwarding;
-    a = MRC_ARGS_REQ(ma)
+    a = (noblock ? MRC_ARGS_NOBLOCK() : 0)
+      | MRC_ARGS_REQ(ma)
       | MRC_ARGS_OPT(oa)
       | (ra? MRC_ARGS_REST() : 0)
       | MRC_ARGS_POST(pa)
@@ -4270,6 +4291,9 @@ lambda_body(mrc_codegen_scope *s, mrc_node *tree, mrc_node *body, pm_constant_id
       if (!kd) {
         genop_0(s, OP_KEYEND);
       }
+    }
+    if (nokey) {
+      genop_0(s, OP_KEYEND);
     }
 
     /* block argument */
@@ -4396,26 +4420,27 @@ gen_match_ref(mrc_codegen_scope *s, mrc_sym meth, mrc_int n)
   push();
 }
 
+/* The flag letters of a regexp literal, as the second argument of
+ * Regexp.compile: "i", "x", "m" in that order, then the encoding flag
+ * (one of "n", "e", "s", "u") when the literal has one, or an empty
+ * string. The encoding flag is a letter in the same string because
+ * Regexp.compile takes no further argument for it (CRuby dropped its
+ * third argument in 3.3): a Regexp that reads patterns one way under
+ * "n" takes it from here, and one that has no encodings passes it over.
+ * The once flag (o) is left out, and so are the forced-encoding flags
+ * Prism sets from the pattern's own bytes. p2 holds at least 5 bytes. */
 static void
-regex_set_flags(pm_node_flags_t flags, char *p2, char *p3)
+regex_set_flags(pm_node_flags_t flags, char *p2)
 {
   int p2_len = 0;
   if (flags&PM_REGULAR_EXPRESSION_FLAGS_IGNORE_CASE) p2[p2_len++] = 'i';
   if (flags&PM_REGULAR_EXPRESSION_FLAGS_EXTENDED)    p2[p2_len++] = 'x';
   if (flags&PM_REGULAR_EXPRESSION_FLAGS_MULTI_LINE)  p2[p2_len++] = 'm';
-  // mruby does not support once-only subexpression
-  // if (flags|PM_REGULAR_EXPRESSION_FLAGS_ONCE)     p2[p2_len++] = 'o';
-  if (flags&PM_REGULAR_EXPRESSION_FLAGS_EUC_JP)           p3[0] = 'e';
-  else if (flags&PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT)  p3[0] = 'n';
-  else if (flags&PM_REGULAR_EXPRESSION_FLAGS_WINDOWS_31J) p3[0] = 's';
-  else if (flags&PM_REGULAR_EXPRESSION_FLAGS_UTF_8)       p3[0] = 'u';
-  // TODO???
-  // /** internal bytes forced the encoding to UTF-8 */
-  // PM_REGULAR_EXPRESSION_FLAGS_FORCED_UTF8_ENCODING
-  // /** internal bytes forced the encoding to binary */
-  // PM_REGULAR_EXPRESSION_FLAGS_FORCED_BINARY_ENCODING
-  // /** internal bytes forced the encoding to US-ASCII */
-  // PM_REGULAR_EXPRESSION_FLAGS_FORCED_US_ASCII_ENCODING
+  if (flags&PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT)       p2[p2_len++] = 'n';
+  else if (flags&PM_REGULAR_EXPRESSION_FLAGS_EUC_JP)      p2[p2_len++] = 'e';
+  else if (flags&PM_REGULAR_EXPRESSION_FLAGS_WINDOWS_31J) p2[p2_len++] = 's';
+  else if (flags&PM_REGULAR_EXPRESSION_FLAGS_UTF_8)       p2[p2_len++] = 'u';
+  p2[p2_len] = '\0';
 }
 
 static void
@@ -4544,6 +4569,8 @@ gen_ensure(mrc_codegen_scope *s, mrc_node *tree, uint32_t catch_entry, uint32_t 
      restore above by, so the restore is also an ensure over the body. */
   body_end = s->pc;
   genop_1(s, OP_EXCEPT, cursp());
+  push();                       /* counted in nregs: nothing else used it */
+  pop();
   genop_2(s, OP_SETGV, errsave, new_sym(s, MRC_SYM_2(errinfo)));
   genop_1(s, OP_RAISEIF, cursp());
   catch_handler_set(s, body_catch, MRC_CATCH_ENSURE, body_begin, body_end, body_end);
@@ -4749,6 +4776,7 @@ defined_answer_for(mrc_node *value, struct defined_answer *a)
   case PM_INDEX_OR_WRITE_NODE: case PM_INDEX_AND_WRITE_NODE:
   case PM_CALL_OPERATOR_WRITE_NODE:
   case PM_CALL_OR_WRITE_NODE: case PM_CALL_AND_WRITE_NODE:
+  case PM_SHAREABLE_CONSTANT_NODE:
     a->type = "assignment";
     break;
   case PM_INSTANCE_VARIABLE_READ_NODE:
@@ -5500,8 +5528,10 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       }
       codegen(s, receiver, VAL);
       if (safe) {
-        /* nil&.x op= v short-circuits to nil without the read/write */
+        /* nil&.x op= v short-circuits to nil without the read/write, and
+           leaves that nil in the result slot */
         int recv = cursp()-1;
+        if (0 <= vsp) genop_1(s, OP_LOADNIL, vsp);
         gen_move(s, cursp(), recv, 1);
         skip = genjmp2_0(s, OP_JMPNIL, cursp(), val);
       }
@@ -5930,9 +5960,8 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       if (val) {
         CAST(regular_expression);
         char *p1 = (char *)cast->unescaped.source;
-        char p2[4] = {0, 0, 0, 0};
-        char p3[2] = {0, 0};
-        regex_set_flags(cast->base.flags, p2, p3);
+        char p2[5];
+        regex_set_flags(cast->base.flags, p2);
         int sym = new_sym(s, MRC_SYM_1(Regexp));
         int off = new_lit_str(s, p1, cast->unescaped.length);
         int argc = 1;
@@ -5942,22 +5971,11 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
         push();
         genop_2(s, OP_STRING, cursp(), off);
         push();
-        if (p2[0] || p3[0]) {
-          if (p2[0]) { /* opt */
-            off = new_lit_cstr(s, p2);
-            genop_2(s, OP_STRING, cursp(), off);
-          }
-          else {
-            genop_1(s, OP_LOADNIL, cursp());
-          }
+        if (p2[0]) { /* opt */
+          off = new_lit_cstr(s, p2);
+          genop_2(s, OP_STRING, cursp(), off);
           push();
           argc++;
-          if (p3[0]) { /* enc */
-            off = new_lit_str(s, p3, 1);
-            genop_2(s, OP_STRING, cursp(), off);
-            push();
-            argc++;
-          }
         }
         push(); /* space for a block */
         pop_n(argc+2);
@@ -5994,16 +6012,10 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
           push();
         }
 
-        char p2[4] = {0, 0, 0, 0};
-        char p3[2] = {0, 0};
-        regex_set_flags(cast->base.flags, p2, p3);
+        char p2[5];
+        regex_set_flags(cast->base.flags, p2);
         if (p2[0]) { /* opt */
           genop_2(s, OP_STRING, cursp(), new_lit_cstr(s, p2));
-          push();
-          argc++;
-        }
-        if (p3[0]) { /* enc */
-          genop_2(s, OP_STRING, cursp(), new_lit_cstr(s, p3));
           push();
           argc++;
         }
@@ -6404,6 +6416,15 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       codegen(s, cast->body, val);
       break;
     }
+    case PM_SHAREABLE_CONSTANT_NODE:
+    {
+      /* a constant written under `# shareable_constant_value:`, which asks
+         for a value Ractors can share; mruby has no Ractor, so the
+         constant is written as it is */
+      CAST(shareable_constant);
+      codegen(s, cast->write, val);
+      break;
+    }
     case PM_WHILE_NODE:
     case PM_UNTIL_NODE:
     {
@@ -6412,12 +6433,8 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
         /* do-while: `begin ... end while/until cond` runs the body once
            before testing the condition (mirrors codegen_loop_mod). */
         mrc_bool is_until = (nt == PM_UNTIL_NODE);
-        if (is_until ? true_always(cast->predicate) : false_always(cast->predicate)) {
-          /* execute body once then exit */
-          codegen(s, (mrc_node *)cast->statements, val);
-          if (val) push();
-          goto exit;
-        }
+        /* a condition known to end the loop still makes one: break, next
+           and redo in the body need it */
         if (is_until ? false_always(cast->predicate) : true_always(cast->predicate)) {
           /* infinite loop after first execution */
           struct loopinfo *lp = loop_push(s, LOOP_NORMAL);
@@ -7163,7 +7180,9 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
 
       lp = loop_push(s, LOOP_BEGIN);
       lp->pc0 = new_label(s);
-      catch_entry = catch_handler_new(s);
+      /* a rescue entry only with a clause to land on: without one, the
+         exception went on past the begin as if it had been rescued */
+      catch_entry = cast->rescue_clause ? catch_handler_new(s) : -1;
       begin = s->pc;
       /* begin */
       gen_begin(s, (mrc_node *)cast, VAL);
@@ -7171,7 +7190,9 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       lp->type = LOOP_RESCUE;
       end = s->pc;
       noexc = genjmp_0(s, OP_JMP);
-      catch_handler_set(s, catch_entry, MRC_CATCH_RESCUE, begin, end, s->pc);
+      if (catch_entry >= 0) {
+        catch_handler_set(s, catch_entry, MRC_CATCH_RESCUE, begin, end, s->pc);
+      }
       exend = JMPLINK_START;
       pos1 = JMPLINK_START;
       if (cast->rescue_clause) {
@@ -7220,6 +7241,8 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
           push();
           idx = cursp();
           genop_1(s, OP_EXCEPT, idx);
+          push();                 /* counted in nregs */
+          pop();
           genop_2(s, OP_SETGV, errsave, new_sym(s, MRC_SYM_2(errinfo)));
           genop_1(s, OP_RAISEIF, idx);
           pop();
@@ -7320,6 +7343,8 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
         push();
         int idx = cursp();
         genop_1(s, OP_EXCEPT, idx);
+        push();                 /* counted in nregs */
+        pop();
         genop_2(s, OP_SETGV, errsave, new_sym(s, MRC_SYM_2(errinfo)));
         genop_1(s, OP_RAISEIF, idx);
         pop();
@@ -7400,10 +7425,12 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
     }
     case PM_SOURCE_ENCODING_NODE:
     {
-      genop_3(s, OP_SSEND, cursp(), new_sym(s, MRC_SYM_1(__ENCODING__)), 0);
-      push();
-      { // Workaround: increase nregs in case __ENCODING__ called alone
-        // (maybe it is a useless use of a literal in void context)
+      /* a literal, as __FILE__ and __LINE__ are: nothing in void context,
+         where a push would leave the stack one register off */
+      if (val) {
+        genop_3(s, OP_SSEND, cursp(), new_sym(s, MRC_SYM_1(__ENCODING__)), 0);
+        push();
+        /* OP_SSEND uses the register past its result for the block */
         push();
         pop();
       }

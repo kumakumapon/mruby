@@ -42,6 +42,7 @@ typedef mrb_int pid_t;
 #include <fcntl.h>
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define OPEN_ACCESS_MODE_FLAGS (O_RDONLY | O_WRONLY | O_RDWR)
@@ -508,13 +509,41 @@ io_s_popen(mrb_state *mrb, mrb_value klass)
       mrb_raisef(mrb, E_IO_ERROR, "command not found: %s", p.cmd);
     }
 
-    /* Close child ends of pipes in parent */
-    if (readable) {
-      mrb_hal_io_close(mrb, pr[1]);  /* close write end */
+  }
+  else {
+    /* "-": the child is this program, reading and writing the pipes as its
+       standard input and output */
+    if (mrb_hal_io_fork_process(mrb, writable ? pw[0] : -1,
+                                readable ? pr[1] : -1, &pid) == -1) {
+      int saved_errno = errno;
+      if (readable) {
+        mrb_hal_io_close(mrb, pr[0]);
+        mrb_hal_io_close(mrb, pr[1]);
+      }
+      if (writable) {
+        mrb_hal_io_close(mrb, pw[0]);
+        mrb_hal_io_close(mrb, pw[1]);
+      }
+      if (saved_errno == ENOSYS) {
+        mrb_raise(mrb, E_NOTIMP_ERROR, "fork() function is unimplemented on this machine");
+      }
+      errno = saved_errno;
+      mrb_sys_fail(mrb, "fork");
     }
-    if (writable) {
-      mrb_hal_io_close(mrb, pw[0]);  /* close read end */
+    if (pid == 0) {
+      /* the child: the port has moved its ends onto stdin and stdout */
+      if (readable) mrb_hal_io_close(mrb, pr[0]);
+      if (writable) mrb_hal_io_close(mrb, pw[1]);
+      return mrb_nil_value();
     }
+  }
+
+  /* Close child ends of pipes in parent */
+  if (readable) {
+    mrb_hal_io_close(mrb, pr[1]);  /* close write end */
+  }
+  if (writable) {
+    mrb_hal_io_close(mrb, pw[0]);  /* close read end */
   }
 
   /* Set up parent IO object */
@@ -542,6 +571,36 @@ io_s_popen(mrb_state *mrb, mrb_value klass)
   DATA_TYPE(io) = &mrb_io_type;
   DATA_PTR(io)  = fptr;
   return io;
+}
+
+/*
+ * call-seq:
+ *   IO.__exit_child(exc) -> never returns
+ *
+ * Ends the child IO.popen("-") ran a block in, as Process.fork does: _exc_
+ * is nil when the block finished, and the exception that ended it
+ * otherwise, a SystemExit giving its status and anything else reported
+ * and giving failure.
+ */
+static mrb_value
+io_s_exit_child(mrb_state *mrb, mrb_value klass)
+{
+  mrb_value exc = mrb_get_arg1(mrb);
+  int status = EXIT_SUCCESS;
+
+  if (mrb_exception_p(exc)) {
+    struct RObject *e = mrb_obj_ptr(exc);
+    if (MRB_EXC_EXIT_P(e)) {
+      status = MRB_EXC_EXIT_STATUS(mrb, e);
+    }
+    else {
+      mrb->exc = e;
+      mrb_print_error(mrb);
+      status = EXIT_FAILURE;
+    }
+  }
+  exit(status);
+  return mrb_nil_value();       /* not reached */
 }
 #endif /* MRB_HAL_IO_HAS_SPAWN_PROCESS */
 
@@ -719,15 +778,6 @@ io_init(mrb_state *mrb, mrb_value io)
   if (mrb_nil_p(mode) && !mrb_nil_p(opt)) {
     mode = mrb_hash_get(mrb, opt, mrb_symbol_value(MRB_SYM(mode)));
   }
-  switch (fd) {
-    case 0: /* STDIN_FILENO */
-    case 1: /* STDOUT_FILENO */
-    case 2: /* STDERR_FILENO */
-      break;
-    default:
-      check_file_descriptor(mrb, fd);
-      break;
-  }
   int flags = io_mode_to_flags(mrb, mode);
   /* the keyword options: autoclose: false keeps the descriptor open
    * after close and binmode: true sets binary mode; the others (path:,
@@ -737,9 +787,22 @@ io_init(mrb_state *mrb, mrb_value io)
     mrb_value v = mrb_hash_get(mrb, opt, mrb_symbol_value(MRB_SYM(autoclose)));
     if (!mrb_nil_p(v)) autoclose = mrb_test(v);
   }
+  /* the lookups can run a Hash's default proc, which can initialize io
+     again: ask them all before the struct below is freed and replaced */
+  mrb_bool fd_binary, bom;
+  mrb_bool binmode = io_mode_binary_p(mrb, mode, opt, &fd_binary, &bom);
+  /* after the lookups: one of them may have closed the descriptor */
+  if (fd < 0 || fd > 2) check_file_descriptor(mrb, fd);
 
   struct mrb_io *fptr = (struct mrb_io*)DATA_PTR(io);
   if (fptr != NULL) {
+    /* the old stream would close the descriptor it is asked to adopt,
+       leaving io on a number the next open() hands out again */
+    if (fd > 2 && ((fptr->fd == fd && fptr->close_fd) ||
+                   (fptr->fd2 == fd && fptr->close_fd2))) {
+      errno = EBADF;
+      badfd_error(mrb);
+    }
     fptr_finalize(mrb, fptr, TRUE);
     mrb_free(mrb, fptr);
   }
@@ -753,8 +816,7 @@ io_init(mrb_state *mrb, mrb_value io)
   fptr->writable = OPEN_WRITABLE_P(flags);
   fptr->close_fd = autoclose;
   fptr->close_fd2 = autoclose;
-  mrb_bool fd_binary, bom;
-  fptr->binmode = io_mode_binary_p(mrb, mode, opt, &fd_binary, &bom);
+  fptr->binmode = binmode;
   if (fd_binary) io_fd_binmode(fptr);
   io_init_buf(mrb, fptr);
   if (bom && fptr->readable) {
@@ -988,18 +1050,26 @@ io_str_bytes(mrb_value str, mrb_bool outbuf_given)
 }
 
 /* The unbuffered readers (#sysread, #pread) hand the descriptor a string of
-   `maxlen` bytes and trim it to what arrived. Sizing the string comes first;
-   a read of nothing is answered here with an empty string and asks the
-   stream for nothing, not even to be open. */
+   `maxlen` bytes and trim it to what arrived. A read of nothing is answered
+   here with an empty string and asks the stream for nothing, not even to be
+   open. Everything else takes the stream first and sizes the string after:
+   growing a string hands it whatever the heap left in the new bytes, and
+   only the read writes over them, so a stream that cannot be read must
+   leave a caller's buffer as it was rather than filled with that memory.
+   The stream is answered through `fptr`, NULL for the read of nothing. */
 static mrb_value
-io_sysread_buf(mrb_state *mrb, mrb_value buf, mrb_int maxlen)
+io_sysread_buf(mrb_state *mrb, mrb_value io, mrb_value buf, mrb_int maxlen,
+               struct mrb_io **fptr)
 {
+  *fptr = NULL;
   if (maxlen < 0) {
     mrb_raise(mrb, E_ARGUMENT_ERROR, "negative expanding string size");
   }
   else if (maxlen == 0) {
     return mrb_str_new(mrb, NULL, 0);
   }
+
+  *fptr = io_get_read_fptr(mrb, io);
 
   if (mrb_nil_p(buf)) {
     buf = mrb_str_new(mrb, NULL, maxlen);
@@ -1014,11 +1084,25 @@ io_sysread_buf(mrb_state *mrb, mrb_value buf, mrb_int maxlen)
   return buf;
 }
 
+/* Raises SystemCallError for errno after emptying `buf`, which a failed
+   read wrote nothing into. Shrinking the string may realloc, so errno is
+   kept across it. */
+static mrb_noreturn void
+io_buf_sys_fail(mrb_state *mrb, mrb_value buf, const char *mesg)
+{
+  int e = errno;
+  mrb_str_resize(mrb, buf, 0);
+  errno = e;
+  mrb_sys_fail(mrb, mesg);
+}
+
 static mrb_value
 io_sysread_done(mrb_state *mrb, struct mrb_io *fptr, mrb_value buf, mrb_int n)
 {
   if (n < 0) {
-    mrb_sys_fail(mrb, "sysread failed");
+    /* The read wrote none of the bytes the string was sized for; they are
+       the heap's, so the buffer is emptied as it is at the end of a stream. */
+    io_buf_sys_fail(mrb, buf, "sysread failed");
   }
   if (RSTRING_LEN(buf) != n) {
     buf = mrb_str_resize(mrb, buf, n);
@@ -1039,11 +1123,212 @@ io_sysread(mrb_state *mrb, mrb_value io)
   mrb_get_args(mrb, "i|S", &maxlen, &buf);
 
   mrb_bool given = !mrb_nil_p(buf);
-  buf = io_sysread_buf(mrb, buf, maxlen);
+  struct mrb_io *fptr;
+  buf = io_sysread_buf(mrb, io, buf, maxlen, &fptr);
   if (maxlen == 0) return io_str_binary(buf);
-  struct mrb_io *fptr = io_get_read_fptr(mrb, io);
   mrb_int n = mrb_hal_io_read(mrb, fptr->fd, RSTRING_PTR(buf), (size_t)maxlen);
   return io_str_bytes(io_sysread_done(mrb, fptr, buf, n), given);
+}
+
+/* The bytes the stream read ahead (gets, read) come before the descriptor's:
+   up to maxlen of them into dst, answering how many */
+static mrb_int
+io_take_buffered(struct mrb_io *fptr, char *dst, mrb_int maxlen)
+{
+  struct mrb_io_buf *buf = fptr->buf;
+  if (buf == NULL || buf->len <= 0) return 0;
+  mrb_int n = buf->len < maxlen ? buf->len : maxlen;
+  memcpy(dst, buf->mem + buf->start, (size_t)n);
+  io_buf_shift(buf, n);
+  return n;
+}
+
+/*
+ * call-seq:
+ *   io.readpartial(maxlen, outbuf = nil) -> string
+ *
+ * Reads up to `maxlen` bytes: the bytes the stream read ahead first, else
+ * what the descriptor has, waiting only until the first byte is there. At
+ * the end of the stream raises EOFError, with `outbuf` emptied.
+ */
+static mrb_value
+io_readpartial(mrb_state *mrb, mrb_value io)
+{
+  mrb_value buf = mrb_nil_value();
+  mrb_int maxlen;
+
+  mrb_get_args(mrb, "i|S!", &maxlen, &buf);
+
+  mrb_bool given = !mrb_nil_p(buf);
+  struct mrb_io *fptr;
+  buf = io_sysread_buf(mrb, io, buf, maxlen, &fptr);
+  if (maxlen == 0) return io_str_bytes(buf, given);
+  mrb_int n = io_take_buffered(fptr, RSTRING_PTR(buf), maxlen);
+  if (n == 0) {
+    do {   /* retried when a signal interrupts the wait */
+      n = mrb_hal_io_read(mrb, fptr->fd, RSTRING_PTR(buf), (size_t)maxlen);
+    } while (n == -1 && errno == EINTR);
+    if (n == -1) {
+      io_buf_sys_fail(mrb, buf, "readpartial");
+    }
+    if (n == 0) {
+      fptr->eof = 1;
+      mrb_str_resize(mrb, buf, 0);
+      eof_error(mrb);
+    }
+  }
+  return io_str_bytes(mrb_str_resize(mrb, buf, n), given);
+}
+
+#ifdef O_NONBLOCK
+/* O_NONBLOCK on the descriptor around one read or write: set here, put
+   back by io_restore_flags unless it was set already */
+static int
+io_set_nonblock(mrb_state *mrb, int fd, int *saved)
+{
+  int flags = mrb_hal_io_fcntl(mrb, fd, F_GETFL, 0);
+  if (flags == -1) return -1;
+  *saved = flags;
+  if (flags & O_NONBLOCK) return 0;
+  return mrb_hal_io_fcntl(mrb, fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static void
+io_restore_flags(mrb_state *mrb, int fd, int saved)
+{
+  int saved_errno = errno;
+  if (!(saved & O_NONBLOCK)) {
+    mrb_hal_io_fcntl(mrb, fd, F_SETFL, saved);
+  }
+  errno = saved_errno;
+}
+
+/* the exception: keyword of the non-blocking calls, true unless given false */
+static mrb_bool
+io_kw_exception(const mrb_value *kw_values)
+{
+  return mrb_undef_p(kw_values[0]) ? TRUE : mrb_test(kw_values[0]);
+}
+
+static struct RClass *
+io_wait_error(mrb_state *mrb, mrb_sym name)
+{
+  return mrb_class_get_under_id(mrb, mrb_class_get_id(mrb, MRB_SYM(IO)), name);
+}
+#endif
+
+/*
+ * call-seq:
+ *   io.read_nonblock(maxlen, outbuf = nil, exception: true) -> string, :wait_readable or nil
+ *
+ * Reads up to `maxlen` bytes without waiting: the bytes the stream read
+ * ahead first, else what the descriptor has. With nothing there raises
+ * IO::EAGAINWaitReadable, or answers :wait_readable when `exception` is
+ * false; at the end of the stream raises EOFError, or answers nil. `outbuf`
+ * is emptied in those cases.
+ */
+static mrb_value
+io_read_nonblock(mrb_state *mrb, mrb_value io)
+{
+#ifndef O_NONBLOCK
+  mrb_raise(mrb, E_NOTIMP_ERROR, "read_nonblock is not supported on this platform");
+#else
+  mrb_value buf = mrb_nil_value();
+  mrb_int maxlen;
+  const mrb_sym kw_names[] = { MRB_SYM(exception) };
+  mrb_value kw_values[1];
+  const mrb_kwargs kw = { 1, 0, kw_names, kw_values, NULL };
+
+  mrb_get_args(mrb, "i|S!:", &maxlen, &buf, &kw);
+
+  mrb_bool exception = io_kw_exception(kw_values);
+  mrb_bool given = !mrb_nil_p(buf);
+  struct mrb_io *fptr;
+  buf = io_sysread_buf(mrb, io, buf, maxlen, &fptr);
+  if (maxlen == 0) return io_str_bytes(buf, given);
+  mrb_int n = io_take_buffered(fptr, RSTRING_PTR(buf), maxlen);
+  if (n == 0) {
+    int saved;
+    if (io_set_nonblock(mrb, fptr->fd, &saved) == -1) {
+      io_buf_sys_fail(mrb, buf, "fcntl");
+    }
+    do {
+      n = mrb_hal_io_read(mrb, fptr->fd, RSTRING_PTR(buf), (size_t)maxlen);
+    } while (n == -1 && errno == EINTR);
+    io_restore_flags(mrb, fptr->fd, saved);
+    if (n == -1) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        mrb_str_resize(mrb, buf, 0);
+        if (!exception) return mrb_symbol_value(MRB_SYM(wait_readable));
+        mrb_raise(mrb, io_wait_error(mrb, MRB_SYM(EAGAINWaitReadable)), "Resource temporarily unavailable - read would block");
+      }
+      io_buf_sys_fail(mrb, buf, "read_nonblock");
+    }
+    if (n == 0) {
+      fptr->eof = 1;
+      mrb_str_resize(mrb, buf, 0);
+      if (!exception) return mrb_nil_value();
+      eof_error(mrb);
+    }
+  }
+  return io_str_bytes(mrb_str_resize(mrb, buf, n), given);
+#endif
+}
+
+/*
+ * call-seq:
+ *   io.write_nonblock(string, exception: true) -> integer or :wait_writable
+ *
+ * Writes what the descriptor takes without waiting and answers how many
+ * bytes that was. When it takes nothing raises IO::EAGAINWaitWritable, or
+ * answers :wait_writable when `exception` is false.
+ */
+static mrb_value
+io_write_nonblock(mrb_state *mrb, mrb_value io)
+{
+#ifndef O_NONBLOCK
+  mrb_raise(mrb, E_NOTIMP_ERROR, "write_nonblock is not supported on this platform");
+#else
+  mrb_value str;
+  const mrb_sym kw_names[] = { MRB_SYM(exception) };
+  mrb_value kw_values[1];
+  const mrb_kwargs kw = { 1, 0, kw_names, kw_values, NULL };
+
+  mrb_get_args(mrb, "S:", &str, &kw);
+
+  mrb_bool exception = io_kw_exception(kw_values);
+  int fd = io_get_write_fd(io_get_write_fptr(mrb, io));
+  int saved;
+  if (io_set_nonblock(mrb, fd, &saved) == -1) {
+    mrb_sys_fail(mrb, "fcntl");
+  }
+  mrb_int n;
+  do {
+    n = mrb_hal_io_write(mrb, fd, RSTRING_PTR(str), (size_t)RSTRING_LEN(str));
+  } while (n == -1 && errno == EINTR);
+  io_restore_flags(mrb, fd, saved);
+  if (n == -1) {
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (!exception) return mrb_symbol_value(MRB_SYM(wait_writable));
+      mrb_raise(mrb, io_wait_error(mrb, MRB_SYM(EAGAINWaitWritable)), "Resource temporarily unavailable - write would block");
+    }
+    mrb_sys_fail(mrb, "write_nonblock");
+  }
+  return mrb_int_value(mrb, n);
+#endif
+}
+
+/*
+ * call-seq:
+ *   io.to_io -> io
+ *
+ * The IO itself, as what IO.select and the socket library ask of their
+ * arguments.
+ */
+static mrb_value
+io_to_io(mrb_state *mrb, mrb_value io)
+{
+  return io;
 }
 
 static mrb_value
@@ -2029,9 +2314,9 @@ io_pread(mrb_state *mrb, mrb_value io)
 
   off_t offset = (off_t)mrb_as_int(mrb, off);
   mrb_bool given = !mrb_nil_p(buf);
-  buf = io_sysread_buf(mrb, buf, maxlen);
+  struct mrb_io *fptr;
+  buf = io_sysread_buf(mrb, io, buf, maxlen, &fptr);
   if (maxlen == 0) return io_str_binary(buf);
-  struct mrb_io *fptr = io_get_read_fptr(mrb, io);
   mrb_int n = (mrb_int)pread(fptr->fd, RSTRING_PTR(buf), (size_t)maxlen, offset);
   return io_str_bytes(io_sysread_done(mrb, fptr, buf, n), given);
 }
@@ -2623,6 +2908,10 @@ static const mrb_mt_entry io_rom_entries[] = {
   MRB_MT_ENTRY(io_sync,              MRB_SYM(sync),          MRB_ARGS_NONE()),  /* 15.2.20.5.18 */
   MRB_MT_ENTRY(io_set_sync,          MRB_SYM_E(sync), MRB_ARGS_REQ(1)),  /* 15.2.20.5.19 */
   MRB_MT_ENTRY(io_sysread,           MRB_SYM(sysread), MRB_ARGS_ARG(1,1)),
+  MRB_MT_ENTRY(io_readpartial,       MRB_SYM(readpartial), MRB_ARGS_ARG(1,1)),
+  MRB_MT_ENTRY(io_read_nonblock,     MRB_SYM(read_nonblock), MRB_ARGS_ARG(1,1) | MRB_ARGS_KEY(1,0)),
+  MRB_MT_ENTRY(io_write_nonblock,    MRB_SYM(write_nonblock), MRB_ARGS_REQ(1) | MRB_ARGS_KEY(1,0)),
+  MRB_MT_ENTRY(io_to_io,             MRB_SYM(to_io),         MRB_ARGS_NONE()),
   MRB_MT_ENTRY(io_sysseek,           MRB_SYM(sysseek), MRB_ARGS_ARG(1,1)),
   MRB_MT_ENTRY(io_syswrite,          MRB_SYM(syswrite), MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(io_seek,              MRB_SYM(seek), MRB_ARGS_ARG(1,1)),
@@ -2658,6 +2947,9 @@ mrb_init_io(mrb_state *mrb)
 
   mrb_include_module(mrb, io, mrb_module_get_id(mrb, MRB_SYM(Enumerable))); /* 15.2.20.3 */
   mrb_define_class_method_id(mrb, io, MRB_SYM(_popen),  io_s_popen,   MRB_ARGS_ARG(1,2));
+#ifdef MRB_HAL_IO_HAS_SPAWN_PROCESS
+  mrb_define_class_method_id(mrb, io, MRB_SYM(__exit_child), io_s_exit_child, MRB_ARGS_REQ(1));
+#endif
   mrb_define_class_method_id(mrb, io, MRB_SYM(_sysclose),  io_s_sysclose, MRB_ARGS_REQ(1));
   mrb_define_class_method_id(mrb, io, MRB_SYM(for_fd),  io_s_for_fd,   MRB_ARGS_ARG(1,2));
   mrb_define_class_method_id(mrb, io, MRB_SYM(select),  io_s_select,  MRB_ARGS_ARG(1,3));

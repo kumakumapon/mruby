@@ -11,6 +11,9 @@ module Kernel
   #   `echo oops && exit 99`   #=> "oops\n"
   #
   module_function def `(cmd) #`
+    # "-" names a command here, not IO.popen's fork, and no shell runs one
+    # by that name
+    raise IOError, "command not found: -" if cmd == "-"
     IO.popen(cmd) {|io| io.read }
   end
 
@@ -85,13 +88,24 @@ module Kernel
   # Writes each message to $stderr, each followed by a newline unless it
   # ends in one; an Array gives its elements. With uplevel: n the message
   # starts with "file:line: warning: " of the caller n frames up, when
-  # Kernel#caller (mruby-kernel-ext) is there to tell it. category: is
-  # taken for CRuby compatibility; mruby has no Warning categories.
+  # Kernel#caller (mruby-kernel-ext) is there to tell it.
+  #
+  # When the Warning module (mruby-warning) is there, a warning in a
+  # category that Warning[] says is off is dropped, and the message goes
+  # to Warning.warn rather than straight to $stderr: with category:, unless
+  # Warning.warn takes the message alone, as Method#arity (mruby-method)
+  # tells, or, without Method#arity, the warning has no category. Without
+  # the Warning module, category: is taken and ignored.
   #
   #   warn("disk is full")                  # disk is full
   #   warn("use bar instead", uplevel: 0)   # app.rb:3: warning: use bar instead
   #
   module_function def warn(*msgs, uplevel: nil, category: nil)
+    warning = Object.const_defined?(:Warning)
+    if warning && !category.nil?
+      category = category.to_sym if category.is_a?(String)
+      return nil unless Warning[category]
+    end
     out = ""
     # the messages in turn, an Array giving its elements (Array#flatten
     # and String#<< are mruby-array-ext's and mruby-string-ext's)
@@ -130,7 +144,13 @@ module Kernel
         end
       end
     end
-    $stderr.write(out)
+    if !warning
+      $stderr.write(out)
+    elsif Warning.respond_to?(:method) ? Warning.method(:warn).arity == 1 : category.nil?
+      Warning.warn(out)
+    else
+      Warning.warn(out, category: category)
+    end
     nil
   end
 

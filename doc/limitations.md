@@ -224,14 +224,20 @@ a, b, c = MyAry.new  # => a=1, b=2, c=3   (to_ary called)
 a, b, c = MyAry.new  # a=<MyAry obj>, b=nil, c=nil   (treated as single value)
 ```
 
-Identity versions of `to_int`, `to_str`, `to_sym`, and `to_hash`
-remain defined on the corresponding built-in types so that
+Identity versions of `to_int`, `to_str`, `to_sym`, `to_ary`, and
+`to_hash` remain defined on the corresponding built-in types so that
 `respond_to?(:to_str)`-style checks work for built-in instances.
-`Float#to_int` and `Array#to_ary` are intentionally not defined.
+`Float#to_int` is intentionally not defined.
 
 Explicit conversion methods (`to_i`, `to_s`, `to_a`) work as in
 CRuby and are called by features such as string interpolation and
 the splat operator (`*obj`).
+
+`String.try_convert`, `Array.try_convert` and `Hash.try_convert`
+report what the interpreter takes as that type. In mruby that is the
+type itself, so they return the argument when it is a String, an
+Array or a Hash, and `nil` for anything else, without calling
+`to_str`, `to_ary` or `to_hash`.
 
 This is a deliberate trade-off: implicit conversion forces every
 coercion site to go through method dispatch and can silently mask

@@ -754,6 +754,10 @@ assert('String#clear') do
   assert_not_equal("", a)      # a should not be affected
 end
 
+assert('String#slice! of String.allocate') do
+  assert_equal "", String.allocate.slice!(0, 1)
+end
+
 assert('String#slice!') do
   a = "AooBar"
   b = a.dup
@@ -1856,4 +1860,30 @@ assert('String#dedup') do
   assert_false a.frozen?
   f = "xyz".freeze
   assert_same f, f.dedup
+end
+
+assert('String.try_convert') do
+  v = "a"
+  assert_same v, String.try_convert(v)
+  sub = Class.new(String).new
+  assert_same sub, String.try_convert(sub)
+  assert_nil String.try_convert(1)
+  assert_nil String.try_convert(nil)
+  # no implicit conversion: #to_str is not called
+  obj = Object.new
+  def obj.to_str; raise "not to be called"; end
+  assert_nil String.try_convert(obj)
+end
+
+assert('String#ljust, #rjust, #center - padding of any length') do
+  # the padding is built by doubling; every count around a power of two
+  ["x", "ab", "abc", "12345"].each do |pad|
+    [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100].each do |n|
+      expect = (pad * n)[0, n]
+      assert_equal "s" + expect, "s".ljust(n + 1, pad)
+      assert_equal expect + "s", "s".rjust(n + 1, pad)
+      assert_equal expect + "s" + expect, "s".center(2 * n + 1, pad)
+    end
+  end
+  assert_equal 1_000_000, "s".ljust(1_000_000).size
 end

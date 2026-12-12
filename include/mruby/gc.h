@@ -50,6 +50,9 @@ typedef struct mrb_gc_prof_hist {
 
 typedef struct mrb_gc {
   struct kh_gcroot *root;          /* mrb_gc_register()ed objects -> pin count */
+#ifdef MRB_USE_GC_WEAK
+  struct mrb_gc_weak *weaks;       /* mrb_gc_weak_add()ed tables */
+#endif
   struct mrb_heap_page *heaps;     /* all heaps pages */
   struct mrb_heap_page *free_heaps;/* heaps for allocation */
   struct mrb_heap_page *sweeps;    /* page where sweep starts */

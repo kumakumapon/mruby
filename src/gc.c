@@ -461,6 +461,50 @@ mrb_object_dead_p(mrb_state *mrb, struct RBasic *object)
   return is_dead(gc, object);
 }
 
+#ifdef MRB_USE_GC_WEAK
+void
+mrb_gc_weak_add(mrb_state *mrb, struct mrb_gc_weak *weak)
+{
+  mrb_gc *gc = &mrb->gc;
+
+  weak->prev = NULL;
+  weak->next = gc->weaks;
+  if (gc->weaks) gc->weaks->prev = weak;
+  gc->weaks = weak;
+}
+
+void
+mrb_gc_weak_remove(mrb_state *mrb, struct mrb_gc_weak *weak)
+{
+  mrb_gc *gc = &mrb->gc;
+
+  if (weak->prev) weak->prev->next = weak->next;
+  else if (gc->weaks == weak) gc->weaks = weak->next;
+  else return;                  /* not linked */
+  if (weak->next) weak->next->prev = weak->prev;
+  weak->prev = weak->next = NULL;
+}
+
+/* An object a weak table holds is one the heap holds, so the page walk of
+   mrb_object_dead_p() is not needed. */
+mrb_bool
+mrb_gc_weak_dead_p(mrb_state *mrb, mrb_value v)
+{
+  if (mrb_immediate_p(v)) return FALSE;
+  return is_dead(&mrb->gc, mrb_basic_ptr(v));
+}
+
+/* marking is complete: each weak table drops what nothing marked, before
+   the sweep frees it */
+static void
+gc_clear_weaks(mrb_state *mrb, mrb_gc *gc)
+{
+  for (struct mrb_gc_weak *w = gc->weaks; w; w = w->next) {
+    w->clear(mrb, w);
+  }
+}
+#endif
+
 static void
 link_heap_page(mrb_gc *gc, mrb_heap_page *page)
 {
@@ -584,6 +628,9 @@ mrb_gc_init(mrb_state *mrb, mrb_gc *gc)
   gc->heaps = NULL;
   gc->free_heaps = NULL;
   gc->regions = NULL;
+#ifdef MRB_USE_GC_WEAK
+  gc->weaks = NULL;
+#endif
   add_heap(mrb, gc);
   gc->interval_ratio = DEFAULT_GC_INTERVAL_RATIO;
   gc->step_ratio = DEFAULT_GC_STEP_RATIO;
@@ -751,6 +798,29 @@ mrb_gc_unregister(mrb_state *mrb, mrb_value obj)
   }
 }
 
+#ifdef MRB_USE_REDUCTION
+/* Leave the GC step an allocation owes to the VM, which takes it between two
+   instructions: zeroing the reductions makes the next send or jump stop, and
+   mrb_gc_reduction_step() runs there.  That is a few instructions away, so
+   the heap is not asked for room it was not going to give.  FALSE where the
+   step would not run there either, and once the debt has outrun the slack,
+   which is what code that allocates without passing a send or a jump does:
+   the allocation then pays as it always did. */
+static mrb_bool
+gc_defer_step(mrb_state *mrb, mrb_gc *gc)
+{
+  if (gc->gc_debt > MRB_GC_REDUCTION_SLACK) return FALSE;
+  if (gc->disabled || gc->iterating || gc->collecting || !gc->auto_step) return FALSE;
+  if (mrb->reduction > 0) {
+    mrb->reduction_rest = mrb->reduction;
+    mrb->reduction = 0;
+  }
+  return TRUE;
+}
+#else
+#define gc_defer_step(mrb, gc) FALSE
+#endif
+
 /* Core allocation without type validation.
    Used internally by mrb_proc_new, mrb_env_new, etc. */
 struct RBasic*
@@ -764,7 +834,7 @@ mrb_obj_alloc_core(mrb_state *mrb, enum mrb_vtype ttype, struct RClass *cls)
 #endif
   gc->gc_debt++;
   if (gc->gc_debt > 0) {
-    mrb_incremental_gc(mrb);
+    if (!gc_defer_step(mrb, gc)) mrb_incremental_gc(mrb);
     /* Safety valve: when auto_step is off, mrb_incremental_gc no-ops and the
        GC task is expected to drive collection. If it falls behind and debt
        runs past debt_limit, force synchronous progress here so the worst
@@ -1469,6 +1539,9 @@ root_scan_phase(mrb_state *mrb, mrb_gc *gc)
   mrb_gc_mark(mrb, (struct RBasic*)mrb->top_self);
   /* mark exception */
   mrb_gc_mark(mrb, (struct RBasic*)mrb->exc);
+#ifdef MRB_USE_BIGINT
+  mrb_gc_mark(mrb, (struct RBasic*)mrb->bint_temps);
+#endif
 
   mark_context(mrb, mrb->c);
   if (mrb->root_c != mrb->c) {
@@ -1579,6 +1652,10 @@ final_marking_phase(mrb_state *mrb, mrb_gc *gc)
 #endif
 
   mrb_gc_mark(mrb, (struct RBasic*)mrb->exc);
+#ifdef MRB_USE_BIGINT
+  /* replaced without a write barrier, as mrb->exc is */
+  mrb_gc_mark(mrb, (struct RBasic*)mrb->bint_temps);
+#endif
 
   /* mark pre-allocated exception */
   clear_error_object(mrb, mrb->nomem_err);
@@ -1699,6 +1776,9 @@ incremental_gc(mrb_state *mrb, mrb_gc *gc, size_t limit)
       /* marking is complete: a refinement scope no proc marked is dropped
          from the weak table before the sweep frees it */
       mrb_gc_clear_dead_refscopes(mrb);
+#endif
+#ifdef MRB_USE_GC_WEAK
+      gc_clear_weaks(mrb, gc);
 #endif
 #ifdef MRB_GC_PROFILE
       {
@@ -1822,7 +1902,9 @@ incremental_gc_finish(mrb_state *mrb, mrb_gc *gc)
 static size_t
 incremental_gc_step(mrb_state *mrb, mrb_gc *gc)
 {
-  size_t limit = (GC_STEP_SIZE/100) * gc->step_ratio;
+  /* step_ratio may be anything up to INT_MAX: multiply as size_t, saturating */
+  size_t ratio = (size_t)gc->step_ratio;
+  size_t limit = ratio > SIZE_MAX / (GC_STEP_SIZE/100) ? SIZE_MAX : (GC_STEP_SIZE/100) * ratio;
   size_t result;
   if (gc->step_limit > 0 && limit > gc->step_limit) {
     limit = gc->step_limit;
@@ -1931,6 +2013,22 @@ mrb_incremental_gc(mrb_state *mrb)
   gc_prof_leave(gc, prof_t0);
 #endif
 }
+
+#ifdef MRB_USE_REDUCTION
+/* Take the GC step an allocation left to the VM, see gc_defer_step().  The
+   debt is the one the allocation path counts, so the two never pay for the
+   same object.  Does nothing where mrb_incremental_gc() would not, nor while
+   a mark or a sweep is on the C stack, which is where a dfree that calls
+   back into the VM would find itself. */
+void
+mrb_gc_reduction_step(mrb_state *mrb)
+{
+  mrb_gc *gc = &mrb->gc;
+
+  if (gc->gc_debt <= 0 || gc->collecting) return;
+  mrb_incremental_gc(mrb);
+}
+#endif
 
 /* Perform a full gc cycle */
 MRB_API void
@@ -2060,6 +2158,14 @@ static mrb_value
 gc_start(mrb_state *mrb, mrb_value obj)
 {
   mrb_full_gc(mrb);
+#ifdef MRB_USE_GC_WEAK
+  /* what a weak table does with what was collected may run Ruby code,
+     which may link or unlink tables: take the next one first */
+  for (struct mrb_gc_weak *w = mrb->gc.weaks, *next; w; w = next) {
+    next = w->next;
+    if (w->after) w->after(mrb, w);
+  }
+#endif
   return mrb_nil_value();
 }
 

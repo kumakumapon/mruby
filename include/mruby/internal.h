@@ -67,6 +67,7 @@ mrb_value mrb_mod_define_method_m(mrb_state *mrb, struct RClass *c);
 void mrb_mod_define_method_scoped(mrb_state *mrb, struct RClass *c, mrb_sym mid, mrb_method_t m);
 mrb_noreturn void mrb_method_missing(mrb_state *mrb, mrb_sym name, mrb_value self, mrb_value args);
 mrb_method_t mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym mid);
+void mrb_vm_context_nest(mrb_state *mrb, struct mrb_context *c);
 #ifdef MRB_USE_REFINEMENTS
 /* refinement.c / class.c / proc.c */
 struct RArray *mrb_vm_refinements(mrb_state *mrb, const mrb_callinfo *ci);
@@ -145,6 +146,33 @@ size_t mrb_gc_mark_mt(mrb_state*, struct RClass*);
 int mrb_equal_in_c(mrb_state*, mrb_value, mrb_value);
 void mrb_gc_each_live_object(mrb_state*, int (*)(mrb_state*, struct RBasic*, void*), void*);
 void mrb_gc_free_mt(mrb_state*, struct RClass*);
+#ifdef MRB_USE_REDUCTION
+void mrb_gc_reduction_step(mrb_state*);
+#endif
+#ifdef MRB_USE_GC_WEAK
+/* A table that holds objects weakly, defined by a gem that sets
+   MRB_USE_GC_WEAK: what it holds is not marked through it, and `clear` is
+   called once marking is complete, before the sweep, to drop each object
+   mrb_gc_weak_dead_p() reports. `clear` may neither allocate nor run Ruby
+   code. `after`, unless NULL, is called by GC.start once it has collected,
+   and may run Ruby code. `syms`, unless NULL, is called by the symbol GC,
+   and calls `mark` with each value the table keeps that may be a Symbol:
+   an immediate is never dropped, so the table may be its only holder. The
+   table owns the node and links it with mrb_gc_weak_add(), and unlinks it
+   before the node is freed. */
+struct mrb_gc_weak {
+  struct mrb_gc_weak *prev, *next;
+  void (*clear)(mrb_state *mrb, struct mrb_gc_weak *weak);
+  void (*after)(mrb_state *mrb, struct mrb_gc_weak *weak);
+  void (*syms)(mrb_state *mrb, struct mrb_gc_weak *weak,
+               void (*mark)(mrb_state *mrb, mrb_value v));
+};
+void mrb_gc_weak_add(mrb_state *mrb, struct mrb_gc_weak *weak);
+void mrb_gc_weak_remove(mrb_state *mrb, struct mrb_gc_weak *weak);
+/* Only in a `clear` callback: whether `v`, which the table holds, is to be
+   freed by this sweep. An immediate value never is. */
+mrb_bool mrb_gc_weak_dead_p(mrb_state *mrb, mrb_value v);
+#endif
 
 /* hash */
 size_t mrb_hash_memsize(mrb_value obj);
@@ -230,6 +258,8 @@ mrb_value mrb_num_coerce_bin(mrb_state *mrb, mrb_value x, mrb_value y, mrb_sym o
 #endif
 #ifdef MRB_USE_SET
 size_t mrb_gc_mark_set(mrb_state *mrb, struct RBasic *set);
+/* calls `func` with each element of a Set, for the symbol GC */
+void mrb_set_foreach(mrb_state *mrb, struct RBasic *set, void (*func)(mrb_state*, mrb_value, void*), void *data);
 void mrb_gc_free_set(mrb_state *mrb, struct RBasic *set);
 size_t mrb_set_memsize(mrb_value);
 #endif
@@ -488,6 +518,7 @@ mrb_value mrb_str_inspect(mrb_state *mrb, mrb_value str);
 mrb_bool mrb_str_beg_len(mrb_int str_len, mrb_int *begp, mrb_int *lenp);
 mrb_value mrb_str_aref(mrb_state *mrb, mrb_value str, mrb_value idx, mrb_value len);
 void mrb_str_aset(mrb_state *mrb, mrb_value str, mrb_value idx, mrb_value len, mrb_value replace);
+mrb_value mrb_str_replace_str(mrb_state *mrb, struct RString *s1, struct RString *s2);
 
 /* mrb_str_modify() for a caller whose write leaves what the bytes read as
    standing: it puts ASCII where ASCII stood, or it cuts where a character
@@ -859,16 +890,25 @@ mrb_value mrb_attr_writer(mrb_state *mrb, mrb_value obj);
    dynamic symbol is numbered from there. The count is a macro of the presym
    table header, which symbol.c alone includes (see there). */
 mrb_sym mrb_presym_max(void);
+/* keeps a dynamic symbol from the symbol GC for good */
+void mrb_sym_pin(mrb_state *mrb, mrb_sym sym);
 
 /* variable */
 mrb_value mrb_vm_special_get(mrb_state*, mrb_sym);
 void mrb_vm_special_set(mrb_state*, mrb_sym, mrb_value);
 mrb_value mrb_vm_cv_get(mrb_state*, mrb_sym);
 void mrb_vm_cv_set(mrb_state*, mrb_sym, mrb_value);
-mrb_value mrb_vm_const_get(mrb_state*, mrb_sym);
+mrb_value mrb_vm_const_get(mrb_state*, mrb_sym, mrb_bool *cachep);
 mrb_bool mrb_vm_const_defined_p(mrb_state *mrb, mrb_callinfo *ci, mrb_sym sym);
 mrb_value mrb_vm_const_get_noraise(mrb_state *mrb, mrb_callinfo *ci, mrb_sym sym, mrb_bool load);
 mrb_value mrb_const_get_noraise(mrb_state *mrb, struct RClass *mod, mrb_sym sym, mrb_bool load);
+mrb_value mrb_vm_const_get_path(mrb_state *mrb, mrb_value mod, mrb_sym sym);
+/* the marks Module#private_constant and #deprecate_constant leave */
+#define MRB_CONST_PRIVATE    1
+#define MRB_CONST_DEPRECATED 2
+int mrb_const_flags(mrb_state *mrb, struct RClass *c, mrb_sym sym);
+void mrb_const_flags_set(mrb_state *mrb, struct RClass *c, mrb_sym sym, int flag, mrb_bool on);
+void mrb_const_flags_copy(mrb_state *mrb, struct RClass *dst, struct RClass *src);
 mrb_bool mrb_const_lookup_at(mrb_state *mrb, struct RClass *c, mrb_sym sym, mrb_value *vp, mrb_bool load);
 void mrb_autoload_define(mrb_state *mrb, struct RClass *c, mrb_sym sym, mrb_value path);
 mrb_value mrb_autoload_path(mrb_state *mrb, struct RClass *c, mrb_sym sym, mrb_bool inherit);
@@ -890,6 +930,8 @@ size_t mrb_obj_iv_tbl_memsize(mrb_value);
 void mrb_obj_iv_set_force(mrb_state *mrb, struct RObject *obj, mrb_sym sym, mrb_value v);
 mrb_value mrb_mod_constants(mrb_state *mrb, mrb_value mod);
 mrb_value mrb_mod_const_at(mrb_state *mrb, struct RClass *c, mrb_value ary);
+/* Module#const_defined?, reading its arguments from the current frame */
+mrb_value mrb_mod_const_defined(mrb_state *mrb, mrb_value mod);
 mrb_value mrb_f_global_variables(mrb_state *mrb, mrb_value self);
 mrb_value mrb_obj_instance_variables(mrb_state*, mrb_value);
 mrb_value mrb_mod_class_variables(mrb_state*, mrb_value);
@@ -1085,6 +1127,7 @@ mrb_value mrb_bint_rev(mrb_state *mrb, mrb_value x);
 mrb_value mrb_bint_lshift(mrb_state *mrb, mrb_value x, mrb_int width);
 mrb_value mrb_bint_rshift(mrb_state *mrb, mrb_value x, mrb_int width);
 mrb_value mrb_bint_to_s(mrb_state *mrb, mrb_value x, mrb_int base);
+mrb_value mrb_bint_digits(mrb_state *mrb, mrb_value x, mrb_int base);
 #ifndef MRB_NO_FLOAT
 mrb_value mrb_bint_new_float(mrb_state *mrb, mrb_float x);
 mrb_float mrb_bint_as_float(mrb_state *mrb, mrb_value x);
@@ -1101,6 +1144,8 @@ void mrb_gc_free_bint(mrb_state *mrb, struct RBasic *x);
 void mrb_bint_copy(mrb_state *mrb, mrb_value x, mrb_value y);
 size_t mrb_bint_memsize(mrb_value x);
 size_t mrb_bint_abs_bytes(mrb_value x);
+size_t mrb_bint_abs_bit_length(mrb_value x);
+size_t mrb_bint_bit_length(mrb_value x);
 mrb_value mrb_bint_hash(mrb_state *mrb, mrb_value x);
 mrb_value mrb_bint_sqrt(mrb_state *mrb, mrb_value x);
 /* The bytes mrb_bint_new_bytes() takes to build a Bignum the size of this
@@ -1122,6 +1167,10 @@ mrb_value mrb_bint_abs(mrb_state *mrb, mrb_value x);
 #ifdef MRB_USE_TASK_SCHEDULER
 /* GC marking for task scheduler */
 void mrb_task_mark_all(mrb_state *mrb);
+/* calls `ctx` with each task's context and `val` with its values, for the
+   symbol GC */
+void mrb_task_foreach(mrb_state *mrb, void (*ctx)(mrb_state*, struct mrb_context*),
+                      void (*val)(mrb_state*, mrb_value));
 /* vm.c: whether the running task can be switched away from here */
 mrb_bool mrb_task_across_c_boundary(mrb_state *mrb);
 #endif

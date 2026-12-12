@@ -270,11 +270,13 @@ mrb_file_dirname(mrb_state *mrb, mrb_value klass)
 static mrb_value
 mrb_file_basename(mrb_state *mrb, mrb_value klass)
 {
-  mrb_value pathv;
+  mrb_value pathv, suffixv = mrb_nil_value();
   const char *suffix = NULL;
 
-  mrb_get_args(mrb, "o|z", &pathv, &suffix);
+  mrb_get_args(mrb, "o|S", &pathv, &suffixv);
   const char *path = RSTRING_CSTR(mrb, mrb_io_path(mrb, pathv));
+  /* after to_path, which can change the suffix string */
+  if (!mrb_nil_p(suffixv)) suffix = RSTRING_CSTR(mrb, suffixv);
 
   const char *endp = path + strlen(path);
   if (path == endp) {
@@ -601,10 +603,14 @@ mrb_file_expand_path(mrb_state *mrb, mrb_value self)
 {
   mrb_value pathv, dirv;
   const char *default_dir = ".";
-  if (mrb_get_args(mrb, "o|o", &pathv, &dirv) == 2) {
+  mrb_int argc = mrb_get_args(mrb, "o|o", &pathv, &dirv);
+  /* both to_path calls run before either string is read: one can change
+     the other */
+  pathv = mrb_io_path(mrb, pathv);
+  if (argc == 2) {
     default_dir = RSTRING_CSTR(mrb, mrb_io_path(mrb, dirv));
   }
-  return path_expand(mrb, RSTRING_CSTR(mrb, mrb_io_path(mrb, pathv)), default_dir, TRUE);
+  return path_expand(mrb, RSTRING_CSTR(mrb, pathv), default_dir, TRUE);
 }
 
 /*
@@ -620,10 +626,13 @@ mrb_file_absolute_path(mrb_state *mrb, mrb_value self)
 {
   mrb_value pathv, dirv;
   const char *default_dir = ".";
-  if (mrb_get_args(mrb, "o|o", &pathv, &dirv) == 2) {
+  mrb_int argc = mrb_get_args(mrb, "o|o", &pathv, &dirv);
+  /* as in File.expand_path */
+  pathv = mrb_io_path(mrb, pathv);
+  if (argc == 2) {
     default_dir = RSTRING_CSTR(mrb, mrb_io_path(mrb, dirv));
   }
-  return path_expand(mrb, RSTRING_CSTR(mrb, mrb_io_path(mrb, pathv)), default_dir, FALSE);
+  return path_expand(mrb, RSTRING_CSTR(mrb, pathv), default_dir, FALSE);
 }
 
 /*
@@ -677,6 +686,31 @@ mrb_file_mtime(mrb_state *mrb, mrb_value self)
     mrb_sys_fail(mrb, "mtime");
   return mrb_int_value(mrb, st.st_mtime);
 }
+
+#ifdef MRB_HAL_IO_HAS_BIRTHTIME
+/* File#_birthtime: the creation time in whole seconds, which File#birthtime
+   turns into a Time.  A filesystem that keeps none raises
+   NotImplementedError, as CRuby's does. */
+static mrb_value
+mrb_file_birthtime(mrb_state *mrb, mrb_value self)
+{
+  int fd = mrb_io_fileno(mrb, self);
+  mrb_int t;
+  int ret;
+
+  mrb->c->ci->mid = 0;
+  ret = mrb_hal_io_birthtime(mrb, NULL, fd, &t);
+  if (ret == -1)
+    mrb_sys_fail(mrb, "birthtime");
+  if (ret != 0)
+    mrb_raise(mrb, E_NOTIMP_ERROR, "birthtime is unimplemented on this filesystem");
+  return mrb_int_value(mrb, t);
+}
+#else
+/* this port keeps no creation time: unimplemented, and named as such so
+   `respond_to?` can answer false */
+# define mrb_file_birthtime mrb_notimplement_m
+#endif
 
 #ifndef MRB_HAL_IO_HAS_FLOCK
 /* this port has no file locking: unimplemented, and named as such so
@@ -1010,16 +1044,17 @@ mrb_file_path(mrb_state *mrb, mrb_value klass)
   return mrb_io_path(mrb, mrb_get_arg1(mrb));
 }
 
-/* Flattens the arguments of File.join into `names`, checking each value
-   is a String as it lands. `seen` holds the arrays currently being walked,
+/* Flattens the elements of `ary` into `names`, checking each value is a
+   String as it lands. `seen` holds the arrays currently being walked,
    innermost last, so an array that contains itself (directly or through
    another array) is caught on re-entry the way CRuby catches it. Only
-   the ancestors are kept, so the same array may appear twice as siblings. */
+   the ancestors are kept, so the same array may appear twice as siblings.
+   Each element is read anew by index: `to_path` may change the array. */
 static void
-mrb_file_join_flatten(mrb_state *mrb, mrb_value names, mrb_value seen, const mrb_value *argv, mrb_int argc)
+mrb_file_join_flatten(mrb_state *mrb, mrb_value names, mrb_value seen, mrb_value ary)
 {
-  for (mrb_int i = 0; i < argc; i++) {
-    mrb_value arg = argv[i];
+  for (mrb_int i = 0; i < RARRAY_LEN(ary); i++) {
+    mrb_value arg = RARRAY_PTR(ary)[i];
 
     if (mrb_array_p(arg)) {
       for (mrb_int k = 0; k < RARRAY_LEN(seen); k++) {
@@ -1028,7 +1063,7 @@ mrb_file_join_flatten(mrb_state *mrb, mrb_value names, mrb_value seen, const mrb
         }
       }
       mrb_ary_push(mrb, seen, arg);
-      mrb_file_join_flatten(mrb, names, seen, RARRAY_PTR(arg), RARRAY_LEN(arg));
+      mrb_file_join_flatten(mrb, names, seen, arg);
       mrb_ary_pop(mrb, seen);
     }
     else {
@@ -1060,8 +1095,15 @@ mrb_file_join(mrb_state *mrb, mrb_value klass)
     return mrb_str_new_lit(mrb, "");
   }
 
+  /* `to_path` runs Ruby in the middle of the walk: the Arrays it works in
+     are hidden from ObjectSpace.each_object, so only strings go in them */
   mrb_value names = mrb_ary_new_capa(mrb, argc);
-  mrb_file_join_flatten(mrb, names, mrb_ary_new(mrb), argv, argc);
+  mrb_value seen = mrb_ary_new(mrb);
+  mrb_value args = mrb_ary_new_from_values(mrb, argc, argv);
+  mrb_ary_ptr(names)->c = NULL;
+  mrb_ary_ptr(seen)->c = NULL;
+  mrb_ary_ptr(args)->c = NULL;
+  mrb_file_join_flatten(mrb, names, seen, args);
 
   mrb_int names_len = RARRAY_LEN(names);
   if (names_len == 0) {
@@ -1139,6 +1181,13 @@ static const mrb_mt_entry file_rom_entries[] = {
   MRB_MT_ENTRY(mrb_file_atime,    MRB_SYM(_atime), MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_file_ctime,    MRB_SYM(_ctime), MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_file_mtime,    MRB_SYM(_mtime), MRB_ARGS_NONE()),
+#ifdef MRB_HAL_IO_HAS_BIRTHTIME
+  MRB_MT_ENTRY(mrb_file_birthtime, MRB_SYM(_birthtime), MRB_ARGS_NONE()),
+#else
+  /* the public name itself, so that `respond_to?(:birthtime)` answers
+     false; mrblib defines the Time-returning one only over _birthtime */
+  MRB_MT_ENTRY(mrb_file_birthtime, MRB_SYM(birthtime), MRB_ARGS_NONE()),
+#endif
   MRB_MT_ENTRY(mrb_file_size,     MRB_SYM(size),  MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_file_truncate, MRB_SYM(truncate), MRB_ARGS_REQ(1)),
 };

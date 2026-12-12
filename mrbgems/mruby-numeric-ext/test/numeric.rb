@@ -65,6 +65,19 @@ assert('Integer#pow(e, m) takes the sign of m') do
   assert_equal(-3, (-7).pow(3, -5))
   assert_equal(-2, 7.pow(3, -5))
   assert_equal(0, (-5).pow(3, 5))
+
+  # the smallest mrb_int, whose magnitude does not fit in one
+  min = -(1 << (1.size * 8 - 2)) * 2
+  begin
+    1 << (1.size * 8)   # probe: a value past mrb_int needs mruby-bigint
+  rescue RangeError
+    assert_raise(RangeError) { 2.pow(1, min) }
+  else
+    assert_equal(min + 2, 2.pow(1, min))
+    assert_equal(min + 243, 3.pow(5, min))
+    assert_equal(-27, (-3).pow(3, min))
+    assert_equal(min + 5, (min * -4 + 5).pow(1, min))
+  end
 end
 
 assert('Integer#gcd') do
@@ -169,12 +182,85 @@ assert('Integer#digits') do
   assert_equal([5, 4, 3, 2, 1], 12345.digits)
   assert_equal([4, 6, 6, 0, 5], 12345.digits(7))
   assert_equal([45, 23, 1],     12345.digits(100))
+  assert_equal([0], 0.digits)
+  assert_raise(ArgumentError) { (-1).digits }
+  assert_raise(ArgumentError) { 1.digits(1) }
+  assert_raise(ArgumentError) { 1.digits(-10) }
+  assert_raise(TypeError) { 1.digits("10") }
+end
+
+assert('Integer#digits with Bigint') do
+  begin
+    big = 1 << 100
+  rescue RangeError
+    skip 'requires mruby-bigint'
+  end
+
+  assert_raise(ArgumentError) { (-big).digits }
+  assert_raise(ArgumentError) { big.digits(1) }
+  assert_raise(ArgumentError) { big.digits(-2) }
+  assert_raise(TypeError) { big.digits("10") }
+
+  # Power-of-2 bases (2, 4, 8, 16, 256, 65536, and 2**32 when in mrb_int range)
+  reconstruct = lambda do |ds, base|
+    acc = 0
+    i = ds.length - 1
+    while i >= 0
+      acc = acc * base + ds[i]
+      i -= 1
+    end
+    acc
+  end
+
+  samples = [
+    1 << 100,
+    (1 << 100) - 1,
+    10**30,
+    10**30 + 1234567890123456789,
+    (1 << 300) + (1 << 150) + 42,
+  ]
+  bases = [2, 3, 7, 8, 10, 16, 36, 100, 256, 1000, 65535, 65536, 65537, 100000]
+  if 1.size >= 8
+    bases.concat([0xffffffff, 1 << 32, (1 << 32) + 7, 1 << 40, (1 << 40) + 13])
+  end
+
+  samples.each do |n|
+    bases.each do |b|
+      ds = n.digits(b)
+      assert_true(ds.length > 0 && ds[-1] > 0)
+      assert_true(ds.all? { |d| d >= 0 && d < b })
+      assert_equal(n, reconstruct.call(ds, b))
+    end
+  end
+
+  # Verify exact digits against to_s
+  str_digits = lambda do |str, b|
+    out = []
+    i = str.size - 1
+    while i >= 0
+      out << str[i].to_i(b)
+      i -= 1
+    end
+    out
+  end
+  n = (1 << 200) + 98765432109876543210
+  assert_equal(str_digits.call(n.to_s(10), 10), n.digits(10))
+  assert_equal(str_digits.call(n.to_s(2), 2), n.digits(2))
+  assert_equal(str_digits.call(n.to_s(16), 16), n.digits(16))
 end
 
 assert('Integer.sqrt') do
   assert_equal(4, Integer.sqrt(16))
   assert_equal(10, Integer.sqrt(100))
   assert_equal(85, Integer.sqrt(7244))
+
+  # MRB_INT_MAX, built from two halves so no step passes it. The first
+  # Babylonian guess (n + 1) / 2 overflowed there and the answer came back
+  # negative.
+  half = 1 << (1.size * 8 - 2)
+  max = half - 1 + half
+  r = Integer.sqrt(max)
+  assert_true(r > 0 && r <= max / r && r + 1 > max / (r + 1))
 end
 
 assert('Integer#bit_length') do
@@ -195,8 +281,20 @@ assert('Integer#bit_length') do
   assert_equal 2, (-4).bit_length
   assert_equal 3, (-5).bit_length
 
-  # bigint cases may be enabled depending on config
-  # assert_equal 100, (2**100 - 1).bit_length
-  # assert_equal 101, (2**100).bit_length
-  # assert_equal 0,  (-1).bit_length
+  # bigint cases when mruby-bigint is enabled
+  begin
+    1 << (1.size * 8)   # probe: a value past mrb_int needs mruby-bigint
+  rescue RangeError
+    # mruby-bigint is not enabled
+  else
+    [62, 63, 64, 128, 1000].each do |k|
+      p = 1 << k
+      assert_equal k, (p - 1).bit_length
+      assert_equal k + 1, p.bit_length
+      assert_equal k + 1, (p + 1).bit_length
+      assert_equal k, (-(p - 1)).bit_length
+      assert_equal k, (-p).bit_length
+      assert_equal k + 1, (-(p + 1)).bit_length
+    end
+  end
 end

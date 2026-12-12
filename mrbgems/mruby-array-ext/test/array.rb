@@ -492,6 +492,17 @@ assert("Array#fill") do
   a = [1, 2]
   assert_equal [1, 2, nil, nil, "x"], a.fill("x", 4, 1)
 
+  # A range past the end extends the array, like start and length do
+  assert_equal [1, 2, 3, 0, 0, 0], [1, 2, 3].fill(0, 3..5)
+  assert_equal [1, 2, 3, nil, 0, 0], [1, 2, 3].fill(0, 4..5)
+  assert_equal [1, 0, 0, 0, 0, 0], [1, 2, 3].fill(0, -2..5)
+  assert_equal [0, 0, 0, 0, 0], [1, 2, 3].fill(0, ..4)
+  assert_equal [1, 2, 3, nil], [1, 2, 3].fill(0, 4..2)
+  assert_equal [1, 2, 3, nil, nil], [1, 2, 3].fill(0, 5..)
+  assert_equal [1, 2, 3, nil, nil, 5, 6], [1, 2, 3].fill(5..6) { |i| i }
+  assert_raise(RangeError) { [1, 2, 3].fill(0, -5..1) }
+  assert_raise(RangeError) { [1, 2, 3].fill(-5..1) { |i| i } }
+
   # start + length must not overflow mrb_int
   # (shift width via a variable; the folded literal is unrepresentable on MRB_INT32)
   bits = 63
@@ -1316,4 +1327,17 @@ assert('Array set operations keep their results out of reach of ObjectSpace') do
       assert_false seen.any? { |x| x.equal?(r) }
     end
   end
+end
+
+assert('Array.try_convert') do
+  v = [1]
+  assert_same v, Array.try_convert(v)
+  sub = Class.new(Array).new
+  assert_same sub, Array.try_convert(sub)
+  assert_nil Array.try_convert(1)
+  assert_nil Array.try_convert(nil)
+  # no implicit conversion: #to_ary is not called
+  obj = Object.new
+  def obj.to_ary; raise "not to be called"; end
+  assert_nil Array.try_convert(obj)
 end

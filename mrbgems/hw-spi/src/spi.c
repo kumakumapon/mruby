@@ -28,9 +28,18 @@ spi_calc_size(mrb_state *mrb, mrb_value *args, mrb_int argc)
   size_t total = 0;
   for (mrb_int i = 0; i < argc; i++) {
     switch (mrb_type(args[i])) {
-    case MRB_TT_ARRAY:
-      total += RARRAY_LEN(args[i]);
+    case MRB_TT_ARRAY: {
+      /* check elements here, before a buffer that a raise would leak */
+      mrb_int alen = RARRAY_LEN(args[i]);
+      const mrb_value *aptr = RARRAY_PTR(args[i]);
+      for (mrb_int j = 0; j < alen; j++) {
+        if (!mrb_integer_p(aptr[j])) {
+          mrb_raise(mrb, E_TYPE_ERROR, "array element must be Integer");
+        }
+      }
+      total += alen;
       break;
+    }
     case MRB_TT_INTEGER:
       total += 1;
       break;
@@ -45,8 +54,7 @@ spi_calc_size(mrb_state *mrb, mrb_value *args, mrb_int argc)
 }
 
 static void
-spi_fill_buf(mrb_state *mrb, uint8_t *buf, mrb_value *args, mrb_int argc,
-             size_t pad)
+spi_fill_buf(uint8_t *buf, mrb_value *args, mrb_int argc, size_t pad)
 {
   size_t pos = 0;
   for (mrb_int i = 0; i < argc; i++) {
@@ -55,9 +63,6 @@ spi_fill_buf(mrb_state *mrb, uint8_t *buf, mrb_value *args, mrb_int argc,
       mrb_int alen = RARRAY_LEN(args[i]);
       const mrb_value *aptr = RARRAY_PTR(args[i]);
       for (mrb_int j = 0; j < alen; j++) {
-        if (!mrb_integer_p(aptr[j])) {
-          mrb_raise(mrb, E_TYPE_ERROR, "array element must be Integer");
-        }
         buf[pos++] = (uint8_t)mrb_integer(aptr[j]);
       }
       break;
@@ -76,14 +81,32 @@ spi_fill_buf(mrb_state *mrb, uint8_t *buf, mrb_value *args, mrb_int argc,
   memset(&buf[pos], 0, pad);
 }
 
+#if MRB_INT_MAX < UINT32_MAX
+# define SPI_FREQ_MAX MRB_INT_MAX
+#else
+# define SPI_FREQ_MAX ((mrb_int)UINT32_MAX)
+#endif
+
+/* read an optional Integer keyword that must lie in min..max, since the
+   field it goes to is narrower than mrb_int */
+static mrb_int
+spi_kw_int(mrb_state *mrb, mrb_value v, mrb_int def, mrb_int min, mrb_int max,
+           const char *name)
+{
+  if (mrb_undef_p(v)) return def;
+  mrb_int n = mrb_as_int(mrb, v);
+  if (n < min || max < n) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "%s: out of range (%i)", name, n);
+  }
+  return n;
+}
+
 /* SPI.new(unit:, frequency:, sck_pin:, cipo_pin:, copi_pin:,
            cs_pin:, mode:, first_bit:) */
 static mrb_value
 mrb_spi_s_new(mrb_state *mrb, mrb_value klass)
 {
   const char *unit_name;
-  mrb_int freq = 100000, sck = -1, cipo = -1, copi = -1, cs = -1;
-  mrb_int mode = 0, first_bit = MRB_SPI_MSB_FIRST;
 
   const mrb_sym kw_names[] = {
     MRB_SYM(unit), MRB_SYM(frequency), MRB_SYM(sck_pin),
@@ -91,26 +114,27 @@ mrb_spi_s_new(mrb_state *mrb, mrb_value klass)
     MRB_SYM(mode), MRB_SYM(first_bit)
   };
   mrb_value kw_values[8];
-  mrb_kwargs kwargs = { 8, 7, kw_names, kw_values, NULL };
+  mrb_kwargs kwargs = { 8, 1, kw_names, kw_values, NULL };
   mrb_get_args(mrb, ":", &kwargs);
 
-  /* unit is required */
-  if (mrb_undef_p(kw_values[0])) {
-    mrb_raise(mrb, E_ARGUMENT_ERROR, "unit: is required");
+  if (!mrb_symbol_p(kw_values[0])) {
+    mrb_raise(mrb, E_TYPE_ERROR, "unit: must be a Symbol");
   }
-  unit_name = mrb_str_to_cstr(mrb, mrb_sym_str(mrb, mrb_symbol(kw_values[0])));
+  unit_name = mrb_sym_name(mrb, mrb_symbol(kw_values[0]));
 
-  if (!mrb_undef_p(kw_values[1])) freq = mrb_integer(kw_values[1]);
-  if (!mrb_undef_p(kw_values[2])) sck = mrb_integer(kw_values[2]);
-  if (!mrb_undef_p(kw_values[3])) cipo = mrb_integer(kw_values[3]);
-  if (!mrb_undef_p(kw_values[4])) copi = mrb_integer(kw_values[4]);
-  if (!mrb_undef_p(kw_values[5])) cs = mrb_integer(kw_values[5]);
-  if (!mrb_undef_p(kw_values[6])) mode = mrb_integer(kw_values[6]);
-  if (!mrb_undef_p(kw_values[7])) first_bit = mrb_integer(kw_values[7]);
+  /* a pin of -1 leaves the choice to the port */
+  mrb_int freq = spi_kw_int(mrb, kw_values[1], 100000, 1, SPI_FREQ_MAX, "frequency");
+  mrb_int sck  = spi_kw_int(mrb, kw_values[2], -1, -1, INT8_MAX, "sck_pin");
+  mrb_int cipo = spi_kw_int(mrb, kw_values[3], -1, -1, INT8_MAX, "cipo_pin");
+  mrb_int copi = spi_kw_int(mrb, kw_values[4], -1, -1, INT8_MAX, "copi_pin");
+  mrb_int cs   = spi_kw_int(mrb, kw_values[5], -1, -1, INT8_MAX, "cs_pin");
+  mrb_int mode = spi_kw_int(mrb, kw_values[6], 0, 0, 3, "mode");
+  mrb_int first_bit = spi_kw_int(mrb, kw_values[7], MRB_SPI_MSB_FIRST,
+                                 MRB_SPI_LSB_FIRST, MRB_SPI_MSB_FIRST, "first_bit");
 
   int num = mrb_spi_unit_name_to_num(unit_name);
   if (num < 0) {
-    mrb_raisef(mrb, E_ARGUMENT_ERROR, "unknown SPI unit: %s", unit_name);
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "unknown SPI unit: %n", mrb_symbol(kw_values[0]));
   }
 
   mrb_spi_info *info = (mrb_spi_info*)mrb_malloc(mrb, sizeof(mrb_spi_info));
@@ -152,7 +176,7 @@ mrb_spi_m_write(mrb_state *mrb, mrb_value self)
     buf = (uint8_t*)mrb_malloc(mrb, total);
     need_free = TRUE;
   }
-  spi_fill_buf(mrb, buf, args, argc, 0);
+  spi_fill_buf(buf, args, argc, 0);
 
   int ret = mrb_spi_write(info, buf, total);
   if (need_free) mrb_free(mrb, buf);
@@ -191,10 +215,22 @@ mrb_spi_m_transfer(mrb_state *mrb, mrb_value self)
   mrb_kwargs kwargs = { 1, 0, kw_names, kw_values, NULL };
   mrb_get_args(mrb, "*:", &args, &argc, &kwargs);
 
-  if (!mrb_undef_p(kw_values[0])) extra = mrb_integer(kw_values[0]);
+  if (!mrb_undef_p(kw_values[0])) {
+    if (!mrb_integer_p(kw_values[0])) {
+      mrb_raise(mrb, E_TYPE_ERROR, "additional_read_bytes must be an Integer");
+    }
+    extra = mrb_integer(kw_values[0]);
+  }
 
   mrb_spi_info *info = SPI_INFO(self);
-  size_t total = spi_calc_size(mrb, args, argc) + (size_t)extra;
+  size_t data = spi_calc_size(mrb, args, argc);
+  /* `extra` sizes the buffers below, so a negative one wraps `total` back
+     under STACK_BUF_SIZE while spi_fill_buf() still pads with (size_t)extra,
+     and one near MRB_INT_MAX wraps `total * 2` below what the fill writes. */
+  if (extra < 0 || (mrb_uint)extra > SIZE_MAX / 2 - data) {
+    mrb_raise(mrb, E_ARGUMENT_ERROR, "additional_read_bytes out of range");
+  }
+  size_t total = data + (size_t)extra;
   if (total == 0) return mrb_str_new(mrb, "", 0);
 
   uint8_t sbuf_tx[STACK_BUF_SIZE], sbuf_rx[STACK_BUF_SIZE];
@@ -205,7 +241,7 @@ mrb_spi_m_transfer(mrb_state *mrb, mrb_value self)
     rx = tx + total;
     need_free = TRUE;
   }
-  spi_fill_buf(mrb, tx, args, argc, (size_t)extra);
+  spi_fill_buf(tx, args, argc, (size_t)extra);
 
   int ret = mrb_spi_transfer(info, tx, rx, total);
   if (ret < 0) {

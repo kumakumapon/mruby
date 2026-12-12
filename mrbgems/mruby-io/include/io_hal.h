@@ -268,6 +268,23 @@ mrb_int mrb_hal_io_umask(mrb_state *mrb, mrb_int mask);
  */
 int mrb_hal_io_ftruncate(mrb_state *mrb, int fd, mrb_int length);
 
+#ifdef MRB_HAL_IO_HAS_BIRTHTIME
+/**
+ * Get the creation time of a file
+ *
+ * Kept apart from mrb_hal_io_stat(): where reading it takes a system call
+ * of its own (statx(2) on Linux), only the caller who asks pays for it.
+ *
+ * @param mrb mruby state
+ * @param path File path (UTF-8), or NULL to ask by descriptor
+ * @param fd File descriptor, read when path is NULL
+ * @param t Output creation time in seconds
+ * @return 0 on success, 1 when the file has no creation time (a filesystem
+ *         or kernel that keeps none), -1 on error (sets errno)
+ */
+int mrb_hal_io_birthtime(mrb_state *mrb, const char *path, int fd, mrb_int *t);
+#endif /* MRB_HAL_IO_HAS_BIRTHTIME */
+
 #ifdef MRB_HAL_IO_HAS_FLOCK
 /**
  * Apply or remove advisory lock on file
@@ -482,7 +499,28 @@ int mrb_hal_io_spawn_process(mrb_state *mrb, const char *cmd,
                                int *pid);
 
 /**
- * Wait for a process mrb_hal_io_spawn_process() started
+ * Fork the process without running a command, for `IO.popen("-")`
+ *
+ * Both processes return 0, the parent with the child's pid in *pid and the
+ * child with 0 there. In the child, stdin_fd and stdout_fd (-1 = don't
+ * redirect) become the standard input and output and are then closed; the
+ * other descriptors stay open, as fork(2) leaves them.
+ *
+ * POSIX: Uses fork() + dup2()
+ * Windows: Fails with ENOSYS, as a process there cannot be forked
+ *
+ * @param mrb mruby state
+ * @param stdin_fd File descriptor the child reads as stdin
+ * @param stdout_fd File descriptor the child writes as stdout
+ * @param pid Output parameter for process ID
+ * @return 0 on success, -1 on error (sets errno)
+ */
+int mrb_hal_io_fork_process(mrb_state *mrb, int stdin_fd, int stdout_fd,
+                            int *pid);
+
+/**
+ * Wait for a process mrb_hal_io_spawn_process() or
+ * mrb_hal_io_fork_process() started
  *
  * The pid is the one that function handed out, whatever it stands for on
  * this port (a process ID on POSIX, a process handle on Windows): the gem
@@ -556,7 +594,9 @@ int mrb_hal_io_fdset_isset(mrb_state *mrb, int fd, mrb_io_fdset *fdset);
  * @param readfds Set of descriptors to check for reading (NULL = ignore)
  * @param writefds Set of descriptors to check for writing (NULL = ignore)
  * @param errorfds Set of descriptors to check for errors (NULL = ignore)
- * @param timeout Timeout (NULL = block indefinitely)
+ * @param timeout Timeout (NULL = block indefinitely). A wait a signal cuts
+ *        short is taken up again for the time left; the caller never gets
+ *        an early answer because of a signal.
  * @return Number of ready descriptors, 0 on timeout, -1 on error (sets errno)
  */
 int mrb_hal_io_select(mrb_state *mrb, int nfds,

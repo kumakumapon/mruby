@@ -317,6 +317,13 @@ ary_expand_capa(mrb_state *mrb, struct RArray *a, mrb_int len)
   if (capa > ARY_MAX_SIZE) {
     ary_too_big(mrb);
   }
+#if MRB_ARY_LENGTH_MAX != 0
+  /* a push into spare capacity checks nothing, so the capacity itself
+     must not pass the limit */
+  if (capa > MRB_ARY_LENGTH_MAX) {
+    capa = MRB_ARY_LENGTH_MAX;
+  }
+#endif
 
   if (ARY_EMBED_P(a)) {
     mrb_value *ptr = ARY_EMBED_PTR(a);
@@ -475,16 +482,17 @@ mrb_ary_init(mrb_state *mrb, mrb_value ary)
   mrb_int size = mrb_as_int(mrb, ss);
   struct RArray *a = mrb_ary_ptr(ary);
 
-  /* Rebuilding an array through `initialize` writes over whatever it held,
-     and nothing below this point asks whether that is allowed: a size of
-     zero writes nothing at all, and the loop that fills a larger one writes
-     through no helper that checks. The branch above goes through
-     ary_replace(), which opens with the same check. */
   ary_modify_check(mrb, a);
+  if (size < 0) {
+    mrb_raise(mrb, E_ARGUMENT_ERROR, "negative array size");
+  }
+  ary_modify(mrb, a);
 
   if (ARY_CAPA(a) < size) {
     ary_expand_capa(mrb, a, size);
   }
+
+  ARY_SET_LEN(a, 0);
 
   int ai = mrb_gc_arena_save(mrb);
   for (mrb_int i=0; i<size; i++) {
@@ -722,12 +730,14 @@ mrb_ary_times(mrb_state *mrb, mrb_value self)
   if (times < 0) {
     mrb_raise(mrb, E_ARGUMENT_ERROR, "negative argument");
   }
-  if (times == 0) return mrb_ary_new(mrb);
-  if (ARY_MAX_SIZE / times < ARY_LEN(a1)) {
+  mrb_int len1 = ARY_LEN(a1);
+  /* an empty receiver too: the loop below would spin `times` times over
+     nothing */
+  if (times == 0 || len1 == 0) return mrb_ary_new(mrb);
+  if (ARY_MAX_SIZE / times < len1) {
     ary_too_big(mrb);
   }
 
-  mrb_int len1 = ARY_LEN(a1);
   struct RArray *a2 = ary_new_capa(mrb, len1 * times);
   ARY_SET_LEN(a2, len1 * times);
 
@@ -1474,6 +1484,10 @@ mrb_ary_delete_at(mrb_state *mrb, mrb_value self)
   ary_modify(mrb, a);
   mrb_value *ptr = ARY_PTR(a);
   mrb_value val = ptr[index];
+  /* the shrink below may collect, and val is then out of the array:
+     protect it while the array still holds it, since growing the arena
+     may collect too */
+  mrb_gc_protect(mrb, val);
 
   ptr += index;
   mrb_int len = alen - index;
@@ -2342,6 +2356,10 @@ cmpint(mrb_state *mrb, mrb_value c, mrb_value a, mrb_value b)
     return mrb_bint_cmp(mrb, c, mrb_fixnum_value(0));
   }
 #endif
+  /* The block's answer is held nowhere once the block returns, and the
+     two sends below may each run the GC: the arena keeps it over both (the
+     caller restores it). */
+  mrb_gc_protect(mrb, c);
   mrb_value zero = mrb_fixnum_value(0);
   if (mrb_test(mrb_funcall_argv1(mrb, c, MRB_OPSYM(gt), zero))) return 1;
   if (mrb_test(mrb_funcall_argv1(mrb, c, MRB_OPSYM(lt), zero))) return -1;
@@ -2666,6 +2684,7 @@ static const mrb_mt_entry array_rom_entries[] = {
   MRB_MT_ENTRY(mrb_ary_unshift_m,    MRB_SYM(unshift),         MRB_ARGS_ANY()),                    /* 15.2.12.5.30 */
   MRB_MT_ENTRY(mrb_ary_to_a,         MRB_SYM(to_a),            MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_ary_to_a,         MRB_SYM(entries),         MRB_ARGS_NONE()),
+  MRB_MT_ENTRY(mrb_obj_itself,       MRB_SYM(to_ary),          MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_ary_to_s,         MRB_SYM(to_s),            MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_ary_to_s,         MRB_SYM(inspect),         MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_ary_sort_bang,    MRB_SYM_B(sort),          MRB_ARGS_NONE()),

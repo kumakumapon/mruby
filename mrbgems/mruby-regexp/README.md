@@ -79,7 +79,7 @@ and the one next to a `-` bounds the range, so `/[\u{61 62}-z]/` is `a` plus
 `\p{name}` holds the characters with the property, and `\P{name}` or
 `\p{^name}` the ones without it. The name is read as CRuby reads it: case,
 `_`, `-` and spaces make no difference, so `\p{extended pictographic}` is
-`\p{Extended_Pictographic}`. Three kinds of name are known:
+`\p{Extended_Pictographic}`. Four kinds of name are known:
 
 - The POSIX names `Alpha`, `Alnum`, `Word`, `Space`, `Upper`, `Lower`, `Digit`,
   `Punct`, `Graph`, `Print`, `Blank`, `Cntrl`, `XDigit` and `ASCII`, which are
@@ -94,6 +94,10 @@ and the one next to a `-` bounds the range, so `/[\u{61 62}-z]/` is `a` plus
   `C`).
 - The emoji properties `Emoji`, `Emoji_Presentation` and
   `Extended_Pictographic`.
+- The scripts, by their long names (`Latin`, `Hiragana`, `Han`, `Old_Italic`,
+  and `Common`, `Inherited` and `Unknown`) or their short ones (`Latn`,
+  `Hira`, `Hani`, `Ital`, `Zyyy`, `Zinh`, `Zzzz`), every script of the Unicode
+  release the tables are generated from.
 
 Under `/i` a property folds as the class of its members would, so `\p{Lu}`
 under `/i` holds `"e"`. A property outside a class negates after the fold, as
@@ -117,6 +121,12 @@ them all. CRuby draws the same line.
 - `m` (`Regexp::MULTILINE`) `.` matches newline, `^`/`$` match at line
   boundaries
 - `x` (`Regexp::EXTENDED`) free-spacing mode, `#` starts a comment
+- `n` (`Regexp::NOENCODING`) and `u` (`Regexp::FIXEDENCODING`), the encoding
+  options. A pattern of ASCII alone is US-ASCII and fixed to no encoding, `n`
+  or not; a character past ASCII, or `u`, fixes it to UTF-8; a byte past ASCII
+  that an escape spells under `n` (`/\xFF/n`), or a BINARY String's bytes,
+  fix it to ASCII-8BIT. A `Regexp.union` over a BINARY operand is BINARY.
+  `e` and `s` name encodings mruby does not have, and are passed over.
 
 ### Ruby API
 
@@ -139,11 +149,15 @@ re.match(:symbol)                 # a Symbol is matched against its name, here
 re.source                         # => "pattern"
 re.options                        # => flags integer
 re.casefold?                      # => true where the pattern carries /i
+re.fixed_encoding?                # => true where the encoding is fixed
+re.encoding                       # => Encoding::US_ASCII, UTF_8 or BINARY
+                                  #    (with mruby-encoding)
 re.named_captures                 # => {"name" => [group_number], ...}
 re.names                          # => ["name", ...]
 re.to_s                           # => "(?i-mx:pattern)"
 re.inspect                        # => "/pattern/i"
-re == other                       # => true where source and options agree
+re == other                       # => true where source, options and
+                                  #    encoding agree
 re.eql?(other)                    # => same as ==
 re.hash                           # => source and options hashed together
 Regexp.escape("a.b")              # => "a\\.b"
@@ -347,7 +361,11 @@ Every entry is a place this engine answers a pattern differently from CRuby.
 - **A negated shorthand keeps its ASCII in an intersection**: `[[^\W]&&[^a]]`
   is the ASCII word characters without `a`; CRuby reads `[^\W]` as the Unicode
   word characters once it stands in an intersection.
-- **No encodings**: a byte that starts no character is that byte. `[\xB5]` and
+- **No encodings to match against**: the encoding options are reported, but
+  a match reads the subject as it always does; CRuby's refusal to match a
+  pattern fixed to one encoding against a String of another
+  (`Encoding::CompatibilityError`) is not made. A byte that starts no
+  character is that byte. `[\xB5]` and
   `\xB5` hold `0xB5` and neither matches `µ` (`C2 B5`); CRuby raises
   `RegexpError` for either. `[\x80-µ]` raises here.
 - **Case folding follows the build**: where the build converts case by ASCII, a
@@ -477,7 +495,9 @@ property is spelled out as the ranges of a class when the pattern is compiled,
 so matching one costs what matching a class of the same ranges does. Without
 the table `\p{Lu}`, `\p{Emoji}` and the rest of them raise `RegexpError`
 rather than answer from ASCII alone, and the POSIX names hold their ASCII as
-the brackets do. Both tables are generated from the same Unicode release
+the brackets do. The scripts read `re_script.h`, 11.5KB more (1,717 runs and
+the names, the short ones included), the same way and on the same builds.
+The tables are generated from the same Unicode release
 (`rake unicode:generate`), the one CRuby 4.0 carries.
 
 ## Checking against CRuby

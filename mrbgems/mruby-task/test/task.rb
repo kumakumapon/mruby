@@ -193,6 +193,28 @@ assert("Task without name returns (noname)") do
   assert_equal "(noname)", task.name
 end
 
+class TaskGetClosingName
+  def initialize(task)
+    @task = task
+  end
+
+  def ==(other)
+    @task.close
+    true
+  end
+end
+
+assert("Task.get does not call a name's == while walking the queues") do
+  task = Task.new(name: "task_get_target") { }
+  task.name = TaskGetClosingName.new(task)
+  assert_nil Task.get("task_get_other")
+  assert_equal :READY, task.status
+  task.close
+  found = Task.new(name: "task_get_found") { }
+  assert_same found, Task.get("task_get_found")
+  found.close
+end
+
 # Edge cases
 
 assert("Task.new with block doesn't execute immediately") do
@@ -375,6 +397,7 @@ end
 
 assert("a switch pending inside a fiber is honored once the fiber returns") do
   skip unless Object.const_defined?(:Fiber)
+  skip "a slice ends on a count of reductions under MRB_USE_REDUCTION" if TaskTest.respond_to?(:reduction_budget)
   order = []
   Task.new do
     Fiber.new { TaskTest.block(50) }.resume
@@ -417,6 +440,28 @@ assert("Task.current and Task.pass inside a fiber") do
   Task.run
   assert_equal task, current
   assert_equal [:other, :passed, :returned], order
+end
+
+# Resuming a fiber writes RESUMED, then RUNNING, over the CREATED status of
+# the task's own context. The end of the task body was told from the end of
+# a fiber body by that status, so it went to fiber_terminate(), which freed
+# the task's stacks; a task run again on its context (as picoruby-sandbox
+# runs each irb line) then stopped without running its new body.
+assert("a task that resumed a fiber runs a new body after reset_context") do
+  skip unless Object.const_defined?(:Fiber)
+  t = Task.new { Fiber.new { :fiber }.resume }
+  Task.run
+  assert_equal :fiber, t.value
+  TaskTest.rerun(t) { :second }
+  Task.run
+  assert_equal :second, t.value
+  # a fiber left suspended is abandoned by the reset, not resumed
+  TaskTest.rerun(t) { f = Fiber.new { Fiber.yield 1; 2 }; f.resume }
+  Task.run
+  assert_equal 1, t.value
+  TaskTest.rerun(t) { :fourth }
+  Task.run
+  assert_equal :fourth, t.value
 end
 
 assert("exception raised from C after blocking is not leaked into Task#value") do
@@ -834,6 +879,7 @@ end
 # task a fiber: it stays preemptible, and its cooperative calls still park it.
 assert("a task that asked for Fiber.current is still preempted") do
   skip unless Object.const_defined?(:Fiber)
+  skip "a slice ends on a count of reductions under MRB_USE_REDUCTION" if TaskTest.respond_to?(:reduction_budget)
   order = []
   Task.new do
     Fiber.current
@@ -1007,4 +1053,379 @@ assert("a fiber under a C frame or entered by transfer stays unswitchable") do
   Task.run
   assert_equal [:c_frame_slept, :other], order
   assert_equal [RuntimeError, RuntimeError], raised
+end
+
+# The symbol GC walks objects and the running context. A waiting task's
+# stack, and the name and value a task keeps in C, are reached by neither.
+assert("symbol GC keeps the symbols a task holds") do
+  stress
+  q = Task::Queue.new
+  local = nil
+  waiter = Task.new { v = "gc-task-local-#{1}".to_sym; q.pop; local = v.to_s }
+  named = Task.new { "gc-task-value-#{1}".to_sym }
+  named.name = "gc-task-name-#{1}".to_sym
+  Task.new do
+    6000.times { |i| "gc-filler-task-#{i}".to_sym }
+    GC.start
+    q.push 1
+  end
+  Task.run
+  assert_equal "gc-task-local-1", local
+  assert_equal "gc-task-name-1", named.name.to_s
+  assert_equal "gc-task-value-1", named.value.to_s
+
+  main = Task.current
+  saved = main.name
+  begin
+    main.name = "gc-task-main-name-#{1}".to_sym
+    6000.times { |i| "gc-filler-task-main-#{i}".to_sym }
+    GC.start
+    assert_equal "gc-task-main-name-1", main.name.to_s
+  ensure
+    main.name = saved
+  end
+end
+
+# A blocking call asks to be switched away from, and the task must stop before
+# its next instruction however the call was reached.
+class TaskTestNap
+  def nap; usleep(1000); end
+end
+class TaskTestSuperNap < TaskTestNap
+  def nap; super; end
+end
+class TaskTestMissingNap
+  def method_missing(name, *args); usleep(1000); end
+end
+def tasktest_yield; yield; end
+
+{
+  "a plain call"      => -> { usleep(1000) },
+  "send"              => -> { send(:usleep, 1000) },
+  "__send__"          => -> { __send__(:usleep, 1000) },
+  "super"             => -> { TaskTestSuperNap.new.nap },
+  "a lambda"          => -> { -> { usleep(1000) }.call },
+  "a proc"            => -> { Proc.new { usleep(1000) }.call },
+  "yield"             => -> { tasktest_yield { usleep(1000) } },
+  "a block of times"  => -> { 1.times { usleep(1000) } },
+  "method_missing"    => -> { TaskTestMissingNap.new.anything },
+  "Task.pass"         => -> { Task.pass },
+  "Task.pass by send" => -> { Task.send(:pass) },
+}.each do |how, nap|
+  assert("a task that blocks through #{how} stops there") do
+    order = []
+    Task.new { order << :before; nap.call; order << :after }
+    Task.new { order << :other }
+    Task.run
+    assert_equal [:before, :other, :after], order
+  end
+end
+
+# A proc that is a C function parks the task with no method call around it.
+def tasktest_yield_task; yield Task.current; end
+
+{
+  "Proc#call" => ->(park) { park.call(Task.current) },
+  "yield"     => ->(park) { tasktest_yield_task(&park) },
+}.each do |how, nap|
+  assert("a task parked by a C function proc through #{how} stops there") do
+    order = []
+    park = TaskTest.suspending_proc
+    parked = Task.new { order << :before; nap.call(park); order << :after }
+    Task.new { order << :other; parked.resume }
+    Task.run
+    assert_equal [:before, :other, :after], order
+  end
+end
+
+# MRB_USE_REDUCTION builds only: a slice is a count of sends and taken jumps.
+# The loops below take their bound from a local, so that nothing in them
+# returns from a C function and each test meets one kind of stop only.
+assert("a slice of reductions ends at the same place every time") do
+  skip "requires MRB_USE_REDUCTION" unless TaskTest.respond_to?(:reduction_budget)
+  n = TaskTest.reduction_budget * 4
+  run = -> {
+    last = nil
+    switches = [nil] * 64
+    count = 0
+    2.times do |me|
+      Task.new do
+        i = 0
+        while i < n
+          if last != me
+            switches[count] = i
+            count += 1
+            last = me
+          end
+          i += 1
+        end
+      end
+    end
+    Task.run
+    [count, switches]
+  }
+  first = run.call
+  assert_true first[0] > 4
+  assert_equal first, run.call
+end
+
+assert("a task spinning inside a fiber gives way when its slice ends") do
+  skip "requires MRB_USE_REDUCTION" unless TaskTest.respond_to?(:reduction_budget)
+  skip unless Object.const_defined?(:Fiber)
+  n = TaskTest.reduction_budget * 4
+  first_done = false
+  seen = nil
+  Task.new do
+    Fiber.new { i = 0; i += 1 while i < n }.resume
+    first_done = true
+  end
+  Task.new { seen = first_done }
+  Task.run
+  assert_false seen
+end
+
+assert("a task that asked for Fiber.current gives way when its slice ends") do
+  skip "requires MRB_USE_REDUCTION" unless TaskTest.respond_to?(:reduction_budget)
+  skip unless Object.const_defined?(:Fiber)
+  n = TaskTest.reduction_budget * 4
+  first_done = false
+  seen = nil
+  Task.new do
+    Fiber.current
+    i = 0
+    i += 1 while i < n
+    first_done = true
+  end
+  Task.new { seen = first_done }
+  Task.run
+  assert_false seen
+end
+
+# Calls and nothing else: no jump is taken and no C function returns, so the
+# task can only stop where it enters a method.
+class TaskTestDive
+  def initialize(below); @below = below; end
+  def go; @below.go; end
+end
+class TaskTestDiveEnd
+  def go; end
+end
+def tasktest_dive10(d)
+  d.go; d.go; d.go; d.go; d.go; d.go; d.go; d.go; d.go; d.go
+end
+def tasktest_dive100(d)
+  tasktest_dive10(d); tasktest_dive10(d); tasktest_dive10(d); tasktest_dive10(d); tasktest_dive10(d)
+  tasktest_dive10(d); tasktest_dive10(d); tasktest_dive10(d); tasktest_dive10(d); tasktest_dive10(d)
+end
+
+assert("a task that only calls methods gives way when its slice ends") do
+  skip "requires MRB_USE_REDUCTION" unless TaskTest.respond_to?(:reduction_budget)
+  dive = TaskTestDiveEnd.new
+  i = 0
+  while i < 40
+    dive = TaskTestDive.new(dive)
+    i += 1
+  end
+  skip "the slice is longer than this test dives" if TaskTest.reduction_budget > 8000
+  first_done = false
+  seen = nil
+  Task.new do
+    tasktest_dive100(dive); tasktest_dive100(dive); tasktest_dive100(dive)
+    first_done = true
+  end
+  Task.new { seen = first_done }
+  Task.run
+  assert_false seen
+end
+
+# Task#raise
+
+# A task that runs the block under a rescue and an ensure, recording which
+# of them the exception reached
+def task_raise_target(log, name, &blk)
+  Task.new do
+    begin
+      blk.call
+      log << [name, :done]
+    rescue ArgumentError => e
+      log << [name, :rescue, e.message]
+    ensure
+      log << [name, :ensure]
+    end
+    log << [name, :after]
+  end
+end
+
+assert("Task#raise reaches a task where it waits") do
+  log = []
+  q = Task::Queue.new
+  other = Task.new { sleep 100 }
+  targets = {
+    sleep:   task_raise_target(log, :sleep)   { sleep 100 },
+    pop:     task_raise_target(log, :pop)     { q.pop },
+    suspend: task_raise_target(log, :suspend) { sleep },
+    join:    task_raise_target(log, :join)    { other.join },
+    fiber:   task_raise_target(log, :fiber)   { Fiber.new { sleep 100 }.resume },
+  }
+  Task.new do
+    Task.pass                       # every target reaches its wait
+    targets.each_value { |t| t.raise(ArgumentError, "stop") }
+    other.terminate
+  end
+  Task.run
+  targets.each_key do |name|
+    assert_equal [[name, :rescue, "stop"], [name, :ensure], [name, :after]],
+                 log.select { |entry| entry[0] == name }
+  end
+  assert_equal 0, q.num_waiting
+end
+
+assert("Task#raise reaches a task that only computes") do
+  log = []
+  t = task_raise_target(log, :spin) { i = 0; i += 1 while true }
+  Task.new { sleep_ms 20; t.raise(ArgumentError, "stop") }
+  Task.run
+  assert_equal [[:spin, :rescue, "stop"], [:spin, :ensure], [:spin, :after]], log
+end
+
+assert("Task#raise unrescued ends the task with the exception") do
+  ran = false
+  t = Task.new { ran = true }
+  assert_same t, t.raise(RangeError, "early")   # before its first slice
+  u = Task.new { sleep 100 }
+  Task.new { Task.pass; u.raise }
+  Task.run
+  assert_false ran
+  assert_equal :DORMANT, t.status
+  assert_kind_of RangeError, t.value
+  assert_kind_of RuntimeError, u.value
+  assert_equal "unhandled exception", u.value.message
+end
+
+assert("Task#raise on the current task and on a finished one") do
+  seen = nil
+  t = Task.new do
+    begin
+      Task.current.raise(TypeError, "self")
+    rescue TypeError => e
+      seen = e.message
+    end
+  end
+  Task.run
+  assert_equal "self", seen
+  assert_nil t.raise(TypeError, "late")
+  assert_raise(TypeError) { Task.new { }.raise(1) }
+end
+
+assert("Task.__raise_mode on blocking holds a Task#raise until the task waits") do
+  log = []
+  t = Task.new do
+    Task.__raise_mode = 1
+    begin
+      Task.pass                     # the raise is made meanwhile
+      log << :passed
+      sleep_ms 1                    # and taken here
+      log << :slept
+    rescue ArgumentError
+      log << :rescued
+    end
+  end
+  Task.new { t.raise(ArgumentError) }
+  Task.run
+  assert_equal [:passed, :rescued], log
+end
+
+assert("Task.__raise_mode on blocking lets a Task#raise wake a waiting task") do
+  log = []
+  q = Task::Queue.new
+  t = Task.new do
+    Task.__raise_mode = 1
+    begin
+      q.pop
+    rescue ArgumentError
+      log << :rescued
+    end
+  end
+  Task.new { Task.pass; t.raise(ArgumentError) }
+  Task.run
+  assert_equal [:rescued], log
+  assert_equal 0, q.num_waiting
+end
+
+assert("Task.__raise_mode never holds a Task#raise past a wait") do
+  log = []
+  q = Task::Queue.new
+  t = Task.new do
+    Task.__raise_mode = 2
+    begin
+      q.pop                         # not woken by the raise
+      log << :popped
+      sleep_ms 1
+      log << :slept
+      Task.__raise_mode = 0         # taken at the next switch
+      i = 0
+      i += 1 while true
+    rescue ArgumentError
+      log << :rescued
+    end
+  end
+  Task.new { Task.pass; t.raise(ArgumentError); Task.pass; q.push(1) }
+  Task.run
+  assert_equal [:popped, :slept, :rescued], log
+end
+
+assert("Task#raise on the current task held by its raise mode") do
+  log = []
+  Task.new do
+    Task.__raise_mode = 1
+    begin
+      Task.current.raise(ArgumentError)
+      log << :held
+      sleep_ms 1
+    rescue ArgumentError
+      log << :rescued
+    end
+  end
+  Task.run
+  assert_equal [:held, :rescued], log
+end
+
+assert("Task.__raise_mode on the root context and its range") do
+  assert_nil Task.__raise_mode
+  assert_raise(ArgumentError) { Task.__raise_mode = 3 }
+  mode = nil
+  Task.new { mode = Task.__raise_mode }
+  Task.run
+  assert_equal 0, mode
+end
+
+assert("Task#raise on a task the exception's #initialize closes") do
+  # the raise kept the task it fetched before making the exception, and
+  # wrote to it after #initialize had freed it
+  victim = nil
+  killer = Class.new(StandardError) do
+    define_method(:initialize) do |msg = nil|
+      v = victim
+      if v
+        victim = nil
+        v.close
+      end
+      super(msg)
+    end
+  end
+  q = Task::Queue.new
+  victim = Task.new { q.pop }
+  v = victim
+  err = nil
+  Task.new do
+    Task.pass
+    begin
+      v.raise(killer, "boom")
+    rescue ArgumentError => e
+      err = e
+    end
+  end
+  Task.run
+  assert_kind_of ArgumentError, err
+  assert_raise(ArgumentError) { v.status }
 end

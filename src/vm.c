@@ -48,11 +48,18 @@ void abort(void);
 
 #ifndef MRB_CALL_LEVEL_MAX
 #if defined(__SANITIZE_ADDRESS__)
-#define MRB_CALL_LEVEL_MAX 128
+/* an instrumented mrb_vm_exec() frame takes about 200KB, and a block
+   called from C nests one for every two levels */
+#define MRB_CALL_LEVEL_MAX 64
 #else
 #define MRB_CALL_LEVEL_MAX 512
 #endif
 #endif
+#if MRB_CALL_LEVEL_MAX > UINT16_MAX
+#error MRB_CALL_LEVEL_MAX must fit in mrb_context.base_level
+#endif
+
+#define CI_LEVEL(c) ((c)->ci - (c)->cibase + (c)->base_level)
 
 /* Maximum stack depth. Should be set lower on memory constrained systems.
 The value below allows about 60000 recursive calls in the simplest case. */
@@ -97,7 +104,6 @@ mrb_gc_arena_shrink(mrb_state *mrb, int idx)
 #endif
 
 #define CALL_MAXARGS 15
-#define CALL_VARARGS (CALL_MAXARGS<<4 | CALL_MAXARGS)
 
 static inline void
 stack_clear(mrb_value *from, size_t count)
@@ -918,6 +924,23 @@ mrb_c_stack_check(mrb_state *mrb)
 #define c_stack_check(mrb) ((void)0)
 #endif
 
+/*
+ * Called by a fiber switch before it resumes context `c` from the running
+ * one.  Every resume from C nests another mrb_vm_exec() on the one C stack,
+ * so `c` starts counting where the running context stands; past the limit
+ * it raises SystemStackError instead.
+ */
+void
+mrb_vm_context_nest(mrb_state *mrb, struct mrb_context *c)
+{
+  ptrdiff_t level = CI_LEVEL(mrb->c);
+
+  if (level >= MRB_CALL_LEVEL_MAX) {
+    mrb_exc_raise(mrb, mrb_obj_value(mrb->stack_err));
+  }
+  c->base_level = (uint16_t)level;
+}
+
 static inline mrb_callinfo*
 cipush(mrb_state *mrb, mrb_int push_stacks, uint8_t cci, struct RClass *target_class,
        const struct RProc *proc, struct RProc *blk, mrb_sym mid, uint16_t argc)
@@ -931,7 +954,7 @@ cipush(mrb_state *mrb, mrb_int push_stacks, uint8_t cci, struct RClass *target_c
   else {
     ptrdiff_t size = ci - c->cibase;
 
-    if (size >= MRB_CALL_LEVEL_MAX) {
+    if (size + c->base_level >= MRB_CALL_LEVEL_MAX) {
       mrb_exc_raise(mrb, mrb_obj_value(mrb->stack_err));
     }
     c->cibase = (mrb_callinfo*)mrb_realloc_with_gc_disabled(mrb, c->cibase, sizeof(mrb_callinfo)*size*2);
@@ -952,6 +975,7 @@ cipush(mrb_state *mrb, mrb_int push_stacks, uint8_t cci, struct RClass *target_c
   ci->kw = (argc>>4) ? 1 : 0;
   ci->cci = cci;
   ci->vis = MRB_METHOD_PUBLIC_FL;
+  ci->given = 0;
   if (c->svars) c->svars[ci - c->cibase] = NULL;
   ci->u.target_class = target_class;
 
@@ -993,7 +1017,10 @@ fiber_terminate(mrb_state *mrb, struct mrb_context *c, mrb_callinfo *ci)
       // the reason is that env->stack may be freed by mrb_realloc() if MRB_DEBUG + MRB_GC_STRESS are enabled.
       // realloc() on a freed heap will cause double-free.
 
-      stack = (mrb_value*)mrb_realloc(mrb, stack, sizeof(mrb_value)*len);
+      // shrinking is a saving, not a need: the fiber has no frame left to
+      // raise in, so a refused shrink keeps the larger block it already has.
+      mrb_value *p = (mrb_value*)mrb_realloc_simple(mrb, stack, sizeof(mrb_value)*len);
+      if (p) stack = p;
       if (mrb_object_dead_p(mrb, (struct RBasic*)env)) {
         mrb_free(mrb, stack);
       }
@@ -1309,6 +1336,18 @@ cipop(mrb_state *mrb)
  * @return The value returned by the `body` function if no exception occurred,
  *         or the exception object if an exception occurred.
  */
+MRB_API mrb_int
+mrb_ci_given_argc(mrb_state *mrb, const mrb_callinfo *ci)
+{
+  if (ci->given) return ci->given - 1;
+  /* OP_ENTER has not rewritten the count */
+  if (ci->n == CALL_MAXARGS) {
+    mrb_value args = ci->stack[1];
+    if (mrb_array_p(args)) return RARRAY_LEN(args);
+  }
+  return ci->n;
+}
+
 MRB_API mrb_value
 mrb_protect_error(mrb_state *mrb, mrb_protect_error_func *body, void *userdata, mrb_bool *error)
 {
@@ -1547,7 +1586,7 @@ mrb_args_pack_positional(mrb_state *mrb)
 }
 
 static void
-funcall_args_capture(mrb_state *mrb, int stoff, mrb_int argc, const mrb_value *argv, mrb_value block, mrb_callinfo *ci)
+funcall_args_capture(mrb_state *mrb, int stoff, mrb_value self, mrb_int argc, const mrb_value *argv, mrb_value block, mrb_callinfo *ci)
 {
   if (argc < 0 || argc > INT32_MAX) {
     mrb_raisef(mrb, E_ARGUMENT_ERROR, "negative or too big argc for funcall (%i)", argc);
@@ -1557,6 +1596,10 @@ funcall_args_capture(mrb_state *mrb, int stoff, mrb_int argc, const mrb_value *a
   if (argc < CALL_MAXARGS) {
     mrb_int extends = stoff + argc + 2 /* self + block */;
     stack_extend_adjust(mrb, extends, &argv);
+    /* The receiver goes on the stack first, where the GC sees it: the caller
+       may hold it nowhere else, and what comes next allocates (the splat
+       below, the method_missing arguments after it). */
+    mrb->c->ci->stack[stoff] = self;
 
     mrb_value *args = mrb->c->ci->stack + stoff + 1 /* self */;
     stack_copy(args, argv, argc);
@@ -1566,6 +1609,7 @@ funcall_args_capture(mrb_state *mrb, int stoff, mrb_int argc, const mrb_value *a
   else {
     int extends = stoff + 3 /* self + splat + block */;
     stack_extend_adjust(mrb, extends, &argv);
+    mrb->c->ci->stack[stoff] = self;
 
     mrb_value *args = mrb->c->ci->stack + stoff + 1 /* self */;
     args[0] = mrb_ary_new_from_values(mrb, argc, argv);
@@ -1636,13 +1680,13 @@ mrb_funcall_with_block(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc
     if (!mrb->c->stbase) {
       stack_init(mrb);
     }
-    if (ci - mrb->c->cibase > MRB_CALL_LEVEL_MAX) {
+    if (CI_LEVEL(mrb->c) > MRB_CALL_LEVEL_MAX) {
       mrb_exc_raise(mrb, mrb_obj_value(mrb->stack_err));
     }
     c_stack_check(mrb);
     blk = ensure_block(mrb, blk);
     ci = cipush(mrb, n, CINFO_DIRECT, NULL, NULL, BLK_PTR(blk), 0, 0);
-    funcall_args_capture(mrb, 0, argc, argv, blk, ci);
+    funcall_args_capture(mrb, 0, self, argc, argv, blk, ci);
     ci->u.target_class = mrb_class(mrb, self);
     m = mrb_vm_find_method(mrb, ci->u.target_class, &ci->u.target_class, mid);
     if (MRB_METHOD_UNDEF_P(m)) {
@@ -1718,6 +1762,20 @@ check_argument_count(mrb_state *mrb, const mrb_callinfo *ci, mrb_aspec aspec)
   }
 }
 
+/* the argument check a call into a C-function proc makes: the aspec its
+   method gave it, else none at all for a proc taking no arguments */
+static void
+cfunc_proc_check_args(mrb_state *mrb, const mrb_callinfo *ci, const struct RProc *p)
+{
+  uint32_t caspec_bits = p->flags & MRB_PROC_CASPEC_MASK;
+  if (caspec_bits != 0) {
+    check_argument_count(mrb, ci, mrb_proc_decompress_caspec(caspec_bits));
+  }
+  else if (MRB_PROC_NOARG_P(p) && (ci->n > 0 || ci->kw)) {
+    check_argument_count(mrb, ci, 0);
+  }
+}
+
 static mrb_value
 exec_irep(mrb_state *mrb, mrb_value self, const struct RProc *p)
 {
@@ -1728,13 +1786,7 @@ exec_irep(mrb_state *mrb, mrb_value self, const struct RProc *p)
   MRB_PROC_RESOLVE_ALIAS(ci, p);
   CI_PROC_SET(ci, p);
   if (MRB_PROC_CFUNC_P(p)) {
-    uint32_t caspec_bits = p->flags & MRB_PROC_CASPEC_MASK;
-    if (caspec_bits != 0) {
-      check_argument_count(mrb, ci, mrb_proc_decompress_caspec(caspec_bits));
-    }
-    else if (MRB_PROC_NOARG_P(p) && (ci->n > 0 || ci->kw)) {
-      check_argument_count(mrb, ci, 0);
-    }
+    cfunc_proc_check_args(mrb, ci, p);
     return MRB_PROC_CFUNC(p)(mrb, self);
   }
   mrb_int nregs = p->body.irep->nregs;
@@ -1762,9 +1814,7 @@ mrb_exec_irep(mrb_state *mrb, mrb_value self, const struct RProc *p)
   else {
     mrb_value ret;
     if (MRB_PROC_CFUNC_P(p)) {
-      if (MRB_PROC_NOARG_P(p) && (ci->n > 0 || ci->kw)) {
-        check_argument_count(mrb, ci, 0);
-      }
+      cfunc_proc_check_args(mrb, ci, p);
       ci = cipush(mrb, 0, CINFO_DIRECT, CI_TARGET_CLASS(ci), p, NULL, ci->mid, ci->n|(ci->kw?15<<4:0));
       mrb->exc = NULL;
       ret = MRB_PROC_CFUNC(p)(mrb, self);
@@ -1824,6 +1874,26 @@ vis_error(mrb_state *mrb, mrb_sym mid, mrb_value args, mrb_value recv, mrb_bool 
   mrb_no_method_error_recv(mrb, mid, recv, args, "%s method '%n' called for %T", (priv ? "private" : "protected"), mid, recv);
 }
 
+/* is the method `send`, `__send__` or `public_send`? */
+static mrb_bool
+send_method_p(mrb_method_t m)
+{
+  mrb_func_t f;
+
+  if (MRB_METHOD_FUNC_P(m)) {
+    f = MRB_METHOD_FUNC(m);
+  }
+  else {
+    const struct RProc *p = MRB_METHOD_PROC(m);
+    while (MRB_PROC_ALIAS_P(p)) {
+      p = p->upper;
+    }
+    if (!MRB_PROC_CFUNC_P(p)) return FALSE;
+    f = MRB_PROC_CFUNC(p);
+  }
+  return f == mrb_f_send || f == mrb_f_public_send;
+}
+
 static mrb_value
 send_method(mrb_state *mrb, mrb_value self, mrb_bool pub)
 {
@@ -1857,7 +1927,7 @@ send_method(mrb_state *mrb, mrb_value self, mrb_bool pub)
 
   struct RClass *c = mrb_class(mrb, self);
 #ifdef MRB_USE_REFINEMENTS
-  struct RClass *scope = mrb_vm_caller_refinements(mrb);
+  struct RArray *scope = mrb_vm_caller_refinements(mrb);
   m = mrb_vm_find_method_in_scope(mrb, scope, c, &c, name);
 #else
   m = mrb_vm_find_method(mrb, c, &c, name);
@@ -1874,6 +1944,11 @@ send_method(mrb_state *mrb, mrb_value self, mrb_bool pub)
     m = mrb_vm_find_method(mrb, c, &c, MRB_SYM(method_missing));
 #endif
     if (MRB_METHOD_UNDEF_P(m)) goto funcall;    /* just in case */
+    if (send_method_p(m)) {
+      /* `method_missing` is `send` itself: it would look the name up
+         again in this frame, without end */
+      mrb_exc_raise(mrb, mrb_obj_value(mrb->stack_err));
+    }
     if (n == 15) {      /* a copy: the array may be the caller's own */
       regs[0] = mrb_ary_new_from_values(mrb, RARRAY_LEN(regs[0]), RARRAY_PTR(regs[0]));
       mrb_ary_set(mrb, regs[0], 0, mrb_symbol_value(name));
@@ -1925,20 +2000,8 @@ send_method(mrb_state *mrb, mrb_value self, mrb_bool pub)
     check_argument_count(mrb, ci, MRB_MT_ASPEC(m.flags));
     return MRB_METHOD_FUNC(m)(mrb, self);
   }
-  const struct RProc *p = MRB_METHOD_PROC(m);
-  MRB_PROC_RESOLVE_ALIAS(ci, p);
-  CI_PROC_SET(ci, p);
-  if (MRB_PROC_CFUNC_P(p)) {
-    uint32_t caspec_bits = p->flags & MRB_PROC_CASPEC_MASK;
-    if (caspec_bits != 0) {
-      check_argument_count(mrb, ci, mrb_proc_decompress_caspec(caspec_bits));
-    }
-    else if (MRB_PROC_NOARG_P(p) && (ci->n > 0 || ci->kw)) {
-      check_argument_count(mrb, ci, 0);
-    }
-    return MRB_PROC_CFUNC(p)(mrb, self);
-  }
-  return exec_irep(mrb, self, p);
+  /* stack[0] is already self */
+  return exec_irep(mrb, self, MRB_METHOD_PROC(m));
 }
 
 /* 15.3.1.3.4  */
@@ -2106,7 +2169,7 @@ yield_with_attr(mrb_state *mrb, mrb_value b, mrb_int argc, const mrb_value *argv
   }
   c_stack_check(mrb);
   ci = cipush(mrb, n, CINFO_DIRECT, NULL, NULL, NULL, mid, 0);
-  funcall_args_capture(mrb, 0, argc, argv, mrb_nil_value(), ci);
+  funcall_args_capture(mrb, 0, self, argc, argv, mrb_nil_value(), ci);
   ci->u.target_class = c;
   ci->proc = p;
   if (given_class) {
@@ -2507,7 +2570,8 @@ prepare_tagged_break(mrb_state *mrb, uint32_t tag, const mrb_callinfo *return_ci
   } while (0)
 
 #ifdef MRB_USE_DEBUG_HOOK
-#define CODE_FETCH_HOOK(mrb, irep, pc, regs) if ((mrb)->code_fetch_hook) (mrb)->code_fetch_hook((mrb), (irep), (pc), (regs));
+/* the hook may run Ruby that grows (reallocates) the callinfo array and the stack */
+#define CODE_FETCH_HOOK(mrb, irep, pc, regs) if ((mrb)->code_fetch_hook) { (mrb)->code_fetch_hook((mrb), (irep), (pc), (regs)); ci = (mrb)->c->ci; regs = ci->stack; }
 #else
 #define CODE_FETCH_HOOK(mrb, irep, pc, regs)
 #endif
@@ -2526,19 +2590,19 @@ prepare_tagged_break(mrb_state *mrb, uint32_t tag, const mrb_callinfo *return_ci
 
 #ifdef MRB_USE_VM_SWITCH_DISPATCH
 
-#define INIT_DISPATCH for (;;) { CALL_CODE_HOOKS(); switch (insn) {
+#define INIT_DISPATCH RETURN_IF_TASK_STOPPED(mrb); for (;;) { CALL_CODE_HOOKS(); switch (insn) {
 #define CASE(insn,ops) case insn: DECODE_OPERANDS(ops); L_ ## insn ## _BODY:
 #define NEXT goto L_END_DISPATCH
 #define JUMP NEXT
-#define END_DISPATCH L_END_DISPATCH: RETURN_IF_TASK_STOPPED(mrb);}}
+#define END_DISPATCH L_END_DISPATCH: ;}}
 
 #else
 
-#define INIT_DISPATCH JUMP; return mrb_nil_value();
+#define INIT_DISPATCH RETURN_IF_TASK_STOPPED(mrb); JUMP; return mrb_nil_value();
 #define CASE(insn,ops) L_ ## insn: DECODE_OPERANDS(ops); L_ ## insn ## _BODY:
-#define NEXT RETURN_IF_TASK_STOPPED(mrb); CALL_CODE_HOOKS(); goto *optable[insn]
+#define NEXT CALL_CODE_HOOKS(); goto *optable[insn]
 #define JUMP NEXT
-#define END_DISPATCH RETURN_IF_TASK_STOPPED(mrb)
+#define END_DISPATCH
 
 #endif
 
@@ -2547,7 +2611,8 @@ prepare_tagged_break(mrb_state *mrb, uint32_t tag, const mrb_callinfo *return_ci
    a loop and a recursion both pass one of those, so what a program can spend
    time in is covered, while straight-line code carries neither the branch nor
    the bytes.  Putting it in NEXT would grow mrb_vm_exec enough to cost the
-   whole VM in instruction cache, which is what mruby-task's own check does. */
+   whole VM in instruction cache.  mruby-task looks for a pending switch at
+   the same places, see RETURN_IF_TASK_STOPPED. */
 #define CHECK_VM_INTERRUPT(mrb) do { \
   if (mrb_unlikely((mrb)->vm_interrupt)) { \
     (mrb)->vm_interrupt = FALSE; \
@@ -2555,6 +2620,42 @@ prepare_tagged_break(mrb_state *mrb, uint32_t tag, const mrb_callinfo *return_ci
     goto L_RAISE; \
   } \
 } while (0)
+
+#ifdef MRB_USE_REDUCTION
+#if MRB_REDUCTION_BUDGET < 1 || MRB_REDUCTION_BUDGET > 32767
+#error MRB_REDUCTION_BUDGET must be between 1 and 32767
+#endif
+
+/* The reductions ran out.  Either the slice is over, the next one starts and
+   a task is asked to give way, or an allocation zeroed them to have a GC step taken here, and the slice
+   goes on with what it had left.  The step is taken in both cases. */
+static void
+reduction_expire(mrb_state *mrb)
+{
+  int rest = mrb->reduction_rest;
+
+  if (rest > 0) {
+    mrb->reduction_rest = 0;
+    mrb->reduction = rest;
+  }
+  else {
+    mrb->reduction = MRB_REDUCTION_BUDGET;
+#ifdef MRB_USE_TASK_SCHEDULER
+    /* the slice of a task is over; the root context is not a task */
+    if (mrb->c != mrb->root_c) mrb->task.switching = TRUE;
+#endif
+  }
+  mrb_gc_reduction_step(mrb);
+}
+
+/* Take one reduction.  Spelled where CHECK_VM_INTERRUPT is, for the reason
+   given there. */
+#define REDUCE(mrb) do { \
+  if (mrb_unlikely(--(mrb)->reduction <= 0)) reduction_expire(mrb); \
+} while (0)
+#else
+#define REDUCE(mrb)
+#endif
 
 #define DECODE_OPERANDS(ops) do { const mrb_code *pc = ci->pc+1; FETCH_ ## ops (); ci->pc = pc; } while (0)
 #define CALL_CODE_HOOKS() do { insn = BYTECODE_DECODER(*ci->pc); CODE_FETCH_HOOK(mrb, irep, ci->pc, regs); } while (0)
@@ -2599,7 +2700,7 @@ mrb_task_across_c_boundary(mrb_state *mrb)
    true. The walk runs callbacks (which may call back into mrb_vm_exec via
    mrb_yield); returning early from an inner exec while the outer C
    iteration is still active drifts the call-info stack and eventually
-   crashes (issue #6862). Switches resume at the next OP boundary after
+   crashes (issue #6862). Switches resume at the next check after
    the walk releases gc.iterating. A pending switch is also deferred while
    executing across a C call boundary (see mrb_task_across_c_boundary). A
    pending MRB_TASK_STOPPED is not deferred, since the task is going away.
@@ -2617,7 +2718,7 @@ mrb_task_across_c_boundary(mrb_state *mrb)
    task.switching is always pending at raise time). The same window
    covers break/ensure unwinding, which carries RBreak in mrb->exc
    across NEXT. Deferral is bounded: the handler's first instruction
-   consumes mrb->exc, so the switch happens one instruction later.
+   consumes mrb->exc, so the switch happens at the next check after it.
 
    mrb->jmp is restored to prev_jmp before returning, exactly as the
    normal return paths below do. mrb_vm_exec set mrb->jmp to its own
@@ -2630,11 +2731,19 @@ mrb_task_across_c_boundary(mrb_state *mrb)
    the assertion in mrb_vm_run. This happens when Task.pass is driven from the
    root context (the UI-loop-on-root pattern) while a stray switch flag is
    left set by background-task activity (issue #6887). switching is set from
-   the timer interrupt (mrb_tick), so a genuine task always clears it on the
-   next OP boundary; only the root context can observe it spuriously.
+   the timer interrupt (mrb_tick), so a genuine task always clears it at its
+   next check; only the root context can observe it spuriously.
+
+   The check is not made at every instruction. That grew mrb_vm_exec by a
+   third, and a program has to pass one of these to spend any time: a taken
+   jump, the entry of a method or a block, and the return of a C function,
+   which is where sleep, join and the like ask to be switched away from, so
+   a task that blocks stops before its next instruction. mrb_vm_exec also
+   checks on entry. Each is a place with ci->pc on the instruction to resume
+   at; the top of a send is not one, ci->pc being past the send already.
 
    This macro must only be expanded where prev_jmp is in scope, i.e.
-   inside mrb_vm_exec (via NEXT / END_DISPATCH). */
+   inside mrb_vm_exec. */
 #define RETURN_IF_TASK_STOPPED(mrb) do { \
   if (((mrb)->task.switching && (mrb)->c != (mrb)->root_c && \
        !(mrb)->exc && \
@@ -2693,6 +2802,14 @@ mrb_vm_run(mrb_state *mrb, const struct RProc *proc, mrb_value self, mrb_int sta
   if (!c->stbase) {
     stack_init(mrb);
   }
+
+  /* A raise before mrb_vm_exec() runs (no room for the stack, no C stack
+     left) lands in the VM that called the C code that got here. Under
+     CINFO_SKIP that VM would take the frame for one it never entered and
+     throw past its own handlers, to a jmp that may be NULL; as a frame
+     called from C, it is popped and the raise is the caller's. */
+  uint8_t cci = c->ci->cci;
+  if (cci == CINFO_SKIP) c->ci->cci = CINFO_DIRECT;
   c_stack_check(mrb);
   if (stack_keep > nregs)
     nregs = stack_keep;
@@ -2706,6 +2823,7 @@ mrb_vm_run(mrb_state *mrb, const struct RProc *proc, mrb_value self, mrb_int sta
   stack_extend(mrb, nregs);
   stack_clear(c->ci->stack + stack_keep, nregs - stack_keep);
   c->ci->stack[0] = self;
+  c->ci->cci = cci;
   mrb_value result = mrb_vm_exec(mrb, proc, irep->iseq);
   mrb_assert(mrb->c == c);      /* do not switch fibers via mrb_vm_run(), unlike mrb_vm_exec() */
   mrb_assert(c->ci == c->cibase || (c->ci - c->cibase) == cioff - 1);
@@ -2923,6 +3041,8 @@ vm_op_enter(mrb_state *mrb, uint32_t a)
     argc = (int)ARY_LEN(ary);
     mrb_gc_protect(mrb, regs[1]);
   }
+  /* `n` is rewritten below; keep what the caller passed */
+  ci->given = (uint8_t)(argc < 255 ? argc + 1 : 255);
 
   /* strict argument check */
   if (ci->proc && MRB_PROC_STRICT_P(ci->proc)) {
@@ -3476,6 +3596,15 @@ RETRY_TRY_BLOCK:
   #endif
 #endif
 
+#ifdef MRB_USE_TASK_SCHEDULER
+  /* a task resumed to raise (Task#raise) unwinds from where it stopped */
+  if (mrb_unlikely(mrb->task.raise)) {
+    mrb->exc = mrb->task.raise;
+    mrb->task.raise = NULL;
+    goto L_RAISE;
+  }
+#endif
+
   INIT_DISPATCH {
     CASE(OP_NOP, Z) {
       /* do nothing */
@@ -3716,13 +3845,18 @@ RETRY_TRY_BLOCK:
       }
 #endif
       {
-        mrb_value v = mrb_vm_const_get(mrb, irep->syms[b]);
+        mrb_bool cache = TRUE;
+        mrb_value v = mrb_vm_const_get(mrb, irep->syms[b], &cache);
         ci = mrb->c->ci;
         regs[a] = v;
 #ifndef MRB_NO_CONST_CACHE
-        cc->irep = irep;
-        cc->sym = sym;
-        cc->value = v;
+        /* neither a deprecated constant, so that each read warns, nor what
+           const_missing gives, so that each read calls it, is cached */
+        if (cache) {
+          cc->irep = irep;
+          cc->sym = sym;
+          cc->value = v;
+        }
 #endif
       }
       NEXT;
@@ -3738,7 +3872,7 @@ RETRY_TRY_BLOCK:
     }
 
     CASE(OP_GETMCNST, BB) {
-      mrb_value v = mrb_const_get(mrb, regs[a], irep->syms[b]);
+      mrb_value v = mrb_vm_const_get_path(mrb, regs[a], irep->syms[b]);
       ci = mrb->c->ci;
       regs[a] = v;
       NEXT;
@@ -3776,13 +3910,17 @@ RETRY_TRY_BLOCK:
 
     CASE(OP_JMP, S) {
       CHECK_VM_INTERRUPT(mrb);
+      REDUCE(mrb);
       ci->pc += (int16_t)a;
+      RETURN_IF_TASK_STOPPED(mrb);
       JUMP;
     }
     CASE(OP_JMPIF, BS) {
       if (mrb_test(regs[a])) {
         CHECK_VM_INTERRUPT(mrb);
+        REDUCE(mrb);
         ci->pc += (int16_t)b;
+        RETURN_IF_TASK_STOPPED(mrb);
         JUMP;
       }
       NEXT;
@@ -3790,7 +3928,9 @@ RETRY_TRY_BLOCK:
     CASE(OP_JMPNOT, BS) {
       if (!mrb_test(regs[a])) {
         CHECK_VM_INTERRUPT(mrb);
+        REDUCE(mrb);
         ci->pc += (int16_t)b;
+        RETURN_IF_TASK_STOPPED(mrb);
         JUMP;
       }
       NEXT;
@@ -3798,7 +3938,9 @@ RETRY_TRY_BLOCK:
     CASE(OP_JMPNIL, BS) {
       if (mrb_nil_p(regs[a])) {
         CHECK_VM_INTERRUPT(mrb);
+        REDUCE(mrb);
         ci->pc += (int16_t)b;
+        RETURN_IF_TASK_STOPPED(mrb);
         JUMP;
       }
       NEXT;
@@ -3895,12 +4037,16 @@ RETRY_TRY_BLOCK:
         while (!ci->proc || MRB_PROC_CFUNC_P(ci->proc) || !(irep = ci->proc->body.irep) || irep->clen < 1 ||
                (ch = catch_handler_find(irep, ci->pc, MRB_CATCH_FILTER_ALL)) == NULL) {
           if (ci != mrb->c->cibase) {
-            ci = cipop(mrb);
-            if (ci[1].cci == CINFO_SKIP) {
+            if (ci->cci == CINFO_SKIP) {
+              /* The C caller's handler takes over before the pop: cipop()
+                 can raise (an env it cannot detach), and a raise caught
+                 here would go on unwinding the caller's frames past it. */
               mrb_assert(prev_jmp != NULL);
               mrb->jmp = prev_jmp;
+              cipop(mrb);
               MRB_THROW(prev_jmp);
             }
+            ci = cipop(mrb);
           }
           else if (mrb->c == mrb->root_c) {
             ci->stack = mrb->c->stbase;
@@ -3975,6 +4121,7 @@ RETRY_TRY_BLOCK:
       mrb_method_t m;
 
       CHECK_VM_INTERRUPT(mrb);
+      REDUCE(mrb);
 
       mrb_value recv, blk;
       mrb_int bidx, new_bidx;
@@ -4123,6 +4270,7 @@ RETRY_TRY_BLOCK:
           irep = p->body.irep;
           stack_extend(mrb, (irep->nregs < 4) ? 4 : irep->nregs);
           ci->pc = irep->iseq;
+          RETURN_IF_TASK_STOPPED(mrb);
           JUMP;
         }
         else {
@@ -4155,6 +4303,7 @@ RETRY_TRY_BLOCK:
       ci->stack[0] = recv;
       /* pop stackpos */
       ci = cipop(mrb);
+      RETURN_IF_TASK_STOPPED(mrb);
       JUMP;
     }
 
@@ -4184,11 +4333,12 @@ RETRY_TRY_BLOCK:
         /* as OP_RETURN leaves a CINFO_SKIP frame; cipop may allocate
            (env unshare), so a heap value is kept in the arena across it */
         if (!mrb_immediate_p(pret)) mrb_gc_protect(mrb, pret);
+        mrb->jmp = prev_jmp;    /* before cipop(), as in L_RAISE */
         cipop(mrb);
         mrb_gc_arena_restore(mrb, ai);
-        mrb->jmp = prev_jmp;
         return pret;
       }
+      RETURN_IF_TASK_STOPPED(mrb);
       JUMP;
     }
 
@@ -4212,6 +4362,7 @@ RETRY_TRY_BLOCK:
         mrb->jmp = prev_jmp;
         return pret;
       }
+      RETURN_IF_TASK_STOPPED(mrb);
       JUMP;
     }
 
@@ -4302,6 +4453,10 @@ RETRY_TRY_BLOCK:
       mrb_value kdict;
 
       if (mrb_hash_p(kdict=regs[kidx]) && !mrb_hash_empty_p(mrb, kdict)) {
+        /* with a dictionary of its own, the method is **nil */
+        if (MRB_ASPEC_KDICT(PEEK_W(irep->iseq+1))) {
+          RAISE_LIT(mrb, E_ARGUMENT_ERROR, "no keywords accepted");
+        }
         mrb_value key1 = mrb_hash_first_key(mrb, kdict);
         RAISE_FORMAT(mrb, E_ARGUMENT_ERROR, "unknown keyword: %v", key1);
       }
@@ -4419,7 +4574,14 @@ RETRY_TRY_BLOCK:
         }
 
 #ifdef MRB_USE_TASK_SCHEDULER
-        if (mrb->c->status == MRB_TASK_CREATED) {
+        /* A task's own context ends here, a fiber's goes on below. Tell
+           them by owner, not by status: a task that resumed a fiber has
+           RESUMED and then RUNNING written over its CREATED by
+           fiber_switch(), and fiber_terminate() would then free the stacks
+           of a context the task is reset and run on again (Sandbox). A
+           fiber's context always has its RFiber in c->fib; a task's has
+           none, or the one Fiber.current borrowed for it. */
+        if (!c->fib || MRB_FLAG_TEST(c->fib, MRB_FL_FIBER_BORROWED)) {
           mrb_gc_arena_restore(mrb, ai);
           mrb->jmp = prev_jmp;
           TASK_STOP(mrb);
@@ -4445,12 +4607,15 @@ RETRY_TRY_BLOCK:
          at the cfunc epilogue of OP_SEND). A context driven from C
          (c->vmexec) leaves this VM at its base frame, above. */
       acc = ci->cci;
-      ci = cipop(mrb);
       if (acc == CINFO_SKIP || acc == CINFO_DIRECT) {
-        mrb_gc_arena_restore(mrb, ai);
+        /* back to the C caller, whose handler takes a raise from cipop()
+           (see L_RAISE) */
         mrb->jmp = prev_jmp;
+        cipop(mrb);
+        mrb_gc_arena_restore(mrb, ai);
         return retval;
       }
+      ci = cipop(mrb);
       DEBUG(fprintf(stderr, "from :%s\n", mrb_sym_name(mrb, ci->mid)));
       irep = ci->proc->body.irep;
 

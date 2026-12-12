@@ -5,6 +5,9 @@ default_language_version:
   python: python3
   node: 24.14.0
 minimum_pre_commit_version: "3.2.0"
+# Prism's sources are copied in as they are released (tasks/prism.rake), so
+# they are not held to this repository's style.
+exclude: ^mrbgems/mruby-compiler/vendor/prism/
 repos:
   - repo: meta
     hooks:
@@ -92,9 +95,6 @@ repos:
         files: ^\.github/linters/codespell\.txt$
       - id: fix-byte-order-marker
       - id: forbid-submodules
-        # The vendored Prism compiler is a legitimate submodule; still forbid
-        # any other submodule from being added.
-        exclude: ^mrbgems/mruby-compiler/lib/prism$
       - id: mixed-line-ending
       - id: trailing-whitespace
   - repo: https://github.com/Lucas-C/pre-commit-hooks
@@ -122,7 +122,7 @@ repos:
         name: run codespell
         description: check spelling with codespell
   - repo: https://github.com/igorshubovych/markdownlint-cli
-    rev: cbcdc463be5464e25e3e955a511599a67b9b987f # frozen: v0.50.0
+    rev: bf6d1792b8bc7f6cc93f10cc27735a4cb0c38e47 # frozen: v0.50.1
     hooks:
       - id: markdownlint
         name: run markdownlint

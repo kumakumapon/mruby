@@ -86,6 +86,109 @@ assert('Kernel.caller_locations, Kernel#caller_locations') do
   assert_raise(NoMethodError) { Thread::Backtrace::Location.new }
 end
 
+assert('Thread.each_caller_location') do
+  skip "backtrace isn't available" if caller(0).empty?
+
+  c = Class.new do
+    # what each_caller_location yields and what caller_locations answers,
+    # from the same method
+    def foo(*args)
+      each = []
+      Thread.each_caller_location(*args) { |l| each << l.to_s }
+      [each, (caller_locations(*args) || []).map { |l| l.to_s }]
+    end
+
+    def bar(*args)
+      foo(*args)
+    end
+
+    def first_label(*args)
+      Thread.each_caller_location(*args) { |l| return l.label }
+      nil
+    end
+
+    def baz(*args)
+      first_label(*args)
+    end
+  end
+
+  skip "backtrace isn't available" if c.new.bar(0)[1][0].include?("unknown")
+
+  [[], [0], [1], [2], [0, 2], [1..2], [1, 0], [1, nil], [10..20], [1000]].each do |args|
+    each, locs = c.new.bar(*args)
+    if args[0] == 0
+      # foo itself, at the lines of the two calls
+      assert_equal "in foo", each[0][-6..-1]
+      each.shift
+      locs.shift
+    end
+    assert_equal locs, each, "Thread.each_caller_location(#{args.inspect[1..-2]})"
+  end
+  assert_equal "baz", c.new.baz
+  assert_equal "first_label", c.new.baz(0)
+  assert_equal "baz", c.new.baz(1)
+  assert_nil Thread.each_caller_location { |l| }
+  assert_equal 42, Thread.each_caller_location(0) { |l| break 42 }
+  assert_kind_of Thread::Backtrace::Location, Thread.each_caller_location(0) { |l| break l }
+  if Thread.respond_to?(:method)
+    assert_equal(-1, Thread.method(:each_caller_location).arity)
+  end
+  assert_raise(LocalJumpError) { Thread.each_caller_location }
+  assert_raise(ArgumentError) { Thread.each_caller_location(-1) { } }
+  assert_raise(ArgumentError) { Thread.each_caller_location(1, -1) { } }
+end
+
+assert('caller, caller_locations and Thread.each_caller_location with a length near mrb_int max') do
+  skip "backtrace isn't available" if caller(0).empty?
+
+  # start + length must not overflow on the way to clamping the length.
+  # MRB_INT_MAX is built from a shift in a variable, as in the slice! test
+  # of mruby-string-ext; [][v] tells an mrb_int from a big integer.
+  max = nil
+  [62, 30].each do |shift|
+    begin
+      v = (1 << shift) - 1 + (1 << shift)
+      [][v]
+      max = v
+      break
+    rescue RangeError, TypeError
+    end
+  end
+  skip "no mrb_int max found" unless max
+
+  all = caller_locations(1)
+  assert_equal all.size, caller_locations(1, max).size
+  assert_equal all.size, caller(1, max).size
+  n = 0
+  Thread.each_caller_location(1, max) { n += 1 }
+  assert_equal all.size, n
+end
+
+assert('Thread.each_caller_location keeps the class of its locations') do
+  skip "backtrace isn't available" if caller(0).empty?
+
+  # The block removes the constant and keeps no location, so nothing but
+  # the iterator holds the class when it makes the next one (under
+  # MRB_GC_STRESS, a collection runs then).
+  names = []
+  begin
+    Thread.each_caller_location(0, 2) do |l|
+      if names.empty?
+        names << nil
+        Thread::Backtrace.__send__(:remove_const, :Location)
+      else
+        names << l.class.to_s
+        Thread::Backtrace.const_set(:Location, l.class)
+      end
+    end
+  ensure
+    unless Thread::Backtrace.const_defined?(:Location)
+      Thread::Backtrace.const_set(:Location, caller_locations(0, 1)[0].class)
+    end
+  end
+  assert_equal "Thread::Backtrace::Location", names[1]
+end
+
 assert('Exception#backtrace_locations') do
   skip "backtrace isn't available" if caller(0).empty?
 
@@ -234,6 +337,37 @@ assert('Kernel#Float') do
   assert_raise(ArgumentError) { Float('1_2.3__4') }
 end
 
+assert('Kernel#Float with long digit strings', '#7846') do
+  skip unless Object.const_defined?(:Float)
+  assert_operator(1.0, :eql?, Float('0' * 80 + '1'))
+  assert_operator(0.0, :eql?, Float('0' * 100))
+  assert_operator(-5.0, :eql?, Float('-' + '0' * 100 + '5'))
+  assert_operator(100000.0, :eql?, Float('1.' + '0' * 80 + 'e5'))
+  assert_operator(1.0e-81, :eql?, Float('0.' + '0' * 80 + '1'))
+  assert_operator(1.0e+101, :eql?, Float('1_' + '0' * 100 + '0'))
+  assert_raise(ArgumentError) { Float('1_2__3' + '0' * 100) }
+  assert_raise(ArgumentError) { Float('a' * 100) }
+  assert_raise(ArgumentError) { Float('0' * 80 + '1 junk') }
+end
+
+assert('Kernel#Float on a shared substring', '#7846') do
+  skip unless Object.const_defined?(:Float)
+  s = '1' * 30 + '5' * 30
+  t = s[0, 30]
+  assert_operator(Float('1' * 30), :eql?, Float(t))
+  u = ('9' * 40 + 'e5')[0, 40]
+  assert_operator(Float('9' * 40), :eql?, Float(u))
+  # Slices > RSTRING_EMBED_LEN_MAX (23) stay shared and non-NUL-terminated
+  v = ('0' * 25 + '1.5' + '9' * 30)[0, 28]
+  assert_operator(1.5, :eql?, Float(v))
+  v2 = ('1.5' + '0' * 25 + '9' * 30)[0, 28]
+  assert_operator(1.5, :eql?, Float(v2))
+  assert_operator(1000.5, :eql?, Float('1_000.5'))
+  assert_operator(1.0e10, :eql?, Float('1e1_0'))
+  assert_raise(ArgumentError) { Float("1.5a\0") }
+  assert_raise(ArgumentError) { Float(('1.5a' + 'x' * 25 + '9' * 30)[0, 28]) }
+end
+
 assert('Kernel#Float with a hexadecimal number too big for mrb_int') do
   skip unless Object.const_defined?(:Float)
   begin
@@ -305,4 +439,17 @@ assert('Kernel#Float with exception: false') do
   assert_nil Float("x", exception: false)
   assert_nil Float(nil, exception: false)
   assert_raise(ArgumentError) { Float("x") }
+end
+
+assert('Kernel#Float preserves Float identity from Numeric#to_f') do
+  skip unless Object.const_defined?(:Float)
+  cls = Class.new(Numeric) do
+    def initialize(v); @v = v; end
+    def to_f; @v; end
+  end
+  nan = Float::NAN
+  obj = cls.new(nan)
+  f = Float(obj)
+  assert_true f.equal?(nan)
+  assert_equal :found, { nan => :found }[f]
 end

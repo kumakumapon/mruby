@@ -84,3 +84,20 @@ assert('mrb_decode_insn points at the next instruction') do
   _, ext = __insn_walk((0..300).map { |i| "x.m#{i}" }.join(";"))
   assert_true ext > 0
 end
+
+assert('local variable names read back while the symbol table fills') do
+  # read_section_lv() interns the names first and fills irep->lv after; a
+  # symbol GC in between must not take the names interned before it
+  src = (0...200).map { |i| "lv_#{i}_x = #{i}\n" }.join
+  names = __lv_at_symbol_limit(src, 100)
+  skip 'no symbol GC in this build' if names.nil?
+  assert_equal (0...200).map { |i| "LV_#{i}_x" }, names
+end
+
+assert('a compile context keeps its local variable names past a symbol GC') do
+  # the names the context carries to the next compile are held by nothing
+  # else once the proc that had them is gone
+  r = __ccontext_locals_after_symbol_gc("cxt_kept_local_name = 1", "defined?(cxt_kept_local_name)")
+  skip 'no symbol GC in this build' if r == :nogc
+  assert_equal "local-variable", r
+end

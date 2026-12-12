@@ -1077,11 +1077,8 @@ ary_fill_parse_arg(mrb_state *mrb, mrb_value self)
     }
     else if (argc >= 1 && mrb_range_p(arg0)) {
       /* fill(range) { |index| block } */
-      mrb_int range_beg, range_end;
-
-      if (mrb_range_beg_len(mrb, arg0, &range_beg, &range_end, ary_len, 1)) {
-        start = range_beg;
-        length = range_end;
+      if (mrb_range_beg_len(mrb, arg0, &start, &length, ary_len, FALSE) != MRB_RANGE_OK) {
+        mrb_raisef(mrb, E_RANGE_ERROR, "%v out of range", arg0);
       }
     }
     else if (argc >= 1 && !mrb_nil_p(arg0)) {
@@ -1108,11 +1105,8 @@ ary_fill_parse_arg(mrb_state *mrb, mrb_value self)
       }
       else if (argc >= 2 && mrb_range_p(arg1)) {
         /* fill(obj, range) */
-        mrb_int range_beg, range_end;
-
-        if (mrb_range_beg_len(mrb, arg1, &range_beg, &range_end, ary_len, 1)) {
-          start = range_beg;
-          length = range_end;
+        if (mrb_range_beg_len(mrb, arg1, &start, &length, ary_len, FALSE) != MRB_RANGE_OK) {
+          mrb_raisef(mrb, E_RANGE_ERROR, "%v out of range", arg1);
         }
       }
       else if (argc >= 2 && !mrb_nil_p(arg1)) {
@@ -1947,12 +1941,32 @@ static const mrb_mt_entry array_ext_rom_entries[] = {
   MRB_MT_ENTRY(ary_include,            MRB_SYM_Q(member),           MRB_ARGS_REQ(1)),
 };
 
+/*
+ *  call-seq:
+ *    Array.try_convert(object) -> object or nil
+ *
+ *  Returns +object+ if it is an Array, nil otherwise. mruby converts
+ *  nothing implicitly, so unlike CRuby's this does not call #to_ary:
+ *  it reports what mruby takes as an Array, which is an Array alone.
+ *
+ *    Array.try_convert([1])  #=> [1]
+ *    Array.try_convert(1)    #=> nil
+ */
+static mrb_value
+ary_s_try_convert(mrb_state *mrb, mrb_value klass)
+{
+  mrb_value obj = mrb_get_arg1(mrb);
+
+  return mrb_array_p(obj) ? obj : mrb_nil_value();
+}
+
 void
 mrb_mruby_array_ext_gem_init(mrb_state* mrb)
 {
   struct RClass * a = mrb->array_class;
 
   MRB_MT_INIT_ROM(mrb, a, array_ext_rom_entries);
+  mrb_define_class_method_id(mrb, a, MRB_SYM(try_convert), ary_s_try_convert, MRB_ARGS_REQ(1));
 }
 
 void

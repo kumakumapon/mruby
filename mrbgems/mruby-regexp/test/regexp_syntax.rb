@@ -213,6 +213,23 @@ assert("Regexp - the backtracking engine stops a repetition on an empty iteratio
   assert_equal "", /((c*)*)a??/.match("c")[2]
 end
 
+assert("Regexp - an empty iteration that changed a capture is not empty") do
+  need_backtracking_stack
+  # An iteration that consumed nothing but changed a capture group (unmatched
+  # to empty, or non-empty to empty) goes round again, as in Onigmo: a later
+  # iteration can read the group through a backreference.
+  assert_equal ["aaabbb", "", ""], /(a|\2b|())*/.match("aaabbb").to_a
+  assert_equal ["acbbb", "", ""], /(a|\2b|(c?))*/.match("acbbb").to_a
+  assert_equal ["aaa", "a", "", nil], /^(()|a|())*?$/.match("aaa").to_a
+  # The next iteration that changes nothing stops the loop.
+  assert_equal ["aaa", "", ""], /(a|())*/.match("aaa").to_a
+  assert_equal ["", ""], /(|a)*/.match("aaa").to_a
+  # A lookahead writing a different non-empty span into a group at the same
+  # position is not a change of state, so the loop still stops.
+  assert_nil(/(?:(?=(?<a>a))|(?=.\g<a>))*b/ =~ "aa")
+  assert_equal ["a", "a"], /(?:(?=(?<a>a))|(?=.\g<a>))*a/.match("aa").to_a
+end
+
 assert("Regexp - a repetition of a lookaround or a backreference stops the same way") do
   need_backtracking_stack
   # A lookaround is zero-width, and a backreference to a group that
@@ -3438,10 +3455,10 @@ assert("Regexp - a character property escape is read, not taken as letters") do
   # A property names a set, so it cannot end a range, and the name has to be
   # one this engine knows; the one refused is named in the message.
   assert_raise_with_message(RegexpError,
-                            "character property {Han} is not supported: /\\p{Han}/") do
-    Regexp.new("\\p{Han}")
+                            "character property {Alphabetic} is not supported: /\\p{Alphabetic}/") do
+    Regexp.new("\\p{Alphabetic}")
   end
-  ["\\p{Alphabetic}", "[\\p{Han}]", "\\p{Age=1.1}", "\\p{In_Basic_Latin}", "\\p{}",
+  ["[\\p{Alphabetic}]", "\\p{Age=1.1}", "\\p{In_Basic_Latin}", "\\p{}",
    "\\p{^}", "\\p{", "\\p{Alpha", "[a-\\p{Alpha}]", "[\\p{Alpha}-z]"].each do |src|
     assert_raise(RegexpError, src) { Regexp.new(src) }
   end
@@ -3853,6 +3870,52 @@ assert("Regexp - \\G anchors where the search started") do
   assert_equal 1, /\Gfoo/.match("xfoo", 1).begin(0)
   assert_equal 1, "xfoo".index(/\Gfoo/, 1)
   assert_equal 1, "ab" =~ /(?<=\Ga)b/
+end
+
+assert("Regexp - \\G anchors where a backward search starts") do
+  assert_nil "abcabc".rindex(/\Gabc/)
+  assert_equal 3, "abcabc".rindex(/\Gabc/, 3)
+  assert_nil "abcabc".rindex(/\Gabc/, 4)
+  assert_equal 0, "abcabc".rindex(/\Gabc/, 0)
+  assert_equal 6, "abcabc".rindex(/\G/)
+  assert_equal ["", "", "abcabc"], "abcabc".rpartition(/\Gabc/)
+  assert_equal 3, "abcabc".byterindex(/\Gabc/, 3) if "".respond_to?(:byterindex)
+  assert_nil "abcabc".byterindex(/\Gabc/) if "".respond_to?(:byterindex)
+end
+
+assert("Regexp - \\G in empty loops, subexpression calls, and literal prefix") do
+  # epsilon_path treats RE_GPOS as zero-width so loops around \G terminate
+  assert_equal ["", ""], /(\G)*/.match("a").to_a
+  assert_equal ["", ""], /(\G)+/.match("a").to_a
+  assert_equal ["a"], /(?:\G)+?a/.match("a").to_a
+  assert_equal ["", ""], /(\G|a)*/.match("aa").to_a
+  assert_equal ["aa", "a"], /(a|\G)*/.match("aa").to_a
+  assert_equal ["a", ""], /(\G)*a/.match("a").to_a
+  assert_equal ["aab", "a"], /(\G|a)+b/.match("aab").to_a
+  assert_equal ["a"], /(?:\Ga?)*/.match("aa").to_a
+
+  # call_walk treats RE_GPOS as zero-width: non-recursive call completes,
+  # while left-recursive call past \G is rejected at compile time
+  assert_equal ["", ""], Regexp.new("(?<a>\\G)\\g<a>").match("a").to_a
+  assert_equal ["x", ""], Regexp.new("(?<a>\\G)\\g<a>x").match("x").to_a
+  assert_nil Regexp.new("(?<a>a\\G\\g<a>?)").match("aa")
+  assert_raise(RegexpError) { Regexp.new("(?<a>\\G\\g<a>|x)") }
+  assert_raise(RegexpError) { Regexp.new("(?<a>\\G(?:x|\\g<a>))") }
+  assert_raise(RegexpError) { Regexp.new("(?<a>\\g<e>\\g<a>)(?<e>\\G)") }
+
+  # anchor_walk and literal prefix extraction past leading \G
+  assert_equal "foo", /\G\Afoo/.match("foo")[0]
+  assert_nil /\G\Afoo/.match("xfoo", 1)
+  assert_nil /\G^foo/.match("bar\nfoo")
+  assert_nil /\G^foo/.match("bar\nfoo", 1)
+  assert_equal [4, 7], /\G^foo/.match("bar\nfoo", 4).offset(0)
+  assert_equal "foo", /\Gfoo/.match("foobar")[0]
+  assert_nil /\Gfoo/.match(("f" * 500) + "foo")
+  assert_equal [2, 5], /\Gfoo/.match("xxfoo", 2).offset(0)
+  assert_nil /\Gfoo/.match("xxfoo", 1)
+  assert_equal ["foo42", "42"], /\Gfoo(\d+)/.match("xxfoo42", 2).to_a
+  assert_equal ["foo", "foo"], "foofoobarfoo".scan(/\Gfoo/)
+  assert_equal "XXbarfoo", "foofoobarfoo".gsub(/\Gfoo/, "X")
 end
 
 assert("Regexp - \\K keeps what came before it out of the match") do

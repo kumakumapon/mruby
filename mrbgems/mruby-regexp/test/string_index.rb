@@ -925,6 +925,86 @@ assert("String#start_with? with regexp sets the match globals") do
   assert_equal "z", $~[0]
 end
 
+assert("String#start_with? bounded at offset 0: misses, later matches, \\K, anchors, lookahead, $~") do
+  long_s = ("x" * 2000) + "needle_bar"
+
+  # Literal, prefix+required, first-byte+required, and NFA misses / later matches
+  "seed" =~ /seed/
+  assert_false long_s.start_with?(/needle_bar/)
+  assert_nil $~
+
+  "seed" =~ /seed/
+  assert_false long_s.start_with?(/needle.*bar/)
+  assert_nil $~
+
+  "seed" =~ /seed/
+  assert_false long_s.start_with?(/[a-n]+_bar/)
+  assert_nil $~
+
+  assert_true long_s.start_with?(/x+needle_bar/)
+  assert_equal long_s, $~[0]
+
+  # \K where attempt == 0 even though captures[0] > 0
+  assert_true "foobar".start_with?(/foo\Kbar/)
+  assert_equal "bar", $~[0]
+  assert_equal [3, 6], $~.offset(0)
+
+  "seed" =~ /seed/
+  assert_false "xxfoobar".start_with?(/foo\Kbar/)
+  assert_nil $~
+
+  # End anchors ($, \z, \Z) still see the full subject length
+  assert_true "hello".start_with?(/hello$/)
+  assert_equal "hello", $~[0]
+  assert_false "hello world".start_with?(/hello$/)
+  assert_nil $~
+  assert_true "hello\nworld".start_with?(/hello$/)
+  assert_false "hello\nworld".start_with?(/hello\z/)
+  assert_true "hello\n".start_with?(/hello\Z/)
+
+  # Lookahead and backreference (backtracker path)
+  assert_true "foobar".start_with?(/(?=foo)f/)
+  assert_equal "f", $~[0]
+  assert_false "barfoo".start_with?(/(?=foo)f/)
+  assert_nil $~
+  assert_true "foobar".start_with?(/(?!bar)foo/)
+  assert_true "aabb".start_with?(/(a)\1/)
+  assert_equal ["aa", "a"], $~.to_a
+  assert_false "xaa".start_with?(/(a)\1/)
+  assert_nil $~
+
+  # Empty string edge cases
+  assert_true "".start_with?(//)
+  assert_equal "", $~[0]
+  assert_true "".start_with?(/^$/)
+  assert_false "".start_with?(/a/)
+  assert_nil $~
+  assert_false "".start_with?(/[a-z]/)
+  assert_nil $~
+
+  # Missed regexp clears $~ even if a later String arg matches
+  "seed" =~ /seed/
+  assert_true "hello".start_with?(/miss/, "he")
+  assert_nil $~
+
+  # End-window and line-start skips bounded by start_cap (no over-read)
+  assert_false "hello world".start_with?(/hello(?!x)\z/)
+  assert_nil $~
+  assert_nil "xxxxxxx\nhello".rindex(/^hello/, 2)
+
+  # Multiple regexp args, frozen receiver, and UTF-8 / binary subjects
+  assert_true "hello".start_with?(/world/, /hel/)
+  assert_equal "hel", $~[0]
+  assert_true "hello".freeze.start_with?(/he/)
+  assert_equal "he", $~[0]
+  if "あ".length == 1
+    assert_true "あいう".start_with?(/あ/)
+    assert_equal "あ", $~[0]
+    assert_true "あいう".b.start_with?(/\xE3/n)
+    assert_equal "\xE3".b, $~[0]
+  end
+end
+
 assert("String#start_with? delegates every non-regexp argument") do
   assert_true "hello".start_with?("he")
   assert_false "hello".start_with?("z")
@@ -1128,5 +1208,59 @@ assert("String#[]= answers the same through the opcode and through a send") do
     a[1..3] = "X"
     b[1..3] = "X"
     assert_equal a, b.to_s
+  end
+end
+
+assert("String#rindex literal, \\A, \\K, UTF-8 interior, and invalid UTF-8") do
+  # Literal patterns of length 1, 2, and >2 with and without limit
+  assert_equal 4, "ababa".rindex(/a/)
+  assert_equal 2, "ababa".rindex(/a/, 2)
+  assert_equal 0, "ababa".rindex(/a/, 1)
+  assert_equal 4, "abcabc".rindex(/bc/)
+  assert_equal 1, "abcabc".rindex(/bc/, 3)
+  assert_equal 4, "abcabc".rindex(/bc/, 4)
+  assert_equal 6, "abcdeabcde".rindex(/bcd/)
+  assert_equal 1, "abcdeabcde".rindex(/bcd/, 5)
+  assert_equal 6, "abcdeabcde".rindex(/bcd/, 6)
+  assert_nil "ab".rindex(/abc/)
+  assert_equal 2, "aaaa".rindex(/aa/)
+  assert_equal 1, "aaaa".rindex(/aa/, 1)
+  assert_equal 1, "aaaa".rindex(/aaa/)
+  assert_equal 0, "aaaa".rindex(/aaa/, 0)
+
+  # Chunk-boundary literal reverse search (> 64-byte and > 4096-byte spans)
+  s64 = "xy" + "z" * 63 + "xy" + "z" * 64
+  assert_equal 65, s64.rindex(/xy/)
+  assert_equal 0, s64.rindex(/xy/, 64)
+  s4k = "needle" + "a" * 4095 + "needle" + "a" * 4096
+  assert_equal 4101, s4k.rindex(/needle/)
+  assert_equal 0, s4k.rindex(/needle/, 4100)
+  assert_equal 0, ("needle" + "a" * 5000).rindex(/needle/)
+  assert_nil ("a" * 5000).rindex(/needle/)
+
+  # \A-anchored patterns (with and without \K and captures)
+  assert_equal 0, "foobarfoobar".rindex(/\Afoo/)
+  assert_equal 0, "foobarfoobar".rindex(/\Afoo/, 0)
+  assert_nil "foobarfoobar".rindex(/\Abar/)
+  assert_equal 3, "foobar".rindex(/\Afoo\Kbar/)
+  assert_equal "bar", $&
+  assert_equal 3, "foobar".rindex(/\Afoo\Kbar/, 0)
+  assert_equal "bar", $&
+  assert_equal 3, "foobar".rindex(/\A(foo)\K(bar)/)
+  assert_equal "foo", $1
+  assert_equal "bar", $2
+  assert_nil "foobar".rindex(/\Afoo\Kbaz/)
+  assert_nil $~
+
+  if __ENCODING__ == "UTF-8"
+    # UTF-8 character interior must not be matched by literal reverse scan
+    assert_nil "あ".rindex(Regexp.new("\x81"))
+    assert_nil "あ".rindex(Regexp.new("\x81\x82"))
+    assert_equal 1, "あ".b.rindex(Regexp.new("\x81"))
+    assert_equal 1, "あ".b.rindex(Regexp.new("\x81\x82"))
+
+    # 1-arg rindex still validates UTF-8 even without calling char_len
+    assert_raise(ArgumentError) { "\xFF".rindex(/a/) }
+    assert_raise(ArgumentError) { ("a" + "\xFF").rindex(/a/) }
   end
 end

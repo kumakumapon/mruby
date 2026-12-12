@@ -213,6 +213,19 @@ mrb_hal_io_lstat(mrb_state *mrb, const char *path, mrb_io_stat *st)
 }
 
 int
+mrb_hal_io_birthtime(mrb_state *mrb, const char *path, int fd, mrb_int *t)
+{
+  mrb_io_stat st;
+
+  if ((path ? mrb_hal_io_stat(mrb, path, &st) : mrb_hal_io_fstat(mrb, fd, &st)) == -1) {
+    return -1;
+  }
+  /* _stat64()'s st_ctime is the creation time */
+  *t = st.st_ctime;
+  return 0;
+}
+
+int
 mrb_hal_io_chmod(mrb_state *mrb, const char *path, mrb_int mode)
 {
   (void)mrb;
@@ -694,6 +707,14 @@ mrb_hal_io_spawn_process(mrb_state *mrb, const char *cmd,
   *pid = (int)(intptr_t)pi.hProcess;
 
   return 0;
+}
+
+int
+mrb_hal_io_fork_process(mrb_state *mrb, int stdin_fd, int stdout_fd, int *pid)
+{
+  (void)mrb; (void)stdin_fd; (void)stdout_fd; (void)pid;
+  errno = ENOSYS;
+  return -1;
 }
 
 int

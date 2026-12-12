@@ -1998,6 +1998,96 @@ str_chars_ary(mrb_state *mrb, mrb_value self)
   return result;
 }
 
+/* The bytes nchars characters of padding take at most: whole copies of
+   padstr and one cut short. */
+static mrb_int
+str_padding_len(mrb_state *mrb, mrb_value padstr, mrb_int nchars, mrb_int pad_char_len)
+{
+  mrb_int pad_len = RSTRING_LEN(padstr);
+  mrb_int len;
+
+  if (mrb_int_mul_overflow(nchars / pad_char_len, pad_len, &len) ||
+      mrb_int_add_overflow(len, nchars % pad_char_len ? pad_len : 0, &len)) {
+    mrb_raise(mrb, E_ARGUMENT_ERROR, "argument too big");
+  }
+  return len;
+}
+
+/* Appends padstr to dst, repeated to nchars characters with the last copy
+   cut short where it has to be.  The copies are doubled in place: adding
+   them one at a time took a call per copy. */
+static void
+str_cat_padding(mrb_state *mrb, mrb_value dst, mrb_value padstr, mrb_int nchars, mrb_int pad_char_len)
+{
+  mrb_int pad_len = RSTRING_LEN(padstr);
+  mrb_int reps = nchars / pad_char_len;
+  mrb_int rest = nchars % pad_char_len;
+
+  if (reps > 0) {
+    mrb_int start = RSTRING_LEN(dst);
+    mrb_int n = 1;
+
+    mrb_str_cat_str(mrb, dst, padstr);
+    while (n <= reps / 2) {
+      mrb_str_cat(mrb, dst, RSTRING_PTR(dst) + start, n * pad_len);
+      n *= 2;
+    }
+    if (n < reps) {
+      mrb_str_cat(mrb, dst, RSTRING_PTR(dst) + start, (reps - n) * pad_len);
+    }
+  }
+  if (rest > 0) {
+    mrb_str_cat_str(mrb, dst, mrb_str_substr(mrb, padstr, 0, rest));
+  }
+}
+
+/* self with `left` characters of padding before it and `right` after.  The
+   result is allocated at its full size before anything is written, so a
+   width nothing can hold fails here instead of being grown toward. */
+static mrb_value
+str_justify(mrb_state *mrb, mrb_value self, mrb_value padstr, mrb_int left, mrb_int right)
+{
+  mrb_int pad_char_len = mrb_str_char_len(mrb, padstr);
+  if (pad_char_len == 0) {
+    mrb_raise(mrb, E_ARGUMENT_ERROR, "zero width padding");
+  }
+
+  mrb_int capa = RSTRING_LEN(self);
+  if (mrb_int_add_overflow(capa, str_padding_len(mrb, padstr, left, pad_char_len), &capa) ||
+      mrb_int_add_overflow(capa, str_padding_len(mrb, padstr, right, pad_char_len), &capa) ||
+      mrb_int_add_overflow(capa, 1, &capa)) {
+    mrb_raise(mrb, E_ARGUMENT_ERROR, "argument too big");
+  }
+
+  mrb_value result = mrb_str_new_capa(mrb, capa);
+  str_cat_padding(mrb, result, padstr, left, pad_char_len);
+  mrb_str_cat_str(mrb, result, self);
+  str_cat_padding(mrb, result, padstr, right, pad_char_len);
+  /* the padded string is the receiver's bytes in wider clothes, so it is
+     read the way the receiver was, ASCII bytes and all */
+  if (RSTR_BINARY_P(mrb_str_ptr(self))) {
+    RSTR_ENCODING_SET(mrb_str_ptr(result), MRB_STR_ENCODING_BINARY);
+  }
+  return result;
+}
+
+/* The arguments ljust, rjust and center share; the characters of padding
+   the width asks for, 0 when the receiver is that wide already. */
+static mrb_int
+str_justify_args(mrb_state *mrb, mrb_value self, mrb_value *padstr)
+{
+  mrb_int width;
+
+  *padstr = mrb_str_new_lit(mrb, " ");
+  mrb_get_args(mrb, "i|S", &width, padstr);
+  if (RSTRING_LEN(*padstr) == 0) {
+    mrb_raise(mrb, E_ARGUMENT_ERROR, "zero width padding");
+  }
+
+  mrb_int char_len = mrb_str_char_len(mrb, self);
+  return width <= char_len ? 0 : width - char_len;
+}
+
 /*
  *  call-seq:
  *     str.ljust(integer, padstr=' ')   -> new_str
@@ -2009,43 +2099,11 @@ str_chars_ary(mrb_state *mrb, mrb_value self)
 static mrb_value
 str_ljust_core(mrb_state *mrb, mrb_value self)
 {
-  mrb_int width;
-  mrb_value padstr = mrb_str_new_lit(mrb, " ");
+  mrb_value padstr;
+  mrb_int pad = str_justify_args(mrb, self, &padstr);
 
-  mrb_get_args(mrb, "i|S", &width, &padstr);
-
-  if (RSTRING_LEN(padstr) == 0) {
-    mrb_raise(mrb, E_ARGUMENT_ERROR, "zero width padding");
-  }
-
-  mrb_int char_len = mrb_str_char_len(mrb, self);
-  if (width <= char_len) {
-    return mrb_str_dup(mrb, self);
-  }
-
-  mrb_int padsize = width - char_len;
-  mrb_int pad_char_len = mrb_str_char_len(mrb, padstr);
-  if (pad_char_len == 0) {
-    mrb_raise(mrb, E_ARGUMENT_ERROR, "zero width padding");
-  }
-
-  /* Build padding string by repeating padstr */
-  mrb_value padding = mrb_str_new_lit(mrb, "");
-  mrb_int chars_needed = padsize;
-  while (chars_needed > 0) {
-    if (chars_needed >= pad_char_len) {
-      mrb_str_cat_str(mrb, padding, padstr);
-      chars_needed -= pad_char_len;
-    }
-    else {
-      /* Need partial padding - use substr to get exact characters */
-      mrb_value partial = mrb_str_substr(mrb, padstr, 0, chars_needed);
-      mrb_str_cat_str(mrb, padding, partial);
-      chars_needed = 0;
-    }
-  }
-
-  return mrb_str_cat_str(mrb, mrb_str_dup(mrb, self), padding);
+  if (pad == 0) return mrb_str_dup(mrb, self);
+  return str_justify(mrb, self, padstr, 0, pad);
 }
 
 /*
@@ -2059,123 +2117,29 @@ str_ljust_core(mrb_state *mrb, mrb_value self)
 static mrb_value
 str_rjust_core(mrb_state *mrb, mrb_value self)
 {
-  mrb_int width;
-  mrb_value padstr = mrb_str_new_lit(mrb, " ");
+  mrb_value padstr;
+  mrb_int pad = str_justify_args(mrb, self, &padstr);
 
-  mrb_get_args(mrb, "i|S", &width, &padstr);
-
-  if (RSTRING_LEN(padstr) == 0) {
-    mrb_raise(mrb, E_ARGUMENT_ERROR, "zero width padding");
-  }
-
-  mrb_int char_len = mrb_str_char_len(mrb, self);
-  if (width <= char_len) {
-    return mrb_str_dup(mrb, self);
-  }
-
-  mrb_int padsize = width - char_len;
-  mrb_int pad_char_len = mrb_str_char_len(mrb, padstr);
-  if (pad_char_len == 0) {
-    mrb_raise(mrb, E_ARGUMENT_ERROR, "zero width padding");
-  }
-
-  /* Build padding string by repeating padstr */
-  mrb_value padding = mrb_str_new_lit(mrb, "");
-  mrb_int chars_needed = padsize;
-  while (chars_needed > 0) {
-    if (chars_needed >= pad_char_len) {
-      mrb_str_cat_str(mrb, padding, padstr);
-      chars_needed -= pad_char_len;
-    }
-    else {
-      /* Need partial padding - use substr to get exact characters */
-      mrb_value partial = mrb_str_substr(mrb, padstr, 0, chars_needed);
-      mrb_str_cat_str(mrb, padding, partial);
-      chars_needed = 0;
-    }
-  }
-
-  mrb_value result = mrb_str_cat_str(mrb, padding, self);
-  /* the padded string is the receiver's bytes in wider clothes, so it is
-     read the way the receiver was, ASCII bytes and all */
-  if (RSTR_BINARY_P(mrb_str_ptr(self))) {
-    RSTR_ENCODING_SET(mrb_str_ptr(result), MRB_STR_ENCODING_BINARY);
-  }
-  return result;
+  if (pad == 0) return mrb_str_dup(mrb, self);
+  return str_justify(mrb, self, padstr, pad, 0);
 }
 
 /*
  *  call-seq:
  *     str.center(width, padstr=' ')   -> new_str
  *
- *  Centers str in width. If width is greater than the length of str,
+ *  Centers str in width.  If width is greater than the length of str,
  *  returns a new String of length width with str centered and padded with
  *  padstr; otherwise, returns str.
  */
 static mrb_value
 str_center_core(mrb_state *mrb, mrb_value self)
 {
-  mrb_int width;
-  mrb_value padstr = mrb_str_new_lit(mrb, " ");
+  mrb_value padstr;
+  mrb_int pad = str_justify_args(mrb, self, &padstr);
 
-  mrb_get_args(mrb, "i|S", &width, &padstr);
-
-  if (RSTRING_LEN(padstr) == 0) {
-    mrb_raise(mrb, E_ARGUMENT_ERROR, "zero width padding");
-  }
-
-  mrb_int char_len = mrb_str_char_len(mrb, self);
-  if (width <= char_len) {
-    return mrb_str_dup(mrb, self);
-  }
-
-  mrb_int total_pad = width - char_len;
-  mrb_int left_pad = total_pad / 2;
-  mrb_int right_pad = total_pad - left_pad;
-
-  mrb_int pad_char_len = mrb_str_char_len(mrb, padstr);
-  if (pad_char_len == 0) {
-    mrb_raise(mrb, E_ARGUMENT_ERROR, "zero width padding");
-  }
-
-  /* Build left padding */
-  mrb_value left_padding = mrb_str_new_lit(mrb, "");
-  mrb_int chars_needed = left_pad;
-  while (chars_needed > 0) {
-    if (chars_needed >= pad_char_len) {
-      mrb_str_cat_str(mrb, left_padding, padstr);
-      chars_needed -= pad_char_len;
-    }
-    else {
-      mrb_value partial = mrb_str_substr(mrb, padstr, 0, chars_needed);
-      mrb_str_cat_str(mrb, left_padding, partial);
-      chars_needed = 0;
-    }
-  }
-
-  /* Build right padding */
-  mrb_value right_padding = mrb_str_new_lit(mrb, "");
-  chars_needed = right_pad;
-  while (chars_needed > 0) {
-    if (chars_needed >= pad_char_len) {
-      mrb_str_cat_str(mrb, right_padding, padstr);
-      chars_needed -= pad_char_len;
-    }
-    else {
-      mrb_value partial = mrb_str_substr(mrb, padstr, 0, chars_needed);
-      mrb_str_cat_str(mrb, right_padding, partial);
-      chars_needed = 0;
-    }
-  }
-
-  mrb_value result = mrb_str_cat_str(mrb, left_padding, self);
-  result = mrb_str_cat_str(mrb, result, right_padding);
-  /* the padded string is the receiver's bytes in wider clothes, so it is
-     read the way the receiver was, ASCII bytes and all */
-  if (RSTR_BINARY_P(mrb_str_ptr(self))) {
-    RSTR_ENCODING_SET(mrb_str_ptr(result), MRB_STR_ENCODING_BINARY);
-  }
-  return result;
+  if (pad == 0) return mrb_str_dup(mrb, self);
+  return str_justify(mrb, self, padstr, pad / 2, pad - pad / 2);
 }
 
 static mrb_value
@@ -2609,6 +2573,25 @@ static const mrb_mt_entry string_ext_rom_entries[] = {
   MRB_MT_ENTRY(str_center_core,     MRB_SYM(center),          MRB_ARGS_ARG(1,1)),
 };
 
+/*
+ *  call-seq:
+ *    String.try_convert(object) -> object or nil
+ *
+ *  Returns +object+ if it is a String, nil otherwise. mruby converts
+ *  nothing implicitly, so unlike CRuby's this does not call #to_str:
+ *  it reports what mruby takes as a String, which is a String alone.
+ *
+ *    String.try_convert("a")  #=> "a"
+ *    String.try_convert(1)    #=> nil
+ */
+static mrb_value
+str_s_try_convert(mrb_state *mrb, mrb_value klass)
+{
+  mrb_value obj = mrb_get_arg1(mrb);
+
+  return mrb_string_p(obj) ? obj : mrb_nil_value();
+}
+
 void
 mrb_mruby_string_ext_gem_init(mrb_state* mrb)
 {
@@ -2616,6 +2599,7 @@ mrb_mruby_string_ext_gem_init(mrb_state* mrb)
 
   MRB_MT_INIT_ROM(mrb, s, string_ext_rom_entries);
   mrb_define_method_id(mrb, mrb->integer_class, MRB_SYM(chr), int_chr, MRB_ARGS_NONE()|MRB_ARGS_OPT(1));
+  mrb_define_class_method_id(mrb, s, MRB_SYM(try_convert), str_s_try_convert, MRB_ARGS_REQ(1));
 }
 
 void

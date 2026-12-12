@@ -31,6 +31,17 @@
     if (!mrb_undef_p(coerced_)) return coerced_;\
   }\
 } while (0)
+
+/* `x == y` for a `y` of a class of its own, answered by `y == x` as in
+   CRuby; when that `==` asks `x == y` back, the pair is not equal */
+static mrb_value
+num_eq_other(mrb_state *mrb, mrb_value x, mrb_value y)
+{
+  if (MRB_RECURSIVE_BINARY_P(mrb, MRB_OPSYM(eq), x, y)) {
+    return mrb_false_value();
+  }
+  return mrb_bool_value(mrb_equal(mrb, y, x));
+}
 #else
 #define NUM_COERCE(mrb, x, y, op) (void)0
 #endif
@@ -256,7 +267,7 @@ mrb_int_pow(mrb_state *mrb, mrb_value x, mrb_value y)
     if (exp & 1) {
       if (mrb_int_mul_overflow(result, base, &result)) {
 #ifdef MRB_USE_BIGINT
-        return mrb_bint_pow(mrb, mrb_bint_new_int(mrb, mrb_integer(x)), y);
+        return mrb_bint_pow(mrb, x, y);
 #else
         mrb_int_overflow(mrb, "power");
 #endif
@@ -266,7 +277,7 @@ mrb_int_pow(mrb_state *mrb, mrb_value x, mrb_value y)
     if (exp == 0) break;
     if (mrb_int_mul_overflow(base, base, &base)) {
 #ifdef MRB_USE_BIGINT
-      return mrb_bint_pow(mrb, mrb_bint_new_int(mrb, mrb_integer(x)), y);
+      return mrb_bint_pow(mrb, x, y);
 #else
       mrb_int_overflow(mrb, "power");
 #endif
@@ -366,7 +377,7 @@ int_div(mrb_state *mrb, mrb_value x)
 #ifdef MRB_USE_BIGINT
   case MRB_TT_INTEGER:
   case MRB_TT_BIGINT:
-    return mrb_bint_div(mrb, mrb_as_bint(mrb, x), y);
+    return mrb_bint_div(mrb, x, y);
 #endif
 #ifdef MRB_USE_RATIONAL
   case MRB_TT_RATIONAL:
@@ -433,11 +444,8 @@ int_idiv(mrb_state *mrb, mrb_value x)
 #endif
   NUM_COERCE(mrb, x, mrb_get_arg1(mrb), MRB_SYM(div));
 #ifdef MRB_USE_BIGINT
-  if (mrb_bigint_p(x)) {
+  if (mrb_bigint_p(x) || mrb_bigint_p(mrb_get_arg1(mrb))) {
     return mrb_bint_div(mrb, x, mrb_get_arg1(mrb));
-  }
-  if (mrb_bigint_p(mrb_get_arg1(mrb))) {
-    return mrb_bint_div(mrb, mrb_as_bint(mrb, x), mrb_get_arg1(mrb));
   }
 #endif
   mrb_int y = mrb_as_int(mrb,  mrb_get_arg1(mrb));
@@ -445,6 +453,108 @@ int_idiv(mrb_state *mrb, mrb_value x)
 }
 
 #ifndef MRB_NO_FLOAT
+#ifdef MRB_USE_BIGINT
+/* The number of bits in the magnitude of the Integer x. */
+static mrb_int
+int_bit_length(mrb_value x)
+{
+  if (mrb_bigint_p(x)) {
+    return (mrb_int)mrb_bint_abs_bit_length(x);
+  }
+  mrb_int n = mrb_integer(x);
+  mrb_uint u = n < 0 ? (mrb_uint)0 - (mrb_uint)n : (mrb_uint)n;
+  mrb_int bits = 0;
+  while (u > 0) {
+    bits++;
+    u >>= 1;
+  }
+  return bits;
+}
+
+static mrb_bool int_zero_p(mrb_state *mrb, mrb_value x);
+
+/* The positive Integer z as the nearest Float, ties to even. */
+static mrb_float
+int_round_to_float(mrb_state *mrb, mrb_value z)
+{
+  return mrb_bigint_p(z) ? mrb_bint_as_float(mrb, z) : (mrb_float)mrb_integer(z);
+}
+
+/* The bits CRuby's big_fdiv cuts the divisor to: those of a Float's
+   mantissa, rounded past a whole number of 32-bit digits. */
+#define FDIV_DIGIT_BITS 32
+#define FDIV_DIVISOR_BITS   ((MRB_FLT_MANT_DIG + FDIV_DIGIT_BITS) / FDIV_DIGIT_BITS * FDIV_DIGIT_BITS)
+
+/* x / (y * 2**ey), negated if neg, for an Integer x and a positive Integer y
+   of FDIV_DIVISOR_BITS bits, as CRuby's big_fdiv: x is cut to about twice
+   as many bits and the quotient of the Integers rounded to a Float, so
+   neither operand has to fit a Float. */
+static mrb_float
+int_fdiv_scaled(mrb_state *mrb, mrb_value x, mrb_value y, mrb_int ey, mrb_bool neg)
+{
+  x = mrb_as_bint(mrb, x);
+  if (mrb_bint_sign(mrb, x) < 0) {
+    x = mrb_bint_neg(mrb, x);
+    neg = !neg;
+  }
+
+  mrb_int ex = int_bit_length(x) - 2 * FDIV_DIVISOR_BITS;
+  if (ex > FDIV_DIGIT_BITS) ex -= FDIV_DIGIT_BITS;
+  else if (ex > 0) ex = 0;
+  mrb_value xs = mrb_bint_rshift(mrb, x, ex);
+
+  /* The quotient is truncated, so a remainder, or bits cut from x, would be
+     lost when it is rounded: keep them as one more bit below the quotient,
+     set when anything was cut, so that what looks like a tie rounds up. */
+  mrb_value z = mrb_bint_div(mrb, xs, y);
+  mrb_value r = mrb_bint_sub(mrb, xs, mrb_bint_mul(mrb, mrb_as_bint(mrb, z), y));
+  mrb_bool cut = !int_zero_p(mrb, r) ||
+    (ex > 0 && mrb_bint_cmp(mrb, mrb_as_bint(mrb, mrb_bint_lshift(mrb, xs, ex)), x) != 0);
+  mrb_int e = ex - ey;
+  if (cut) {
+    z = mrb_bint_add(mrb, mrb_as_bint(mrb, mrb_bint_lshift(mrb, z, 1)),
+                     mrb_fixnum_value(1));
+    e--;
+  }
+
+  mrb_float q = int_round_to_float(mrb, z);
+#if MRB_INT_MAX > INT_MAX
+  if (e > INT_MAX) q = HUGE_VAL;
+  else if (e < INT_MIN) q = 0;
+  else
+#endif
+  q = ldexp(q, (int)e);
+  return neg ? -q : q;
+}
+
+/* x.fdiv(y) for an Integer y, as CRuby's big_fdiv_int. */
+static mrb_float
+int_fdiv_int(mrb_state *mrb, mrb_value x, mrb_value y)
+{
+  mrb_bool neg = FALSE;
+
+  y = mrb_as_bint(mrb, y);
+  if (mrb_bint_sign(mrb, y) < 0) {
+    y = mrb_bint_neg(mrb, y);
+    neg = TRUE;
+  }
+  mrb_int ey = int_bit_length(y) - FDIV_DIVISOR_BITS;
+  y = mrb_bint_rshift(mrb, y, ey);
+  return int_fdiv_scaled(mrb, x, y, ey, neg);
+}
+
+/* x.fdiv(y) for a finite, non-zero Float y, as CRuby's big_fdiv_float. */
+static mrb_float
+int_fdiv_float(mrb_state *mrb, mrb_value x, mrb_float y)
+{
+  int e;
+  mrb_float m = ldexp(frexp(fabs(y), &e), MRB_FLT_MANT_DIG);
+
+  return int_fdiv_scaled(mrb, x, mrb_bint_new_float(mrb, m),
+                         (mrb_int)e - MRB_FLT_MANT_DIG, y < 0);
+}
+#endif
+
 static mrb_value
 int_fdiv(mrb_state *mrb, mrb_value x)
 {
@@ -456,8 +566,27 @@ int_fdiv(mrb_state *mrb, mrb_value x)
     mrb_int_zerodiv(mrb);
   }
 #ifdef MRB_USE_BIGINT
+  /* A Bignum too big for a Float converts to Infinity, so CRuby divides as
+     Integers instead when y is a Bignum, or x is one too big. */
+  if (mrb_bigint_p(other)) {
+    return mrb_float_value(mrb, int_fdiv_int(mrb, x, other));
+  }
   if (mrb_bigint_p(x)) {
-    return mrb_float_value(mrb, mrb_bint_as_float(mrb, x) / y);
+    mrb_float fx = mrb_bint_as_float(mrb, x);
+
+    if (isinf(fx)) {
+      if (mrb_integer_p(other)) {
+        return mrb_float_value(mrb, int_fdiv_int(mrb, x, other));
+      }
+      if (isinf(y)) {
+        /* x is finite, however big */
+        return mrb_float_value(mrb, (fx < 0) != (y < 0) ? -0.0 : 0.0);
+      }
+      if (!isnan(y)) {
+        return mrb_float_value(mrb, int_fdiv_float(mrb, x, y));
+      }
+    }
+    return mrb_float_value(mrb, fx / y);
   }
 #endif
   return mrb_float_value(mrb, mrb_integer(x) / y);
@@ -605,21 +734,11 @@ mrb_value
 mrb_float_to_str(mrb_state *mrb, mrb_value flo, const char *fmt)
 {
   char buf[25];
-  char *p;
+  int len;
 
-  mrb_format_float(mrb_float(flo), buf, sizeof(buf), 'g', -2, '\0');
-  for (p = buf; *p; p++) {
-    if (*p == '.') goto exit;
-    if (*p == 'e') {
-      memmove(p+2, p, strlen(p)+1);
-      p[0] = '.';
-      p[1] = '0';
-      goto exit;
-    }
-  }
-  memcpy(p, ".0", sizeof(".0"));   /* `p` points to the terminating NUL */
- exit:
-  return mrb_str_new_cstr(mrb, buf);
+  (void)fmt;
+  len = mrb_format_float(mrb_float(flo), buf, sizeof(buf), (char)('g' | 0x80), -2, '\0');
+  return mrb_str_new(mrb, buf, len);
 }
 
 /* 15.2.9.3.16(x) */
@@ -643,12 +762,14 @@ mrb_flo_to_s(mrb_state *mrb, mrb_value flt)
   mrb_float f = mrb_float(flt);
   mrb_value str;
 
-  if (isinf(f)) {
-    str = f < 0 ? mrb_str_new_lit(mrb, "-Infinity")
-                : mrb_str_new_lit(mrb, "Infinity");
-  }
-  else if (isnan(f)) {
-    str = mrb_str_new_lit(mrb, "NaN");
+  if (!isfinite(f)) {
+    if (isinf(f)) {
+      str = f < 0 ? mrb_str_new_lit(mrb, "-Infinity")
+                  : mrb_str_new_lit(mrb, "Infinity");
+    }
+    else {
+      str = mrb_str_new_lit(mrb, "NaN");
+    }
   }
   else {
     str = mrb_float_to_str(mrb, flt, NULL);
@@ -884,7 +1005,11 @@ flo_eq(mrb_state *mrb, mrb_value x)
     return mrb_bool_value(mrb_equal(mrb, y, x));
 #endif
   default:
+#ifdef MRB_USE_COERCE
+    return num_eq_other(mrb, x, y);
+#else
     return mrb_false_value();
+#endif
   }
 }
 
@@ -993,47 +1118,56 @@ static mrb_value int_ceil_by(mrb_state *mrb, mrb_value x, mrb_value f);
 static mrb_value int_floor_by(mrb_state *mrb, mrb_value x, mrb_value f);
 static mrb_value int_round_by(mrb_state *mrb, mrb_value x, mrb_value f);
 
+static inline mrb_bool
+no_args_p(mrb_state *mrb)
+{
+  mrb_callinfo *ci = mrb->c->ci;
+  return ci->n == 0 && !ci->kw;
+}
+
 static mrb_value
 flo_rounding(mrb_state *mrb, mrb_value num, double (*func)(double),
              mrb_value (*int_func)(mrb_state*, mrb_value, mrb_value))
 {
   mrb_float f = mrb_float(num);
-  mrb_int ndigits = 0;
 #ifdef MRB_USE_FLOAT32
   const int fprec =  7;
 #else
   const int fprec =  15;
 #endif
 
-  mrb_get_args(mrb, "|i", &ndigits);
-  if (f == 0.0) {
-    return ndigits > 0 ? mrb_float_value(mrb, f) : mrb_fixnum_value(0);
-  }
-  if (ndigits > 0) {
-    if (ndigits > fprec) return num;
-    mrb_float d = pow(10, (double)ndigits);
-    f = func(f * d) / d;
-    mrb_check_num_exact(mrb, f);
-    return mrb_float_value(mrb, f);
-  }
-  if (ndigits < 0) {
-    mrb_float t = func(f);
-    mrb_check_num_exact(mrb, t);
-#ifndef MRB_USE_BIGINT
-    if (FIXABLE_FLOAT(t))
-#endif
-    {
-      /* round the integer part, as CRuby does, so the result is exact */
-      mrb_value i = flo_rounding_int(mrb, t);
-      mrb_value unit = int_rounding_unit(mrb, i, ndigits);
-      if (!mrb_undef_p(unit)) return int_func(mrb, i, unit);
+  if (!no_args_p(mrb)) {
+    mrb_int ndigits = 0;
+    mrb_get_args(mrb, "|i", &ndigits);
+    if (f == 0.0) {
+      return ndigits > 0 ? mrb_float_value(mrb, f) : mrb_fixnum_value(0);
     }
-    mrb_float d = pow(10, -(double)ndigits);
-    f = func(f / d) * d;
+    if (ndigits > 0) {
+      if (ndigits > fprec) return num;
+      mrb_float d = pow(10, (double)ndigits);
+      f = func(f * d) / d;
+      mrb_check_num_exact(mrb, f);
+      return mrb_float_value(mrb, f);
+    }
+    if (ndigits < 0) {
+      mrb_float t = func(f);
+      mrb_check_num_exact(mrb, t);
+#ifndef MRB_USE_BIGINT
+      if (FIXABLE_FLOAT(t))
+#endif
+      {
+        /* round the integer part, as CRuby does, so the result is exact */
+        mrb_value i = flo_rounding_int(mrb, t);
+        mrb_value unit = int_rounding_unit(mrb, i, ndigits);
+        if (!mrb_undef_p(unit)) return int_func(mrb, i, unit);
+      }
+      mrb_float d = pow(10, -(double)ndigits);
+      f = func(f / d) * d;
+      goto finish;
+    }
   }
-  else {                        /* ndigits == 0 */
-    f = func(f);
-  }
+  f = func(f);
+finish:
   mrb_check_num_exact(mrb, f);
   return flo_rounding_int(mrb, f);
 }
@@ -1163,63 +1297,62 @@ flo_ceil(mrb_state *mrb, mrb_value num)
 static mrb_value
 flo_round(mrb_state *mrb, mrb_value num)
 {
-  double number, f;
+  double number = mrb_float(num);
   mrb_int ndigits = 0;
 
-  mrb_get_args(mrb, "|i", &ndigits);
-  number = mrb_float(num);
-
-  if (0 < ndigits && (isinf(number) || isnan(number))) {
-    return num;
-  }
-  mrb_check_num_exact(mrb, number);
-
-#ifndef MRB_USE_BIGINT
-  if (ndigits < 0 && FIXABLE_FLOAT(number))
-#else
-  if (ndigits < 0)
-#endif
-  {
-    /* round the truncated value, as CRuby does, so the result is exact */
-    mrb_value i = flo_to_i(mrb, num);
-    mrb_value unit = int_rounding_unit(mrb, i, ndigits);
-    if (!mrb_undef_p(unit)) return int_round_by(mrb, i, unit);
+  if (!no_args_p(mrb)) {
+    mrb_get_args(mrb, "|i", &ndigits);
   }
 
-  f = 1.0;
-  if (ndigits < -DBL_MAX_10_EXP-1) return mrb_fixnum_value(0);
-
-  mrb_int i = ndigits >= 0 ? ndigits : -ndigits;
-  if (ndigits > DBL_DIG+2) return num;
-  while  (--i >= 0)
-    f = f*10.0;
-
-  if (isinf(f)) {
-    if (ndigits < 0) number = 0;
+  if (ndigits == 0) {
+    mrb_check_num_exact(mrb, number);
+    number = round(number);
   }
   else {
-    double d;
+    double f;
 
-    if (ndigits < 0) number /= f;
-    else number *= f;
-
-    /* home-made inline implementation of round(3) */
-    if (number > 0.0) {
-      d = floor(number);
-      number = d + (number - d >= 0.5);
+    if (0 < ndigits && (isinf(number) || isnan(number))) {
+      return num;
     }
-    else if (number < 0.0) {
-      d = ceil(number);
-      number = d - (d - number >= 0.5);
+    mrb_check_num_exact(mrb, number);
+
+#ifndef MRB_USE_BIGINT
+    if (ndigits < 0 && FIXABLE_FLOAT(number))
+#else
+    if (ndigits < 0)
+#endif
+    {
+      /* round the truncated value, as CRuby does, so the result is exact */
+      mrb_value i = flo_to_i(mrb, num);
+      mrb_value unit = int_rounding_unit(mrb, i, ndigits);
+      if (!mrb_undef_p(unit)) return int_round_by(mrb, i, unit);
     }
 
-    if (ndigits < 0) number *= f;
-    else number /= f;
-  }
+    f = 1.0;
+    if (ndigits < -DBL_MAX_10_EXP-1) return mrb_fixnum_value(0);
 
-  if (ndigits > 0) {
-    if (!isfinite(number)) return num;
-    return mrb_float_value(mrb, number);
+    mrb_int i = ndigits >= 0 ? ndigits : -ndigits;
+    if (ndigits > DBL_DIG+2) return num;
+    while (--i >= 0)
+      f = f*10.0;
+
+    if (isinf(f)) {
+      if (ndigits < 0) number = 0;
+    }
+    else {
+      if (ndigits < 0) number /= f;
+      else number *= f;
+
+      number = round(number);
+
+      if (ndigits < 0) number *= f;
+      else number /= f;
+    }
+
+    if (ndigits > 0) {
+      if (!isfinite(number)) return num;
+      return mrb_float_value(mrb, number);
+    }
   }
 #ifdef MRB_USE_BIGINT
   return flo_rounding_int(mrb, number);
@@ -1244,9 +1377,6 @@ flo_to_i(mrb_state *mrb, mrb_value num)
     mrb_int_overflow(mrb, "to_i");
 #endif
   }
-  if (f > 0.0) f = floor(f);
-  if (f < 0.0) f = ceil(f);
-
   return mrb_int_value(mrb, (mrb_int)f);
 }
 
@@ -1262,7 +1392,11 @@ flo_to_i(mrb_state *mrb, mrb_value num)
 static mrb_value
 flo_truncate(mrb_state *mrb, mrb_value num)
 {
-  if (signbit(mrb_float(num))) return flo_ceil(mrb, num);
+  mrb_float f = mrb_float(num);
+  if (no_args_p(mrb) && FIXABLE_FLOAT(f)) {
+    return mrb_int_value(mrb, (mrb_int)f);
+  }
+  if (signbit(f)) return flo_ceil(mrb, num);
   return flo_floor(mrb, num);
 }
 
@@ -1333,8 +1467,7 @@ mrb_int_mul(mrb_state *mrb, mrb_value x, mrb_value y)
     if (b == 1) return x;
     if (mrb_int_mul_overflow(a, b, &c)) {
 #ifdef MRB_USE_BIGINT
-      x = mrb_bint_new_int(mrb, a);
-      return mrb_bint_mul(mrb, x, y);
+      return mrb_bint_mul_ii(mrb, a, b);
 #else
       mrb_int_overflow(mrb, "multiplication");
 #endif
@@ -1445,7 +1578,7 @@ int_mod(mrb_state *mrb, mrb_value x)
     return mrb_bint_mod(mrb, x, y);
   }
   if (mrb_bigint_p(y)) {
-    return mrb_bint_mod(mrb, mrb_as_bint(mrb, x), y);
+    return mrb_bint_mod(mrb, x, y);
   }
 #endif
   a = mrb_integer(x);
@@ -1497,12 +1630,18 @@ int_divmod(mrb_state *mrb, mrb_value x)
     return mrb_bint_divmod(mrb, x, y);
   }
   if (mrb_bigint_p(y)) {
-    return mrb_bint_divmod(mrb, mrb_as_bint(mrb, x), y);
+    return mrb_bint_divmod(mrb, x, y);
   }
 #endif
   if (mrb_integer_p(y)) {
     mrb_int div, mod;
 
+#ifdef MRB_USE_BIGINT
+    /* the quotient MRB_INT_MIN / -1 is promoted, as in `/` and `div` */
+    if (mrb_integer(x) == MRB_INT_MIN && mrb_integer(y) == -1) {
+      return mrb_assoc_new(mrb, mrb_bint_mul_ii(mrb, MRB_INT_MIN, -1), mrb_fixnum_value(0));
+    }
+#endif
     intdivmod(mrb, mrb_integer(x), mrb_integer(y), &div, &mod);
     return mrb_assoc_new(mrb, mrb_int_value(mrb, div), mrb_int_value(mrb, mod));
   }
@@ -1575,7 +1714,11 @@ int_equal(mrb_state *mrb, mrb_value x)
     return mrb_bool_value(mrb_equal(mrb, y, x));
 #endif
   default:
+#ifdef MRB_USE_COERCE
+    return num_eq_other(mrb, x, y);
+#else
     return mrb_false_value();
+#endif
   }
 }
 
@@ -1625,7 +1768,7 @@ int_and(mrb_state *mrb, mrb_value x)
     return mrb_bint_and(mrb, x, y);
   }
   if (mrb_bigint_p(y)) {
-    return mrb_bint_and(mrb, mrb_as_bint(mrb, x), y);
+    return mrb_bint_and(mrb, y, x);
   }
 #endif
   bit_op(x, y, and, &);
@@ -1649,7 +1792,7 @@ int_or(mrb_state *mrb, mrb_value x)
     return mrb_bint_or(mrb, x, y);
   }
   if (mrb_bigint_p(y)) {
-    return mrb_bint_or(mrb, mrb_as_bint(mrb, x), y);
+    return mrb_bint_or(mrb, y, x);
   }
 #endif
   bit_op(x, y, or, |);
@@ -1673,7 +1816,7 @@ int_xor(mrb_state *mrb, mrb_value x)
     return mrb_bint_xor(mrb, x, y);
   }
   if (mrb_bigint_p(y)) {
-    return mrb_bint_xor(mrb, mrb_as_bint(mrb, x), y);
+    return mrb_bint_xor(mrb, y, x);
   }
 #endif
   bit_op(x, y, xor, ^);
@@ -1820,7 +1963,7 @@ int_lshift(mrb_state *mrb, mrb_value x)
   if (val == 0) return x;
   if (!mrb_num_shift(mrb, val, width, &val)) {
 #ifdef MRB_USE_BIGINT
-    return mrb_bint_lshift(mrb, mrb_bint_new_int(mrb, val), width);
+    return mrb_bint_lshift(mrb, x, width);
 #else
     mrb_int_overflow(mrb, "bit shift");
 #endif
@@ -1861,7 +2004,7 @@ int_rshift(mrb_state *mrb, mrb_value x)
   if (val == 0) return x;
   if (!mrb_num_shift(mrb, val, -width, &val)) {
 #ifdef MRB_USE_BIGINT
-    return mrb_bint_rshift(mrb, mrb_bint_new_int(mrb, val), width);
+    return mrb_bint_rshift(mrb, x, width);
 #else
     mrb_int_overflow(mrb, "bit shift");
 #endif
@@ -1930,8 +2073,7 @@ int_ceil_by(mrb_state *mrb, mrb_value x, mrb_value f)
   if (!neg) {
     if (mrb_int_add_overflow(a, b, &c)) {
 #ifdef MRB_USE_BIGINT
-      x = mrb_bint_new_int(mrb, a);
-      return mrb_bint_add(mrb, x, f);
+      return mrb_bint_add_ii(mrb, a, b);
 #else
       mrb_int_overflow(mrb, "ceil");
 #endif
@@ -1977,8 +2119,7 @@ int_floor_by(mrb_state *mrb, mrb_value x, mrb_value f)
   if (neg) {
     if (mrb_int_sub_overflow(a, b, &c)) {
 #ifdef MRB_USE_BIGINT
-      x = mrb_bint_new_int(mrb, a);
-      return mrb_bint_sub(mrb, x, f);
+      return mrb_bint_sub_ii(mrb, a, b);
 #else
       mrb_int_overflow(mrb, "floor");
 #endif
@@ -2032,8 +2173,7 @@ int_round_by(mrb_state *mrb, mrb_value x, mrb_value f)
     if (-c < half) return mrb_int_value(mrb, a);
     if (mrb_int_sub_overflow(a, b, &c)) {
 #ifdef MRB_USE_BIGINT
-      x = mrb_bint_new_int(mrb, a);
-      return mrb_bint_sub(mrb, x, f);
+      return mrb_bint_sub_ii(mrb, a, b);
 #else
       mrb_int_overflow(mrb, "round");
 #endif
@@ -2043,8 +2183,7 @@ int_round_by(mrb_state *mrb, mrb_value x, mrb_value f)
     if (c < half) return mrb_int_value(mrb, a);
     if (mrb_int_add_overflow(a, b, &c)) {
 #ifdef MRB_USE_BIGINT
-      x = mrb_bint_new_int(mrb, a);
-      return mrb_bint_add(mrb, x, f);
+      return mrb_bint_add_ii(mrb, a, b);
 #else
       mrb_int_overflow(mrb, "round");
 #endif
@@ -2079,11 +2218,13 @@ int_truncate(mrb_state *mrb, mrb_value x)
 #ifdef MRB_USE_BIGINT
   if (mrb_bigint_p(x)) {
     mrb_value m = mrb_bint_mod(mrb, x, f);
-    x = mrb_bint_sub_n(mrb, x, m);
+    if (mrb_integer_p(m) && mrb_integer(m) == 0) return x;
     if (mrb_bint_cmp(mrb, x, mrb_fixnum_value(0)) < 0) {
+      /* `m` is counted up from the multiple below; step to the one above */
+      x = mrb_bint_sub_n(mrb, x, m);
       return mrb_bint_add(mrb, x, f);
     }
-    return x;
+    return mrb_bint_sub(mrb, x, m);
   }
 #endif
   mrb_int a = mrb_integer(x);
@@ -2164,8 +2305,7 @@ mrb_int_add(mrb_state *mrb, mrb_value x, mrb_value y)
     if (b == 0) return x;
     if (mrb_int_add_overflow(a, b, &c)) {
 #ifdef MRB_USE_BIGINT
-      x = mrb_bint_new_int(mrb, a);
-      return mrb_bint_add(mrb, x, y);
+      return mrb_bint_add_ii(mrb, a, b);
 #else
       mrb_int_overflow(mrb, "addition");
 #endif
@@ -2245,8 +2385,7 @@ mrb_int_sub(mrb_state *mrb, mrb_value x, mrb_value y)
     b = mrb_integer(y);
     if (mrb_int_sub_overflow(a, b, &c)) {
 #ifdef MRB_USE_BIGINT
-      x = mrb_bint_new_int(mrb, a);
-      return mrb_bint_sub(mrb, x, y);
+      return mrb_bint_sub_ii(mrb, a, b);
 #else
       mrb_int_overflow(mrb, "subtraction");
 #endif
@@ -2256,7 +2395,7 @@ mrb_int_sub(mrb_state *mrb, mrb_value x, mrb_value y)
   switch (mrb_type(y)) {
 #ifdef MRB_USE_BIGINT
   case MRB_TT_BIGINT:
-    return mrb_bint_sub(mrb, mrb_bint_new_int(mrb, a), y);
+    return mrb_bint_sub(mrb, x, y);
 #endif
 #ifdef MRB_USE_RATIONAL
   case MRB_TT_RATIONAL:

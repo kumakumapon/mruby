@@ -113,3 +113,57 @@ assert('BasicObject#== defined on NilClass, TrueClass or FalseClass') do
                 :true_eq, :true_eq, true, true, false, true,
                 :false_eq, :false_eq, true, true, false, true], answers
 end
+
+$basic_object_defined_gvar = 1
+
+class BasicObjectDefined < BasicObject
+  K = 1
+  @@cvar = 1
+
+  def initialize
+    @set = 1
+  end
+
+  def method_missing(name, *args)
+    ::Kernel.raise ::NoMethodError, "method_missing #{name}"
+  end
+
+  def answers
+    [defined?(@set), defined?(@unset), defined?(K), defined?(Unset),
+     defined?(::BasicObjectDefined::K), defined?(@@cvar),
+     defined?($basic_object_defined_gvar), defined?(yield),
+     defined?(answers), defined?(unset), defined?(super)]
+  end
+end
+
+assert('defined? in an object that is no Object') do
+  assert_equal ["instance-variable", nil, "constant", nil, "constant",
+                "class variable", "global-variable", nil, "method", nil, nil],
+               BasicObjectDefined.new.answers
+  assert_equal "yield", BasicObjectDefined.new.answers {}[7]
+end
+
+assert('super in a BasicObject method finds no method') do
+  # An undef leaves cleared method cache entries, whose class is NULL; a
+  # super from BasicObject searches from no class, and found one of them,
+  # with the method it had held. Nothing is called between the undef and
+  # the super, or a call could take the entry's slot first.
+  class BasicObject; def __mc_probe; :old; end; end
+  objs = Array.new(2000) { Class.new(BasicObject).new }
+  i = 0
+  while i < objs.size
+    objs[i].__mc_probe
+    i += 1
+  end
+  class BasicObject
+    undef_method :__mc_probe
+    def __mc_probe; super; end
+  end
+  r = begin
+    BasicObject.new.__mc_probe
+  rescue NoMethodError
+    :no_method
+  end
+  class BasicObject; undef_method :__mc_probe; end
+  assert_equal :no_method, r
+end

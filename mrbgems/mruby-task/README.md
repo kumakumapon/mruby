@@ -40,6 +40,22 @@ scheduler automatically switches to the next ready task when:
 - A task calls `sleep`, `Task.pass`, or `join`.
 - A task finishes execution.
 
+A task whose timeslice has expired gives way at its next taken jump, method or
+block entry, or return from a C function, not in the middle of straight-line
+code. A task that calls `sleep`, `Task.pass`, or `join` stops there.
+
+### Reduction-Based Preemption
+
+When mruby is built with `MRB_USE_REDUCTION`, a timeslice is a count instead of
+a time: a task runs for `MRB_REDUCTION_BUDGET` reductions (default: 4000), one
+for each method call and each taken jump, and then gives way. The same program
+then switches tasks at the same places on every run, which makes a scheduling
+bug repeatable. The tick is still needed: it drives `sleep` and the other timed
+waits, and a task it wakes still preempts the running one.
+
+A C function counts as one reduction however long it runs, so a task that
+spends its time inside one is not preempted meanwhile.
+
 ## Functionality
 
 ### Creating Tasks
@@ -179,6 +195,22 @@ Task.run
 
   ```ruby
   task.terminate
+  ```
+
+- **`#raise`**: Raises an exception in the task, at the place it stopped. A
+  task that waits or is suspended is made ready to take it, and the `rescue`
+  and `ensure` clauses around that place run. The arguments are those of
+  `Kernel#raise`. A finished task ignores it.
+
+  A task can hold such an exception back with `Task.__raise_mode = mode`,
+  the modes of CRuby's `Thread.handle_interrupt`: `0` takes it wherever the
+  task stopped (the default), `1` only at a wait (a sleep, a join, a blocking
+  pop), and `2` not until the mode changes. Code that changes several pieces
+  of state together runs with `1`, so that an exception cannot arrive
+  between two of them.
+
+  ```ruby
+  task.raise(IOError, "connection lost")
   ```
 
 - **`#join`**: Blocks the current task until the target task completes.
@@ -358,6 +390,9 @@ Timing parameters can be configured via C defines:
 
 Default timeslice: `MRB_TICK_UNIT * MRB_TIMESLICE_TICK_COUNT = 12ms`
 
+`MRB_TIMESLICE_TICK_COUNT` is not used under `MRB_USE_REDUCTION`, where
+`MRB_REDUCTION_BUDGET` sets the length of a timeslice.
+
 ### Stack Configuration
 
 Task stack and call info sizes:
@@ -382,13 +417,16 @@ port is selected at build configuration time.
 
 **`ports/posix/`** - For POSIX systems (Linux, macOS, BSD, Unix)
 
-- Uses `SIGALRM` and `setitimer()` for the timer
-- Uses `sigprocmask()` for interrupt protection
-- Uses `SA_RESTART` to prevent `EINTR` on system calls
+- A ticker thread calls `mrb_tick()` every tick, holding a recursive mutex
+  that `mrb_task_disable_irq()` and `mrb_task_enable_irq()` take and
+  release; no signal is used, so the VM thread's system calls are not
+  interrupted and `SIGALRM` and `ITIMER_REAL` stay the program's
+- Not an interval timer, which would survive `exec` and kill the new
+  program
 - Supports multiple VMs per process
 - **WASM/Emscripten support**: When compiled with Emscripten
-  (`__EMSCRIPTEN__` defined), the SIGALRM timer is automatically
-  disabled. JavaScript handles tick calls via `setInterval`,
+  (`__EMSCRIPTEN__` defined), there is no ticker thread:
+  JavaScript handles tick calls via `setInterval`,
   preventing double-increment of the tick counter
 
 **`ports/win/`** - For Windows

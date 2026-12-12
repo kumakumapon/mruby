@@ -177,6 +177,7 @@ typedef struct {
   uint8_t cci;                  /* called from C function */
   uint8_t vis;                  /* 3(ZERO):1(given class):1(module_function):1(separate module):2(method visibility) */
                                 /* under 3-bit flags are copied to env, and after that, env takes precedence */
+  uint8_t given;                /* 1 + positional arguments passed, kept when OP_ENTER rewrites `n` (saturates at 255); 0 until then */
   mrb_sym mid;
   const struct RProc *proc;
   struct RProc *blk;
@@ -229,6 +230,10 @@ struct mrb_context {
 
   enum mrb_fiber_state status : 4;
   mrb_bool vmexec : 1;
+  /* Call depth of the contexts this one was resumed from, so that the call
+     level limit counts every fiber nested on the one C stack, not only the
+     frames of this context.  Sits in the padding before `fib`. */
+  uint16_t base_level;
   struct RFiber *fib;
 };
 
@@ -373,6 +378,7 @@ typedef struct mrb_task_state {
   uint8_t irq_nesting;              /* Depth counter for scheduler-IRQ exclusion */
   mrb_bool loop_running;            /* Active mrb_task_run loop flag */
   mrb_bool exception_as_result;     /* Return unhandled task exceptions as values */
+  struct RObject *raise;            /* Exception the task being resumed is to raise */
   void (*scheduler_hook)(struct mrb_state *mrb, void *ud); /* Pre-scheduling servicing hook */
   void *scheduler_hook_ud;            /* Opaque argument for scheduler_hook */
 #ifdef MRB_USE_TASK_TRACE
@@ -462,6 +468,18 @@ struct mrb_state {
      with mrb_vm_interrupt() and reads what happened as an ordinary raise. */
   volatile mrb_bool vm_interrupt;
 
+#ifdef MRB_USE_REDUCTION
+  /* Reductions left in the current slice.  The VM takes one at a send and at
+     a taken jump, the places a loop or a recursion has to pass, and the slice
+     ends when none is left.  Signed, and as wide as an int, so that it counts
+     down on a 16-bit target as cheaply as anywhere and may run below zero. */
+  int reduction;
+  /* What was left of the slice when an allocation zeroed `reduction` to have
+     the VM stop at its next send or jump and pay the GC debt there; zero
+     when nothing asked.  The slice goes on with it afterwards. */
+  int reduction_rest;
+#endif
+
 #ifndef MRB_NO_METHOD_CACHE
   struct mrb_cache_entry cache[MRB_METHOD_CACHE_SIZE];
 #endif
@@ -542,6 +560,10 @@ struct mrb_state {
 
 #ifdef MRB_USE_TASK_SCHEDULER
   mrb_task_state task;                    /* Task scheduler state */
+#endif
+
+#ifdef MRB_USE_BIGINT
+  struct RData *bint_temps;               /* heap temporaries of bigint operations */
 #endif
 
 #ifdef MRB_USE_C_STACK_CHECK
@@ -1285,6 +1307,18 @@ mrb_get_mid(mrb_state *mrb) /* get method symbol */
 MRB_API mrb_int mrb_get_argc(mrb_state *mrb);
 
 /**
+ * The number of positional arguments the frame `ci` was called with.
+ *
+ * `OP_ENTER` rewrites the count the frame was called with to the shape of
+ * its parameters, so that a block `|a, b|` yielded `x` and one yielded
+ * `x, nil` look the same afterwards; this answers the count before that,
+ * with packed arguments counted one by one and keyword arguments a block
+ * takes as a Hash counted as one.  It saturates at 254.  A C function finds
+ * the frame that called it at `mrb->c->ci - 1`.
+ */
+MRB_API mrb_int mrb_ci_given_argc(mrb_state *mrb, const mrb_callinfo *ci);
+
+/**
  * Retrieve an array of arguments from mrb_state.
  *
  * Correctly handles *splat arguments.
@@ -1621,8 +1655,8 @@ MRB_API mrb_bool mrb_obj_eq(mrb_state *mrb, mrb_value a, mrb_value b);
 MRB_API mrb_bool mrb_obj_equal(mrb_state *mrb, mrb_value a, mrb_value b);
 MRB_API mrb_bool mrb_equal(mrb_state *mrb, mrb_value obj1, mrb_value obj2);
 #ifndef MRB_NO_FLOAT
+MRB_API mrb_float mrb_as_float(mrb_state *mrb, mrb_value val);
 MRB_API mrb_value mrb_ensure_float_type(mrb_state *mrb, mrb_value val);
-#define mrb_as_float(mrb, x) mrb_float(mrb_ensure_float_type(mrb, x))
 /* obsolete: use mrb_ensure_float_type() instead */
 #define mrb_to_float(mrb, val) mrb_ensure_float_type(mrb, val)
 #endif

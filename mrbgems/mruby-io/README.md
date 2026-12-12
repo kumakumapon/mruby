@@ -75,12 +75,13 @@ Add the line below to your build configuration.
 | IO#putc                    |          |          |
 | IO#puts                    | o        |          |
 | IO#read                    | o        |          |
-| IO#read_nonblock           |          |          |
+| IO#read_nonblock           | o        |          |
 | IO#readbyte                | o        |          |
 | IO#readchar                | o        |          |
 | IO#readline                | o        |          |
 | IO#readlines               | o        |          |
-| IO#readpartial             |          |          |
+| IO#readpartial             | o        |          |
+| IO#ready?                  | o        | io/wait  |
 | IO#reopen                  |          |          |
 | IO#rewind                  |          |          |
 | IO#seek                    | o        |          |
@@ -91,11 +92,15 @@ Add the line below to your build configuration.
 | IO#sysread                 | o        |          |
 | IO#sysseek                 | o        |          |
 | IO#syswrite                | o        |          |
-| IO#to_io                   |          |          |
+| IO#to_io                   | o        |          |
 | IO#ungetbyte               | o        |          |
 | IO#ungetc                  | o        |          |
+| IO#wait_readable           | o        | io/wait  |
+| IO#wait_writable           | o        | io/wait  |
 | IO#write                   | o        |          |
-| IO#write_nonblock          |          |          |
+| IO#write_nonblock          | o        |          |
+
+`IO.copy_stream` is in the `mruby-io-copy-stream` gem.
 
 ### File
 
@@ -106,6 +111,7 @@ Add the line below to your build configuration.
 | File.absolute_path          |          |          |
 | File.atime                  | o        |          |
 | File.basename               | o        |          |
+| File.birthtime              | o        |          |
 | File.blockdev?              |          | FileTest |
 | File.chardev?               |          | FileTest |
 | File.chmod                  | o        |          |
@@ -159,6 +165,7 @@ Add the line below to your build configuration.
 | File.writable_real?         |          | FileTest |
 | File.zero?                  | o        | FileTest |
 | File#atime                  | o        |          |
+| File#birthtime              | o        |          |
 | File#chmod                  |          |          |
 | File#chown                  |          |          |
 | File#ctime                  | o        |          |

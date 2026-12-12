@@ -406,3 +406,53 @@ assert('a -r library that loads still runs the program') do
   File.write(lib.path, "def libfn; 42; end\n")
   assert_mruby("42\n", "", true, ["-r", lib.path, "-e", "puts libfn"])
 end
+
+assert('a C call keeps its receiver while it falls to method_missing') do
+  # The sort block's answer is held by nothing but the call that asks it
+  # `> 0`; the call allocated for method_missing before it put the receiver
+  # on the stack, and the GC freed it there. A fresh process keeps the heap
+  # in the state that shows it.
+  script = Tempfile.new(['sortmm', '.rb'])
+  File.write(script.path, <<~'RUBY')
+    cmp = Class.new do
+      def initialize(v) = @v = v
+      def method_missing(m, *a)
+        Array.new(50) { "pad" * 4 }
+        m == :> ? @v > 0 : @v < 0
+      end
+      def respond_to_missing?(*) = true
+    end
+    a = (1..300).map { |i| (i * 7919) % 1000 }
+    5.times { raise "misordered" unless a.sort == a.sort { |x, y| cmp.new(x <=> y) } }
+    puts "ok"
+  RUBY
+  assert_mruby("ok\n", "", true, [script.path])
+end
+
+assert('the loader refuses instructions that reach outside their irep') do
+  # The compiler never writes such bytes, so the loader checks each
+  # instruction against its irep: a register past nregs, an opcode the VM
+  # does not have, a send whose arguments run past the frame.
+  script, bin = Tempfile.new('test.rb'), Tempfile.new('test.mrb')
+  File.write script.path, "a = 1\np a\n"
+  assert_run('mrbc', '--remove-lv', '-o', bin.path, script.path)
+  image = File.binread(bin.path)
+  o, s = Open3.capture2e(*(cmd_list(MRUBY_BIN) + ['-b', bin.path]))
+  assert_true s.success?, o
+  assert_equal "1\n", o
+
+  # LOADI_1 R1; MOVE R3 R1; SSEND R2 :p n=1
+  code = image.index("\x07\x01\x01\x03\x01\x2f\x02\x00\x01".b)
+  assert_not_nil code, "compiler output changed"
+  forge = lambda do |off, byte|
+    forged = image.dup
+    forged.setbyte(code + off, byte)
+    File.binwrite(bin.path, forged)
+    o, s = Open3.capture2e(*(cmd_list(MRUBY_BIN) + ['-b', bin.path]))
+    assert_false s.success?, o
+    assert_include o, "irep load error"
+  end
+  forge.(1, 200)    # LOADI_1 R200
+  forge.(0, 0xff)   # no such opcode
+  forge.(8, 14)     # SSEND with 14 arguments in a frame of 5 registers
+end

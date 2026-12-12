@@ -8,10 +8,12 @@ fo
 hel
 ist
 nd
+numer
 quitt
 remore
 requireds
 runn
 sting
 strin
+ue
 wronly

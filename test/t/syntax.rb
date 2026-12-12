@@ -7,6 +7,15 @@ assert('__LINE__') do
   assert_equal 7, __LINE__
 end
 
+assert('__ENCODING__ in void context') do
+  # the value was pushed all the same, so the operands after it were read
+  # one register off: a splat took an Integer or a String for its Array
+  assert_equal "1", (__ENCODING__; 1).to_s(*[])
+  assert_equal "12345", (__ENCODING__; "12345").to_s(*[])
+  assert_equal [1, 2], [(__ENCODING__; 1), *[2]]
+  assert_kind_of String, __ENCODING__
+end
+
 assert('super', '11.3.4') do
   assert_raise NoMethodError do
     super
@@ -115,6 +124,19 @@ assert('super forwards the keyword arguments at their current values') do
   assert_equal [1, {c: 2}], fwd.new.rest(a: 1, c: 2)
   anon = Class.new(base) { def rest(*, **, &); super; end }
   assert_equal [1, {c: 2}], anon.new.rest(a: 1, c: 2)
+end
+
+assert('super in a block in a define_method body made by another method') do
+  # the body closed over the defining method's env; a block in it must take
+  # the name of the method being run, not that of the one that defined it
+  base = Class.new { def foo; :base; end }
+  sub = Class.new(base) do
+    def self.make(name)
+      define_method(name) { [1].map { super() }.first }
+    end
+    make(:foo)
+  end
+  assert_equal :base, sub.new.foo
 end
 
 assert('super forwards from a scope that has closed') do
@@ -1324,6 +1346,55 @@ assert('at-least-once loop') do
     count += 10
   end while count < 5
   assert_equal 12, count  # 1, then 2+10=12
+end
+
+# in methods, where a break with no loop to leave raises
+def at_least_once_break_test(x)
+  begin
+    break if x
+    x = 1
+  end until true
+  x
+end
+
+def at_least_once_ended_test
+  r = []
+  a = []
+  begin
+    a << 1
+    break if true
+    a << 2
+  end while false
+  r << a
+
+  a = []
+  begin
+    a << 1
+    next
+    a << 2
+  end until true
+  r << a
+
+  count = 0
+  begin
+    count += 1
+    redo if count < 3
+  end while false
+  r << count
+
+  r << (begin; 1; end while false)
+  r << (begin; break 5 if true; end until true)
+  r
+end
+
+assert('at-least-once loop whose condition ends it') do
+  # break, next and redo work when the condition is known to end the loop,
+  # and its value is nil, as any loop's
+  assert_equal [[1], [1], 3, nil, 5], at_least_once_ended_test
+  assert_equal 1, at_least_once_break_test(nil)
+  assert_equal 2, at_least_once_break_test(2)
+  # next leaves the loop, not the block
+  assert_equal [1, 2], [1, 2].map { |i| begin; next i * 10; end while false; i }
 end
 
 assert('pattern matching - basic case/in') do
@@ -2607,9 +2678,48 @@ assert('defined? on a call carrying a block') do
   assert_nil defined?(no_such_method_at_all(&:to_s))
 end
 
-# NOTE: `&nil` block-forbidding parameters live in syntax_block_forbid.rb,
-# which the build excludes when compiling with mruby-compiler-prism (the
-# Prism parser does not accept `&nil` yet).
+assert('&nil in formal parameters') do
+  def m(&nil); end
+  m
+  m(&nil)
+  assert_raise(ArgumentError) { m {} }
+
+  def m2(a, b, &nil); end
+  m2(1, 2)
+  assert_raise(ArgumentError) { m2(1, 2) {} }
+
+  def m3(a, b=1, *c, &nil); end
+  m3(1)
+  assert_raise(ArgumentError) { m3(1) {} }
+
+  def m4(a:, &nil); end
+  m4(a: 1)
+  assert_raise(ArgumentError) { m4(a: 1) {} }
+
+  f = ->(&nil) { :ok }
+  assert_equal :ok, f.call
+  assert_raise(ArgumentError) { f.call {} }
+end
+
+assert('**nil in formal parameters') do
+  def nokey(x, **nil) = x
+  assert_equal 1, nokey(1)
+  # a Hash is a positional argument, and no keywords is none
+  assert_equal({z: 2}, nokey({z: 2}))
+  h = {}
+  assert_equal 1, nokey(1, **h)
+  e = assert_raise(ArgumentError) { nokey(1, z: 2) }
+  assert_equal "no keywords accepted", e.message
+
+  f = Proc.new { |x, **nil| x }
+  assert_equal 1, f.call(1)
+  assert_raise(ArgumentError) { f.call(1, z: 2) }
+
+  def nokey2(**nil, &nil); end
+  nokey2
+  assert_raise(ArgumentError) { nokey2(z: 2) }
+  assert_raise(ArgumentError) { nokey2 {} }
+end
 
 assert('brace-less variable interpolation') do
   # `"#@iv"` is the short form of `"#{@iv}"`. It reaches the codegen as an

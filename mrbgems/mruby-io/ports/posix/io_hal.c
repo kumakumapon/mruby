@@ -13,6 +13,8 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
+#include <stdint.h>
 #include <sys/wait.h>
 #include <sys/file.h>
 #include <sys/param.h>
@@ -21,8 +23,19 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/syscall.h>
+/* struct statx and STATX_BTIME, for the creation time; the call goes
+   through syscall(2) so that no glibc version is assumed */
+# include <linux/stat.h>
+# if defined(SYS_statx) && defined(STATX_BTIME)
+#  define MRB_IO_STATX_BIRTHTIME
+/* <fcntl.h> has this only under _GNU_SOURCE; the kernel's value is fixed */
+#  ifndef AT_EMPTY_PATH
+#   define AT_EMPTY_PATH 0x1000
+#  endif
+# endif
 #endif
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pwd.h>
@@ -225,6 +238,44 @@ mrb_hal_io_lstat(mrb_state *mrb, const char *path, mrb_io_stat *st)
   convert_stat(&s, st);
   return 0;
 }
+
+#ifdef MRB_HAL_IO_HAS_BIRTHTIME
+int
+mrb_hal_io_birthtime(mrb_state *mrb, const char *path, int fd, mrb_int *t)
+{
+  (void)mrb;
+#ifdef MRB_IO_STATX_BIRTHTIME
+  /* stat(2) does not carry the creation time on Linux; statx(2) does, with
+     STATX_BTIME in stx_mask saying whether this file has one */
+  struct statx stx;
+  int ret = path ? syscall(SYS_statx, AT_FDCWD, path, 0, STATX_BTIME, &stx)
+                 : syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_BTIME, &stx);
+
+  if (ret == 0) {
+    if (!(stx.stx_mask & STATX_BTIME)) return 1;
+    *t = (mrb_int)stx.stx_btime.tv_sec;
+    return 0;
+  }
+  /* a kernel without statx (before 4.11) or a sandbox that refuses it:
+     the time is unknown, but a missing file is still reported as such */
+  if (errno != ENOSYS && errno != EPERM) return -1;
+#endif
+  {
+    struct stat s;
+
+    if ((path ? stat(path, &s) : fstat(fd, &s)) == -1) return -1;
+#if defined(__APPLE__)
+    *t = (mrb_int)s.st_birthtimespec.tv_sec;
+    return 0;
+#elif defined(__FreeBSD__) || defined(__NetBSD__)
+    *t = (mrb_int)s.st_birthtim.tv_sec;
+    return 0;
+#else
+    return 1;
+#endif
+  }
+}
+#endif /* MRB_HAL_IO_HAS_BIRTHTIME */
 
 int
 mrb_hal_io_chmod(mrb_state *mrb, const char *path, mrb_int mode)
@@ -660,6 +711,30 @@ mrb_hal_io_spawn_process(mrb_state *mrb, const char *cmd,
 }
 
 int
+mrb_hal_io_fork_process(mrb_state *mrb, int stdin_fd, int stdout_fd, int *pid)
+{
+  pid_t child_pid;
+  (void)mrb;
+
+  /* what stdio holds would otherwise be written by both processes */
+  fflush(NULL);
+  child_pid = fork();
+  if (child_pid == -1) return -1;
+  if (child_pid == 0) {
+    if (stdin_fd != -1 && stdin_fd != STDIN_FILENO) {
+      dup2(stdin_fd, STDIN_FILENO);
+      close(stdin_fd);
+    }
+    if (stdout_fd != -1 && stdout_fd != STDOUT_FILENO) {
+      dup2(stdout_fd, STDOUT_FILENO);
+      close(stdout_fd);
+    }
+  }
+  *pid = (int)child_pid;
+  return 0;
+}
+
+int
 mrb_hal_io_waitpid(mrb_state *mrb, int pid, int *status, int options)
 {
   pid_t result;
@@ -739,6 +814,21 @@ mrb_hal_io_fdset_isset(mrb_state *mrb, int fd, mrb_io_fdset *fdset)
   return 0;
 }
 
+/* now in microseconds, from a clock that does not jump */
+static int64_t
+monotonic_us(void)
+{
+#if defined(CLOCK_MONOTONIC)
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+  }
+#endif
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  return (int64_t)tv.tv_sec * 1000000 + tv.tv_usec;
+}
+
 int
 mrb_hal_io_select(mrb_state *mrb, int nfds,
                    mrb_io_fdset *readfds,
@@ -753,13 +843,42 @@ mrb_hal_io_select(mrb_state *mrb, int nfds,
   struct timeval tv_storage;
   (void)mrb;
 
-  if (timeout) {
+  if (timeout == NULL) {
+    return select(nfds, r, w, e, tv);
+  }
+  if (timeout->tv_sec < 0 || timeout->tv_usec < 0) {
+    /* select refuses it (EINVAL), as it always did */
     tv_storage.tv_sec = (time_t)timeout->tv_sec;
     tv_storage.tv_usec = (suseconds_t)timeout->tv_usec;
-    tv = &tv_storage;
+    return select(nfds, r, w, e, &tv_storage);
   }
 
-  return select(nfds, r, w, e, tv);
+  /* A signal cuts select short with EINTR, and the sets are then undefined:
+     the wait is taken up again for what is left of its time, from the sets
+     as they were asked for, so a caller never gets an early answer because
+     of a signal. */
+  fd_set r0, w0, e0;
+  if (r) r0 = *r;
+  if (w) w0 = *w;
+  if (e) e0 = *e;
+  int64_t start = monotonic_us();
+  int64_t span = INT64_MAX - start;   /* the furthest deadline there is */
+  if ((int64_t)timeout->tv_sec <= (span - (int64_t)timeout->tv_usec) / 1000000) {
+    span = (int64_t)timeout->tv_sec * 1000000 + (int64_t)timeout->tv_usec;
+  }
+  int64_t deadline = start + span;
+  for (;;) {
+    int64_t left = deadline - monotonic_us();
+    if (left < 0) left = 0;
+    tv_storage.tv_sec = (time_t)(left / 1000000);
+    tv_storage.tv_usec = (suseconds_t)(left % 1000000);
+    tv = &tv_storage;
+    int n = select(nfds, r, w, e, tv);
+    if (n != -1 || errno != EINTR) return n;
+    if (r) *r = r0;
+    if (w) *w = w0;
+    if (e) *e = e0;
+  }
 }
 
 /*

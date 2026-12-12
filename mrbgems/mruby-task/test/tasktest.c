@@ -196,6 +196,25 @@ tasktest_proc_set_stack(mrb_state *mrb, mrb_value self)
   return mrb_ary_new_from_values(mrb, 2, r);
 }
 
+/* Run a finished task again with another body, the way picoruby-sandbox
+   runs each irb line on one task: suspend it (as Sandbox#suspend does after
+   each run; resume only wakes a suspended task), reset the context, set the
+   proc, resume. The caller runs the scheduler for the result. */
+static mrb_value
+tasktest_rerun(mrb_state *mrb, mrb_value self)
+{
+  mrb_value task, blk;
+  mrb_get_args(mrb, "o&", &task, &blk);
+  if (mrb_nil_p(blk)) {
+    mrb_raise(mrb, E_ARGUMENT_ERROR, "block required");
+  }
+  mrb_suspend_task(mrb, task);
+  mrb_task_reset_context(mrb, task);
+  mrb_task_proc_set(mrb, task, mrb_proc_ptr(blk));
+  mrb_resume_task(mrb, task);
+  return mrb_nil_value();
+}
+
 struct extend_probe {
   struct mrb_context *c;
   mrb_int room;
@@ -401,6 +420,35 @@ tasktest_trace_log(mrb_state *mrb, mrb_value self)
 }
 #endif
 
+/* The body of the C function proc below: suspend the task it is handed, the
+   way a blocking call parks the running one. */
+static mrb_value
+tasktest_suspend_body(mrb_state *mrb, mrb_value self)
+{
+  mrb_value task;
+  mrb_get_args(mrb, "o", &task);
+  mrb_suspend_task(mrb, task);
+  return mrb_nil_value();
+}
+
+/* A proc that is a C function, which a Ruby program has no way to make.
+   Proc#call and yield run it without a method call of their own in between. */
+static mrb_value
+tasktest_suspending_proc(mrb_state *mrb, mrb_value self)
+{
+  return mrb_obj_value(mrb_proc_new_cfunc(mrb, tasktest_suspend_body));
+}
+
+#ifdef MRB_USE_REDUCTION
+/* The reductions in a slice. That this method is there at all tells the tests
+   that a slice ends on a count and no longer on the clock. */
+static mrb_value
+tasktest_reduction_budget(mrb_state *mrb, mrb_value self)
+{
+  return mrb_fixnum_value(MRB_REDUCTION_BUDGET);
+}
+#endif
+
 void
 mrb_mruby_task_gem_test(mrb_state* mrb)
 {
@@ -417,8 +465,13 @@ mrb_mruby_task_gem_test(mrb_state* mrb)
   mrb_define_module_function(mrb, tasktest, "run_sync", tasktest_run_sync, MRB_ARGS_BLOCK());
   mrb_define_module_function(mrb, tasktest, "set_svar", tasktest_set_svar, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, tasktest, "proc_set_stack", tasktest_proc_set_stack, MRB_ARGS_REQ(2));
+  mrb_define_module_function(mrb, tasktest, "rerun", tasktest_rerun, MRB_ARGS_REQ(1) | MRB_ARGS_BLOCK());
   mrb_define_module_function(mrb, tasktest, "extend_past_stend", tasktest_extend_past_stend, MRB_ARGS_REQ(3));
   mrb_define_module_function(mrb, tasktest, "proc_set_deep", tasktest_proc_set_deep, MRB_ARGS_REQ(2));
+  mrb_define_module_function(mrb, tasktest, "suspending_proc", tasktest_suspending_proc, MRB_ARGS_NONE());
+#ifdef MRB_USE_REDUCTION
+  mrb_define_module_function(mrb, tasktest, "reduction_budget", tasktest_reduction_budget, MRB_ARGS_NONE());
+#endif
 #ifdef MRB_USE_TASK_TRACE
   mrb_define_module_function(mrb, tasktest, "trace_start", tasktest_trace_start, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, tasktest, "trace_stop", tasktest_trace_stop, MRB_ARGS_NONE());

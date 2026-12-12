@@ -934,13 +934,19 @@ mrb_f_defined_const_path(mrb_state *mrb, mrb_value self)
   else {
     outer = start;
   }
-  for (; i < len; i++) {
+  /* An autoload runs Ruby, which can reach `path` through ObjectSpace and
+     shrink it, so its length is read afresh each turn; it can also drop
+     the constant that named `outer`, which is then held here alone. */
+  int ai = mrb_gc_arena_save(mrb);
+  for (; i < RARRAY_LEN(path); i++) {
+    mrb_gc_arena_restore(mrb, ai);
+    mrb_gc_protect(mrb, outer);
     enum mrb_vtype t = mrb_type(outer);
     if (t != MRB_TT_CLASS && t != MRB_TT_MODULE && t != MRB_TT_SCLASS) {
       return mrb_nil_value();
     }
     if (!mrb_symbol_p(RARRAY_PTR(path)[i])) return mrb_nil_value();
-    outer = mrb_const_get_noraise(mrb, mrb_class_ptr(outer), mrb_symbol(RARRAY_PTR(path)[i]), i < len - 1);
+    outer = mrb_const_get_noraise(mrb, mrb_class_ptr(outer), mrb_symbol(RARRAY_PTR(path)[i]), i < RARRAY_LEN(path) - 1);
     if (mrb_undef_p(outer)) return mrb_nil_value();
   }
   return mrb_str_new_lit_frozen(mrb, "constant");
@@ -1000,7 +1006,9 @@ obj_pat_values(mrb_state *mrb, mrb_value self)
   return mrb_nil_value();       /* not reached */
 }
 
-static const mrb_mt_entry kernel_rom_entries[] = {
+/* The helpers `defined?` compiles to, sent to self: on BasicObject, so that
+   an object that is no Object has them too. */
+static const mrb_mt_entry defined_rom_entries[] = {
   MRB_MT_ENTRY(mrb_f_defined_const_path, MRB_SYM_Q(__defined_const_path), MRB_ARGS_REQ(2) | MRB_MT_PRIVATE),
   MRB_MT_ENTRY(mrb_f_defined_method, MRB_SYM_Q(__defined_method), MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
   MRB_MT_ENTRY(mrb_f_defined_method_on, MRB_SYM_Q(__defined_method_on), MRB_ARGS_REQ(2) | MRB_MT_PRIVATE),
@@ -1010,6 +1018,9 @@ static const mrb_mt_entry kernel_rom_entries[] = {
   MRB_MT_ENTRY(mrb_f_defined_gvar,   MRB_SYM_Q(__defined_gvar),   MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
   MRB_MT_ENTRY(mrb_f_defined_cvar,   MRB_SYM_Q(__defined_cvar),   MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
   MRB_MT_ENTRY(mrb_f_defined_super,  MRB_SYM_Q(__defined_super),  MRB_ARGS_NONE() | MRB_MT_PRIVATE),
+};
+
+static const mrb_mt_entry kernel_rom_entries[] = {
   MRB_MT_ENTRY(mrb_eqq_m,                        MRB_OPSYM(eqq),        MRB_ARGS_REQ(1)),  /* 15.3.1.3.2  */
   MRB_MT_ENTRY(mrb_obj_not_match,                MRB_OPSYM(nmatch),      MRB_ARGS_REQ(1)),  /* 11.4.4 c) */
   MRB_MT_ENTRY(mrb_cmp_m,                        MRB_OPSYM(cmp),         MRB_ARGS_REQ(1)),
@@ -1066,6 +1077,7 @@ mrb_init_kernel(mrb_state *mrb)
 
   mrb->kernel_module = krn = mrb_define_module_id(mrb, MRB_SYM(Kernel));                                                    /* 15.3.1 */
 
+  MRB_MT_INIT_ROM(mrb, mrb_class_get_id(mrb, MRB_SYM(BasicObject)), defined_rom_entries);
   MRB_MT_INIT_ROM(mrb, krn, kernel_rom_entries);
   MRB_MT_INIT_ROM(mrb, mrb_singleton_class_ptr(mrb, mrb_obj_value(krn)),
                   kernel_module_function_entries);

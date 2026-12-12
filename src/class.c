@@ -2880,6 +2880,76 @@ mrb_mod_private_class_method(mrb_state *mrb, mrb_value mod)
   return mod_class_method_visibility(mrb, mod, MRB_METHOD_PRIVATE_FL);
 }
 
+/* marks each named constant of mod, which has to be mod's own */
+static mrb_value
+mod_const_mark(mrb_state *mrb, mrb_value mod, int flag, mrb_bool on)
+{
+  mrb_int argc;
+  mrb_value *argv;
+  struct RClass *c = mrb_class_ptr(mod);
+
+  mrb_check_frozen(mrb, c);
+  mrb_get_args(mrb, "*", &argv, &argc);
+  for (mrb_int i = 0; i < argc; i++) {
+    mrb_sym id = mrb_obj_to_sym(mrb, argv[i]);
+    mrb_int len;
+    const char *name = mrb_sym_name_len(mrb, id, &len);
+    /* constants share the table with instance variables */
+    if (!mrb_const_name_p(mrb, name, len) || !mrb_const_lookup_at(mrb, c, id, NULL, FALSE)) {
+      mrb_name_error(mrb, id, "constant %C::%n not defined", c, id);
+    }
+    mrb_const_flags_set(mrb, c, id, flag, on);
+  }
+  return mod;
+}
+
+/*
+ * call-seq:
+ *   mod.private_constant(name, ...)  -> mod
+ *
+ * Makes the named constants of mod private: a constant path,
+ * `mod::NAME`, no longer reaches them, nor does `mod.constants` list
+ * them, while code inside mod reads them as before.
+ *
+ *   class Foo
+ *     X = 1
+ *     private_constant :X
+ *     def self.x = X
+ *   end
+ *   Foo.x   #=> 1
+ *   Foo::X  #=> NameError: private constant Foo::X referenced
+ */
+static mrb_value
+mrb_mod_private_constant(mrb_state *mrb, mrb_value mod)
+{
+  return mod_const_mark(mrb, mod, MRB_CONST_PRIVATE, TRUE);
+}
+
+/*
+ * call-seq:
+ *   mod.public_constant(name, ...)  -> mod
+ *
+ * Makes the named constants of mod public again.
+ */
+static mrb_value
+mrb_mod_public_constant(mrb_state *mrb, mrb_value mod)
+{
+  return mod_const_mark(mrb, mod, MRB_CONST_PRIVATE, FALSE);
+}
+
+/*
+ * call-seq:
+ *   mod.deprecate_constant(name, ...)  -> mod
+ *
+ * Marks the named constants of mod deprecated: reading one warns, when
+ * `Warning[:deprecated]` is true (mruby-warning).
+ */
+static mrb_value
+mrb_mod_deprecate_constant(mrb_state *mrb, mrb_value mod)
+{
+  return mod_const_mark(mrb, mod, MRB_CONST_DEPRECATED, TRUE);
+}
+
 static mrb_value
 top_public(mrb_state *mrb, mrb_value self)
 {
@@ -3146,7 +3216,11 @@ mrb_mc_clear_by_class(mrb_state *mrb, struct RClass *c)
   struct mrb_cache_entry *mc = mrb->cache;
 
   for (int i=0; i<MRB_METHOD_CACHE_SIZE; mc++,i++) {
-    if (mc->c == c || mc->c0 == c) mc->c = NULL;
+    if (mc->c == c || mc->c0 == c) {
+      /* the whole entry: its method may be freed once the class is */
+      static const struct mrb_cache_entry ce_zero = {0};
+      *mc = ce_zero;
+    }
   }
 }
 
@@ -3156,7 +3230,10 @@ mc_clear_by_id(mrb_state *mrb, mrb_sym id)
   struct mrb_cache_entry *mc = mrb->cache;
 
   for (int i=0; i<MRB_METHOD_CACHE_SIZE; mc++,i++) {
-    if (mc->mid == id) mc->c = NULL;
+    if (mc->mid == id) {
+      static const struct mrb_cache_entry ce_zero = {0};
+      *mc = ce_zero;
+    }
   }
 }
 #endif // MRB_NO_METHOD_CACHE
@@ -3493,6 +3570,12 @@ mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym
 {
   mrb_method_t m;
 #ifndef MRB_NO_METHOD_CACHE
+  /* A cleared entry has a NULL class, so a search from none (`super` in a
+     BasicObject method) would find one, and the method it held. */
+  if (c == NULL) {
+    MRB_METHOD_FROM_PROC(m, NULL);
+    return m;
+  }
   struct RClass *oc = c;
   int h = mrb_int_hash_func(mrb, ((intptr_t)oc >> 4) ^ mid) & (MRB_METHOD_CACHE_SIZE/2-1);
   struct mrb_cache_entry *mc = &mrb->cache[h * 2];
@@ -3522,8 +3605,8 @@ mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym
         m = create_method_value(mrb, flags, ptr);
 #ifndef MRB_NO_METHOD_CACHE
         mc--;  /* back to way 0 */
-        if (mc->c != NULL && mc[1].c == NULL)
-          mc++;  /* way 1 is empty, use it */
+        if (mc->c != NULL)
+          mc[1] = mc[0];  /* demote way 0, evicting the older way 1 */
         mc->c = oc;
         mc->c0 = c;
         mc->mid = mid;
@@ -3799,6 +3882,11 @@ mrb_instance_alloc(mrb_state *mrb, mrb_value cv)
   }
 
   struct RObject *o = (struct RObject*)mrb_obj_alloc(mrb, ttype, c);
+  if (ttype == MRB_TT_STRING) {
+    /* an empty embedded string, so the pointer of an instance that
+       initialize never filled is the embedded buffer, not NULL */
+    RSTR_SET_TYPE((struct RString*)o, EMBED);
+  }
   return mrb_obj_value(o);
 }
 
@@ -4681,7 +4769,9 @@ const_get_sym(mrb_state *mrb, mrb_value mod, mrb_sym id, mrb_bool inherit, mrb_b
   return mrb_funcall_argv(mrb, mod, MRB_SYM(const_missing), 1, &name);
 }
 
-static mrb_value
+/* Module#const_defined?; mruby-metaprog's const_source_location shares the
+   lookup, so a module that redefines const_defined? cannot change it */
+mrb_value
 mrb_mod_const_defined(mrb_state *mrb, mrb_value mod)
 {
   mrb_value path;
@@ -4694,8 +4784,9 @@ mrb_mod_const_defined(mrb_state *mrb, mrb_value mod)
 
   /* class path string: "A::B::C", or "::A::B" from Object */
   mrb_ensure_string_type(mrb, path);
-  /* const_missing can change the string under ptr: walk a copy */
-  path = mrb_str_dup(mrb, path);
+  /* const_missing and autoload run Ruby, which can change the string under
+     ptr, and reach a copy through ObjectSpace: walk a frozen copy */
+  path = mrb_str_dup_frozen(mrb, path);
 
   char *ptr = RSTRING_PTR(path);
   mrb_int len = RSTRING_LEN(path);
@@ -4739,18 +4830,24 @@ mrb_mod_const_get(mrb_state *mrb, mrb_value mod)
 
   /* const get with class path string */
   mrb_ensure_string_type(mrb, path);
-  /* const_missing can change the string under ptr: walk a copy */
-  path = mrb_str_dup(mrb, path);
+  /* const_missing and autoload run Ruby, which can change the string under
+     ptr, and reach a copy through ObjectSpace: walk a frozen copy */
+  path = mrb_str_dup_frozen(mrb, path);
 
   char *ptr = RSTRING_PTR(path);
   mrb_int len = RSTRING_LEN(path);
   mrb_int off = 0;
 
+  /* each step's module is held here alone once a hook drops the constant
+     that named it: kept on the arena while the next step runs Ruby */
+  int ai = mrb_gc_arena_save(mrb);
   while (off < len) {
     mrb_int end = mrb_str_index_lit(mrb, path, "::", off);
     if (end == -1) end = len;
     mrb_sym id = mrb_intern(mrb, ptr+off, end-off);
     mod = const_get_sym(mrb, mod, id, inherit, off == 0);
+    mrb_gc_arena_restore(mrb, ai);
+    mrb_gc_protect(mrb, mod);
     if (end == len)
       off = end;
     else {
@@ -4791,6 +4888,8 @@ mrb_mod_remove_const(mrb_state *mrb, mrb_value mod)
   if (mrb_undef_p(val)) {
     mrb_name_error(mrb, id, "constant %n not defined", id);
   }
+  /* a constant set again under the name starts with no marks */
+  mrb_const_flags_set(mrb, mrb_class_ptr(mod), id, MRB_CONST_PRIVATE|MRB_CONST_DEPRECATED, FALSE);
   /* a pending autoload goes with nothing to show for it */
   if (mrb_autoload_p(val)) return mrb_nil_value();
   return val;
@@ -5123,6 +5222,7 @@ mrb_singleton_class_clone(mrb_state *mrb, mrb_value obj)
     clone->super = klass->super;
     if (klass->iv) {
       mrb_iv_copy(mrb, mrb_obj_value(clone), mrb_obj_value(klass));
+      mrb_const_flags_copy(mrb, clone, klass);
       mrb_obj_iv_set(mrb, (struct RObject*)clone, MRB_SYM(__attached__), obj);
     }
     if (klass->mt) {
@@ -5184,6 +5284,7 @@ init_copy(mrb_state *mrb, mrb_value dest, mrb_value obj)
     case MRB_TT_MODULE:
       copy_class(mrb, dest, obj);
       mrb_iv_copy(mrb, dest, obj);
+      mrb_const_flags_copy(mrb, mrb_class_ptr(dest), mrb_class_ptr(obj));
       mrb_iv_remove(mrb, dest, MRB_SYM(__classname__));
       break;
     case MRB_TT_OBJECT:
@@ -5534,6 +5635,7 @@ static const mrb_mt_entry mod_rom_entries[] = {
   MRB_MT_ENTRY(mrb_mod_const_missing,   MRB_SYM(const_missing),    MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(mrb_mod_const_set,       MRB_SYM(const_set),        MRB_ARGS_REQ(2)),                   /* 15.2.2.4.23 */
   MRB_MT_ENTRY(mod_define_method,       MRB_SYM(define_method),    MRB_ARGS_ARG(1,1)),
+  MRB_MT_ENTRY(mrb_mod_deprecate_constant, MRB_SYM(deprecate_constant), MRB_ARGS_ANY()),
   MRB_MT_ENTRY(mrb_mod_dup,             MRB_SYM(dup),              MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_do_nothing,          MRB_SYM(extended),         MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),  /* 15.2.2.4.26 */
   MRB_MT_ENTRY(mrb_mod_extend_object,   MRB_SYM(extend_object),    MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
@@ -5554,9 +5656,11 @@ static const mrb_mt_entry mod_rom_entries[] = {
   MRB_MT_ENTRY(mrb_do_nothing,          MRB_SYM(prepended),        MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
   MRB_MT_ENTRY(mrb_mod_private,         MRB_SYM(private),          MRB_ARGS_ANY() | MRB_MT_PRIVATE),   /* 15.2.2.4.36 */
   MRB_MT_ENTRY(mrb_mod_private_class_method, MRB_SYM(private_class_method), MRB_ARGS_ANY()),
+  MRB_MT_ENTRY(mrb_mod_private_constant, MRB_SYM(private_constant), MRB_ARGS_ANY()),
   MRB_MT_ENTRY(mrb_mod_protected,       MRB_SYM(protected),        MRB_ARGS_ANY() | MRB_MT_PRIVATE),   /* 15.2.2.4.37 */
   MRB_MT_ENTRY(mrb_mod_public,          MRB_SYM(public),           MRB_ARGS_ANY() | MRB_MT_PRIVATE),   /* 15.2.2.4.38 */
   MRB_MT_ENTRY(mrb_mod_public_class_method, MRB_SYM(public_class_method), MRB_ARGS_ANY()),
+  MRB_MT_ENTRY(mrb_mod_public_constant, MRB_SYM(public_constant), MRB_ARGS_ANY()),
   MRB_MT_ENTRY(mrb_mod_remove_const,    MRB_SYM(remove_const),     MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),  /* 15.2.2.4.40 */
   MRB_MT_ENTRY(mrb_mod_to_s,            MRB_SYM(to_s),             MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_mod_undef,           MRB_SYM(undef_method),     MRB_ARGS_ANY()),                    /* 15.2.2.4.41 */

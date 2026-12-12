@@ -621,6 +621,23 @@ assert('IO#sysread into a shared buffer') do
   end
 end
 
+assert('IO#sysread, IO#pread leave a buffer alone where the stream cannot be read') do
+  # The buffer is grown to the length asked for before the read, and growing
+  # a string does not clear the bytes it adds: they are whatever the heap
+  # left there. Where the stream cannot be read nothing writes over them, so
+  # the buffer has to be left as it was.
+  fd = IO.sysopen $mrbtest_io_rfname
+  io = IO.new(fd)
+  io.close
+  buf = "ab"
+  assert_raise(IOError) { io.sysread(64, buf) }
+  assert_equal "ab", buf
+  if MRubyIOTestUtil::MRB_USE_IO_PREAD_PWRITE
+    assert_raise(IOError) { io.pread(64, 0, buf) }
+    assert_equal "ab", buf
+  end
+end
+
 assert('IO.sysopen, IO#syswrite') do
   fd = IO.sysopen $mrbtest_io_wfname, "w"
   io = IO.new(fd, "w")
@@ -953,6 +970,33 @@ assert('IO.popen with err option') do
   end
 end
 
+assert('IO.popen("-")') do
+  # The command was spawned as a shell command line instead of forking, so
+  # the child never ran and a read waited for a writer that was the parent.
+  begin
+    out = IO.popen("-", "r+") do |io|
+      if io
+        io.write "ping\n"
+        io.close_write
+        io.read
+      else
+        $stdout.write "got #{$stdin.gets}"
+      end
+    end
+    assert_equal "got ping\n", out
+    if Object.const_defined? :Process
+      assert_true $?.success?
+    end
+  rescue NotImplementedError => e
+    skip e.message
+  end
+end
+
+assert('Kernel#` with "-"') do
+  skip "no popen" unless IO.respond_to?(:_popen)
+  assert_raise(IOError) { Kernel.`("-") }
+end
+
 assert('IO#write to a duplex stream after a buffered read') do
   # The read caught more than the line it handed out, and what stayed behind
   # says nothing about where the write end stands.
@@ -1281,6 +1325,60 @@ assert('IO.write, IO.binread and IO.binwrite') do
   File.open($mrbtest_io_wfname, "w") {}  # other tests expect it empty
 end
 
+assert('IO.write and IO.binwrite take perm:') do
+  path = "#{$mrbtest_io_wfname}.write-perm"
+  bin = "#{$mrbtest_io_wfname}.binwrite-perm"
+  probe = "#{$mrbtest_io_wfname}.write-perm-probe"
+  begin
+    # where the caller writes whatever the bits say (root), a read-only
+    # file tells nothing
+    File.open(probe, 'w') {}
+    File.chmod(0400, probe)
+    enforced = begin
+      File.open(probe, 'w') {}
+      false
+    rescue Errno::EACCES
+      true
+    end
+
+    assert_equal 1, IO.write(path, "a", perm: 0400)
+    assert_equal "a", File.read(path)
+    assert_raise(Errno::EACCES) { File.open(path, 'w') {} } if enforced
+    assert_equal 2, IO.binwrite(bin, "\xff\xfe", perm: 0400)
+    assert_equal [0xff, 0xfe], IO.binread(bin).bytes
+    assert_raise(Errno::EACCES) { File.open(bin, 'w') {} } if enforced
+  ensure
+    File.chmod(0600, path) rescue nil
+    File.chmod(0600, bin) rescue nil
+    File.chmod(0600, probe) rescue nil
+    File.delete(path) rescue nil
+    File.delete(bin) rescue nil
+    File.delete(probe) rescue nil
+  end
+end
+
+assert('IO.binwrite takes the options of IO.write') do
+  path = $mrbtest_io_wfname
+  assert_equal 2, IO.binwrite(path, "ab")
+  assert_equal 2, IO.binwrite(path, "cd", mode: "a")
+  assert_equal "abcd", IO.binread(path)
+  assert_equal 1, IO.binwrite(path, "Q", 0)
+  assert_equal "Qbcd", IO.binread(path)
+  # a keyword it does not know is ignored, as IO.write ignores it
+  assert_equal 1, IO.binwrite(path, "z", unknown_option: 1)
+  assert_equal "z", IO.binread(path)
+  # the descriptor is theirs to close, whatever autoclose: says: the next
+  # open gets the lowest free one, the same as before
+  fd = IO.sysopen(path)
+  IO._sysclose(fd)
+  IO.write(path, "a", autoclose: false)
+  IO.binwrite(path, "b", autoclose: false)
+  fd2 = IO.sysopen(path)
+  IO._sysclose(fd2)
+  assert_equal fd, fd2
+  File.open(path, "w") {}  # other tests expect it empty
+end
+
 assert('IO.read, IO.write and File.open take an encoding') do
   path = $mrbtest_io_wfname
   assert_equal 5, File.write(path, "hello", encoding: "UTF-8")
@@ -1379,6 +1477,169 @@ assert('IO.read and IO.write with an offset that cannot be sought') do
   assert_equal "abc", IO.read($mrbtest_io_wfname, nil, nil)
   assert_equal "abc", IO.binread($mrbtest_io_wfname, nil, nil)
   File.open($mrbtest_io_wfname, "w") {}  # other tests expect it empty
+end
+
+assert('IO#initialize keeps its descriptor when an option lookup initializes the stream again') do
+  fd1 = IO.sysopen($mrbtest_io_rfname)
+  fd2 = IO.sysopen($mrbtest_io_rfname)
+  io = IO.new(fd1, autoclose: false)
+  opt = Hash.new { |h, k| io.instance_eval { initialize(fd2) } if k == :encoding; nil }
+  io.instance_eval { initialize(fd1, "r", opt) }
+  assert_equal fd1, io.fileno
+  assert_equal $mrbtest_io_msg, io.read
+  io.close
+end
+
+assert('IO#initialize does not adopt the descriptor its stream would close') do
+  fd = IO.sysopen($mrbtest_io_rfname)
+  io = IO.new(fd)
+  assert_raise(SystemCallError) { io.instance_eval { initialize(fd) } }
+  assert_equal fd, io.fileno
+  assert_equal $mrbtest_io_msg, io.read
+
+  # the same descriptor, made the stream's own by an option lookup
+  io2 = IO.new(IO.sysopen($mrbtest_io_rfname), autoclose: false)
+  fd2 = io2.fileno
+  opt = Hash.new { |h, k| io2.instance_eval { initialize(fd2) } if k == :encoding; nil }
+  assert_raise(SystemCallError) { io2.instance_eval { initialize(fd2, "r", opt) } }
+  assert_equal fd2, io2.fileno
+  assert_equal $mrbtest_io_msg, io2.read
+  io.close
+  io2.close
+end
+
+assert('IO#initialize does not adopt a descriptor an option lookup closed') do
+  fd = IO.sysopen($mrbtest_io_rfname)
+  io = IO.new(fd)
+  opt = Hash.new { |h, k| io.close if k == :encoding; nil }
+  assert_raise(SystemCallError) { io.instance_eval { initialize(fd, "r", opt) } }
+  assert_true io.closed?
+end
+
+# readpartial, read_nonblock, write_nonblock and to_io, as CRuby has them
+
+assert("IO#readpartial answers what is there, the bytes read ahead first") do
+  IO.pipe do |r, w|
+    w.write("ab\ncd")
+    assert_equal "ab\n", r.gets
+    assert_equal "cd", r.readpartial(10)
+    w.write("efg")
+    buf = "xxxxxx"
+    assert_same buf, r.readpartial(2, buf)
+    assert_equal "ef", buf
+    assert_equal "g", r.readpartial(10)
+    assert_equal "", r.readpartial(0)
+    assert_raise(IOError) { w.readpartial(1) }
+    w.close
+    buf = "zz"
+    assert_raise(EOFError) { r.readpartial(10, buf) }
+    assert_equal "", buf
+  end
+end
+
+assert("IO#readpartial, IO#read_nonblock leave a buffer alone where the stream cannot be read") do
+  IO.pipe do |r, w|
+    buf = "ab"
+    assert_raise(IOError) { w.readpartial(64, buf) }
+    assert_equal "ab", buf
+    unless MRubyIOTestUtil.win?
+      assert_raise(IOError) { w.read_nonblock(64, buf) }
+      assert_equal "ab", buf
+    end
+  end
+end
+
+assert("IO#read_nonblock answers what is there without waiting") do
+  skip "no O_NONBLOCK on Windows" if MRubyIOTestUtil.win?
+  IO.pipe do |r, w|
+    assert_equal :wait_readable, r.read_nonblock(8, exception: false)
+    e = nil
+    begin
+      r.read_nonblock(8)
+    rescue IO::WaitReadable => e
+    end
+    assert_kind_of IO::EAGAINWaitReadable, e
+    assert_true IO::EAGAINWaitReadable.ancestors.include?(Errno::EAGAIN) if Object.const_defined?(:Errno)
+    buf = "zz"
+    assert_equal :wait_readable, r.read_nonblock(8, buf, exception: false)
+    assert_equal "", buf
+    w.write("ab\ncd")
+    assert_equal "ab\n", r.gets
+    assert_same buf, r.read_nonblock(8, buf, exception: false)
+    assert_equal "cd", buf
+    w.write("more")
+    assert_equal "more", r.read_nonblock(8)
+    w.close
+    assert_nil r.read_nonblock(8, exception: false)
+    assert_raise(EOFError) { r.read_nonblock(8) }
+  end
+end
+
+assert("IO#write_nonblock writes what fits without waiting") do
+  skip "no O_NONBLOCK on Windows" if MRubyIOTestUtil.win?
+  IO.pipe do |r, w|
+    assert_equal 3, w.write_nonblock("abc")
+    assert_equal "abc", r.read(3)
+    chunk = "x" * 65536
+    written = 0
+    while (n = w.write_nonblock(chunk, exception: false)) != :wait_writable
+      written += n
+      break if 8 * 1024 * 1024 < written
+    end
+    assert_true 0 < written
+    e = nil
+    begin
+      w.write_nonblock("y")
+    rescue IO::WaitWritable => e
+    end
+    assert_kind_of IO::EAGAINWaitWritable, e
+    assert_raise(IOError) { r.write_nonblock("y") }
+  end
+end
+
+assert("IO#to_io is the IO itself") do
+  IO.pipe do |r, w|
+    assert_same r, r.to_io
+  end
+end
+
+assert("IO.select with a timeout waits it out when a signal interrupts it") do
+  skip "no interval timer on Windows" if MRubyIOTestUtil.win?
+  IO.pipe do |r, w|
+    skip "cannot take SIGALRM here" unless MRubyIOTestUtil.start_interval_timer(1)
+    begin
+      # an interrupted wait is taken up again for what is left of its time:
+      # nil at the timeout, never an empty answer before it
+      assert_nil IO.select([r], nil, nil, 0.05)
+      w.write("x")
+      assert_equal [[r], [], []], IO.select([r], nil, nil, 0.05)
+    ensure
+      MRubyIOTestUtil.stop_interval_timer
+    end
+  end
+end
+
+assert("IO.select still refuses a negative timeout") do
+  skip "no pipe select on Windows" if MRubyIOTestUtil.win?
+  IO.pipe do |r, w|
+    assert_raise(StandardError) { IO.select([r], nil, nil, -1) }
+  end
+end
+
+# wait_readable, wait_writable and ready? (CRuby: io/wait)
+
+assert("IO#wait_readable answers the IO once readable, nil at the timeout") do
+  skip "select takes no pipe on Windows" if MRubyIOTestUtil.win?
+  IO.pipe do |r, w|
+    assert_nil r.wait_readable(0.01)
+    w.write("x")
+    assert_same r, r.wait_readable(1)
+    assert_same r, r.wait_readable
+    assert_same w, w.wait_writable(1)
+    assert_true r.ready?
+    r.read(1)
+    assert_false r.ready?
+  end
 end
 
 MRubyIOTestUtil.io_test_cleanup

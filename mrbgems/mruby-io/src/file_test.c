@@ -347,6 +347,48 @@ mrb_file_s_ctime(mrb_state *mrb, mrb_value klass)
   return file_s_time(mrb, 'c');
 }
 
+#ifdef MRB_HAL_IO_HAS_BIRTHTIME
+/* File.__birthtime(file_name): the creation time in whole seconds, which
+   File.birthtime turns into a Time; NotImplementedError where the
+   filesystem keeps none, as CRuby's */
+static mrb_value
+mrb_file_s_birthtime(mrb_state *mrb, mrb_value klass)
+{
+  mrb_value obj = mrb_get_arg1(mrb);
+  mrb_int t;
+  int ret;
+
+  if (mrb_obj_is_kind_of(mrb, obj, mrb_class_get_id(mrb, MRB_SYM(IO)))) {
+    struct mrb_io *fptr = (struct mrb_io*)mrb_data_get_ptr(mrb, obj, &mrb_io_type);
+
+    if (fptr == NULL || fptr->fd < 0) {
+      mrb_raise(mrb, E_IO_ERROR, "closed stream");
+    }
+    ret = mrb_hal_io_birthtime(mrb, NULL, fptr->fd, &t);
+  }
+  else {
+    char *path = mrb_locale_from_utf8(RSTRING_CSTR(mrb, mrb_io_path(mrb, obj)), -1);
+
+    if (path == NULL) {
+      errno = EINVAL;
+      ret = -1;
+    }
+    else {
+      ret = mrb_hal_io_birthtime(mrb, path, -1, &t);
+      mrb_locale_free(path);
+    }
+  }
+  if (ret == -1) {
+    mrb_sys_fail(mrb, mrb_string_p(obj) ? RSTRING_CSTR(mrb, obj) : NULL);
+  }
+  if (ret != 0)
+    mrb_raise(mrb, E_NOTIMP_ERROR, "birthtime is unimplemented on this filesystem");
+  return mrb_int_value(mrb, t);
+}
+#else
+# define mrb_file_s_birthtime mrb_notimplement_m
+#endif
+
 /* Whether the process may access the named file in the way asked; false
    for a file that is not there */
 static mrb_value
@@ -453,5 +495,11 @@ mrb_init_file_test(mrb_state *mrb)
 
   mrb_define_class_method_id(mrb, file, MRB_SYM(__atime),     mrb_file_s_atime,           MRB_ARGS_REQ(1));
   mrb_define_class_method_id(mrb, file, MRB_SYM(__mtime),     mrb_file_s_mtime,           MRB_ARGS_REQ(1));
+#ifdef MRB_HAL_IO_HAS_BIRTHTIME
+  mrb_define_class_method_id(mrb, file, MRB_SYM(__birthtime), mrb_file_s_birthtime,       MRB_ARGS_REQ(1));
+#else
+  /* the public name itself, so that `respond_to?(:birthtime)` answers false */
+  mrb_define_class_method_id(mrb, file, MRB_SYM(birthtime),   mrb_file_s_birthtime,       MRB_ARGS_REQ(1));
+#endif
   mrb_define_class_method_id(mrb, file, MRB_SYM(__ctime),     mrb_file_s_ctime,           MRB_ARGS_REQ(1));
 }

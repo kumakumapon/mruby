@@ -341,6 +341,36 @@ assert('File.join') do
   assert_raise(ArgumentError) { File.join("x", b) }
 end
 
+class MRubyIOTestGrowingPath
+  def initialize(ary); @ary = ary; end
+  def to_path; 8.times { @ary << "c" }; "a"; end
+end
+
+assert('File.join with a to_path that grows the array being joined') do
+  ary = ["b"]
+  ary.unshift(MRubyIOTestGrowingPath.new(ary))
+  assert_equal "a/b" + "/c" * 8, File.join(ary)
+end
+
+class MRubyIOTestPathScan
+  attr_reader :found
+  def initialize(first = nil); @first = first; end
+  def to_path
+    return (@s = "a".dup) unless @first
+    s = @first.instance_eval { @s }
+    @found = 0
+    ObjectSpace.each_object(Array) { |a| @found += 1 if a.any? { |e| e.equal?(s) } }
+    "b"
+  end
+end
+
+assert('File.join keeps the components it gathered out of ObjectSpace') do
+  first = MRubyIOTestPathScan.new
+  second = MRubyIOTestPathScan.new(first)
+  assert_equal "a/b", File.join(first, second)
+  assert_equal 0, second.found
+end
+
 assert('File.realpath') do
   dir = MRubyIOTestUtil.mkdtemp("mruby-io-test.XXXXXX")
   begin
@@ -635,6 +665,26 @@ assert('File.open with "x" mode') do
   end
 end
 
+assert('File.birthtime and File#birthtime') do
+  path = "#{$mrbtest_io_wfname}.birth"
+  File.open(path, "w") {}
+  begin
+    birth = File.birthtime(path)
+    assert_equal Time, birth.class
+    assert_true birth <= File.mtime(path)
+    File.open(path) do |f|
+      assert_equal birth, f.birthtime
+      # an IO is asked for its file's time
+      assert_equal birth, File.birthtime(f)
+    end
+    assert_raise(Errno::ENOENT) { File.birthtime("#{path}.none") }
+  rescue NotImplementedError => e
+    skip e.message
+  ensure
+    File.delete(path)
+  end
+end
+
 assert('File.atime, File.mtime and File.ctime') do
   path = "#{$mrbtest_io_wfname}.times"
   File.open(path, "w") {}
@@ -716,6 +766,34 @@ assert('File.chmod, File.rename and File.delete take an object with to_path') do
   assert_true File.exist?(moved)
   assert_equal 1, File.delete(MRubyIOTestPath.new(moved))
   assert_false File.exist?(moved)
+end
+
+# a path whose to_path runs a block first
+class MRubyIOTestPathHook < MRubyIOTestPath
+  def initialize(path, &hook)
+    super(path)
+    @hook = hook
+  end
+
+  def to_path
+    @hook.call
+    super
+  end
+end
+
+assert('File.expand_path, File.absolute_path and File.basename read a string argument after to_path') do
+  # to_path moves the other argument out of its embedded buffer, so a pointer
+  # taken before it no longer points at the string's bytes
+  long = "/" + "b" * 100
+  dir = "/a"
+  assert_equal File.expand_path("x", long),
+               File.expand_path(MRubyIOTestPathHook.new("x") { dir.replace(long) }, dir)
+  dir = "/a"
+  assert_equal File.absolute_path("x", long),
+               File.absolute_path(MRubyIOTestPathHook.new("x") { dir.replace(long) }, dir)
+  sfx = ".rb"
+  ext = "g" * 100
+  assert_equal "foo", File.basename(MRubyIOTestPathHook.new("d/foo" + ext) { sfx.replace(ext) }, sfx)
 end
 
 MRubyIOTestUtil.io_test_cleanup

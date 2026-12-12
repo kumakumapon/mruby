@@ -7,6 +7,12 @@ on:
   pull_request:
     branches: [master]
 
+# A newer push to the same branch or pull request supersedes the runs
+# still waiting or running for an older one; stable branches keep all.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ startsWith(github.ref, 'refs/heads/stable') && github.sha || '' }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -19,6 +25,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
+      - uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
         with:
           extra-args: --all-files

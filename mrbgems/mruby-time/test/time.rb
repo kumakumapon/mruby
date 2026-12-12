@@ -269,6 +269,21 @@ assert('Time#usec', '15.2.19.7.26') do
   assert_equal(0, Time.at(1300000000.0).usec)
 end
 
+assert('Time.utc with a year far from the epoch') do
+  # counted, not walked a year at a time (seconds for a billion years)
+  [1_000_000_000, -1_000_000_000].each do |year|
+    begin
+      t = Time.utc(year, 3, 1)
+    rescue ArgumentError, RangeError
+      # RangeError: gmtime() refuses the time, as on Windows
+      skip "time_t or the C library does not reach year #{year}"
+    end
+    assert_equal year, t.year
+    assert_equal 3, t.month
+    assert_equal 1, t.day
+  end
+end
+
 assert('Time#utc', '15.2.19.7.27') do
   t = Time.now
   assert_predicate(t.utc, :gmt?)
@@ -296,6 +311,12 @@ assert('Time#utc_offset, #gmt_offset, #gmtoff', '15.2.19.7.12, 15.2.19.7.14, 15.
   assert_equal(utc_time.utc_offset, utc_time.gmtoff)
   assert_equal(local_time.utc_offset, local_time.gmt_offset)
   assert_equal(local_time.utc_offset, local_time.gmtoff)
+
+  # The offset is positive east of UTC: the wall clock read as UTC is ahead of the real time
+  [local_time, Time.local(2000, 7, 1, 12), Time.at(0), Time.at(1300000000)].each do |t|
+    wall_clock = Time.utc(t.year, t.mon, t.day, t.hour, t.min, t.sec)
+    assert_equal(wall_clock.to_i - t.to_i, t.utc_offset)
+  end
 end
 
 assert('Time#nsec, #tv_nsec') do

@@ -99,6 +99,21 @@ assert 'Float#to_r and Rational(Float) for a float below 2**-10' do
   assert_operator 0, :>, -0.00001.to_r
 end
 
+assert 'Float#to_r and Rational(Float) for a float past the range of float32' do
+  skip 'no Float in this build' unless RATIONAL_FLOAT
+  big = 2.0**200
+  skip 'Float is float32' if big == big * 2
+  begin
+    big.to_r
+  rescue RangeError
+    skip 'requires mruby-bigint'
+  end
+  assert_equal Rational(1 << 200), big.to_r
+  assert_equal Rational(-3 << 200), Rational(-3 * big)
+  assert_equal Rational(1, 1 << 200), (2.0**-200).to_r
+  assert_equal Rational(5, 1 << 200), Rational(5 * 2.0**-200)
+end
+
 assert 'Rational#to_i' do
   assert_equal(0, Rational(2, 3).to_i)
   assert_equal(3, Rational(3).to_i)
@@ -155,6 +170,23 @@ assert 'Rational#-' do
     assert_float(    7.577777777777778, 9.8 - Rational(20, 9))
     assert_complex(2.0, 0) {Rational(24,2)-(10.0+0i)}
     assert_complex(2.0, 0) {(14.0+0i)-Rational(24,2)}
+  end
+end
+
+assert 'Rational#-@ of the least mrb_int numerator' do
+  # the shift count is a variable because a constant shift wider than mrb_int
+  # is folded at compile time
+  k = 70
+  begin
+    probe = 1 << k
+    probe + probe
+  rescue RangeError
+    skip 'requires mruby-bigint'
+  end
+  [31, 63].each do |shift|
+    h = 1 << shift
+    assert_equal Rational(h, 3), -Rational(-h, 3)
+    assert_equal Rational(-h, 3), -Rational(h, 3)
   end
 end
 
@@ -782,4 +814,38 @@ assert 'Rational rounding to ndigits' do
   assert_equal 20, Rational(25).round(-1, half: :down)
   assert_kind_of Integer, r.round(0)
   assert_raise(TypeError) { r.floor(nil) }
+end
+
+assert 'Rational arithmetic when a product overflows mrb_int but neither side is bigint-backed' do
+  # 1 << 30 fits an mrb_int of either width and 1 << 62 one of 64 bits, and
+  # a few times either is past it. The shift count is a variable because a
+  # constant shift wider than mrb_int is folded at compile time.
+  k = 70
+  begin
+    probe = 1 << k
+    probe + probe
+  rescue RangeError
+    skip 'requires mruby-bigint'
+  end
+  [30, 62].each do |shift|
+    h = 1 << shift
+    assert_equal Rational(h * 8, 15), Rational(h, 3) + Rational(h, 5)
+    assert_equal Rational(h * 2, 15), Rational(h, 3) - Rational(h, 5)
+    assert_equal Rational(h * h, 15), Rational(h, 3) * Rational(h, 5)
+    assert_equal Rational(h * 5, 21), Rational(h, 3) / Rational(7, 5)
+
+    # an Integer on the right
+    assert_equal Rational(h * 4, 3), Rational(h, 3) + h
+    assert_equal Rational(h * -2, 3), Rational(h, 3) - h
+    assert_equal Rational(h * 7, 3), Rational(h, 3) * 7
+    assert_equal Rational(7, h * 9), Rational(7, h) / 9
+
+    # a result back inside mrb_int
+    assert_equal Rational(h, 3), Rational(h, 3) + Rational(h, 5) - Rational(h, 5)
+    assert_equal Rational(2, h), Rational(1, h) + Rational(1, h)
+    assert_equal Rational(2, h).hash, (Rational(1, h) + Rational(1, h)).hash
+
+    assert_raise(ZeroDivisionError) { Rational(1, h) / Rational(0, 5) }
+    assert_raise(ZeroDivisionError) { Rational(h, 3) / Rational(0, 5) }
+  end
 end
