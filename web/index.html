@@ -48,6 +48,10 @@
   <main>
     <section class="editor" aria-label="エディター">
       <div class="bar files">
+        <button id="project-menu" aria-haspopup="dialog" title="インポート・エクスポートと自動保存" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6V4h7l2 3h9v12H3Z"/></svg>
+          ファイル
+        </button>
         <div id="tabs" role="tablist" aria-label="実行順のファイル"></div>
         <button id="add-file" class="link" type="button" aria-label="ファイル追加" aria-haspopup="dialog" title="ライブラリを追加">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16M12 4v16"/></svg>
@@ -80,6 +84,7 @@ calc(21)</textarea>
       <div class="editor-info">
         <span id="hint">行番号を押してブレークポイントを設定</span>
         <span id="unsupported" hidden>WebAssembly JSPI に未対応のため、デバッグは利用できません。</span>
+        <span id="save-status" role="status">自動保存 · この端末</span>
         <span id="position"></span>
       </div>
     </section>
@@ -118,6 +123,34 @@ calc(21)</textarea>
       <ol id="stack" class="list" data-empty="一時停止すると呼び出し元が表示されます"></ol>
     </aside>
   </main>
+  <dialog id="project-dialog" aria-labelledby="project-title">
+    <form method="dialog">
+      <h2 id="project-title">ファイルと保存</h2>
+      <button aria-label="閉じる">×</button>
+    </form>
+    <h3>インポート</h3>
+    <p>複数の .rb または作業用 JSON を新しい作業領域で開きます。main.rb 以外は lib/ に入ります。自動実行はしません。</p>
+    <input id="import-files" type="file" multiple accept=".rb,.json" aria-label="インポートするファイル">
+    <h3>エクスポート</h3>
+    <p>JSON は全ファイルと順序、標準入力、ブレークポイントを保存します。ZIP はソースのみです。</p>
+    <div class="save-actions">
+      <button id="export-project" type="button">作業一式（JSON）</button>
+      <button id="export-zip" type="button">全ソース（ZIP）</button>
+    </div>
+    <details>
+      <summary>Ruby ファイルを個別にダウンロード</summary>
+      <div id="ruby-files"></div>
+    </details>
+    <p id="project-error" role="alert"></p>
+    <h3>このブラウザーの自動保存</h3>
+    <p>全作業領域と標準入力を端末内に保存し、次回復元します。共有端末では利用後に保存を削除してください。</p>
+    <p id="save-detail">自動保存 · この端末</p>
+    <div class="save-actions">
+      <button id="retry-save" hidden>現在の作業で保存し直す</button>
+      <button id="close-project" hidden>この作業領域を削除</button>
+      <button id="erase-save">保存データを削除</button>
+    </div>
+  </dialog>
   <dialog id="file-dialog" aria-labelledby="file-title">
     <form id="file-form">
       <h2 id="file-title"></h2>

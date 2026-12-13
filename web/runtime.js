@@ -10,7 +10,7 @@ export function validatePath(path) {
 }
 
 // Paths are labels for in-memory sources. The last file is always the entry point.
-function validateProject(files, stdin) {
+export function validateProject(files, stdin) {
   if (!Array.isArray(files) || !files.length || files.length > maxFiles) {
     return 'ファイル数の上限は main.rb を含めて ' + maxFiles + ' 件です。';
   }

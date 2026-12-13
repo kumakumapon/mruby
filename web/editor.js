@@ -16,7 +16,7 @@ function makeFile({ path, source = '', breakpoints = [] }) {
   return { path, source, breakpoints: stops, start: 0, end: 0, top: 0, left: 0 };
 }
 
-export function setupEditor({ canDebug, onChange }) {
+export function setupEditor({ canDebug, onChange, onEdit }) {
   const source = byId('source');
   const input = byId('stdin');
   const gutter = byId('gutter');
@@ -24,7 +24,9 @@ export function setupEditor({ canDebug, onChange }) {
   const marker = byId('marker');
   const tabs = byId('tabs');
   const projects = byId('projects');
+  input.oninput = onEdit;
   const workspaces = [];
+  let initialized = false;
   let project;
   let lineCount;
   let location;
@@ -109,6 +111,7 @@ export function setupEditor({ canDebug, onChange }) {
     else file.breakpoints.add(line);
     drawBreakpoints();
     drawEditor();
+    onEdit();
   }
   gutter.onclick = event => {
     const line = Number(event.target.dataset.line);
@@ -179,6 +182,7 @@ export function setupEditor({ canDebug, onChange }) {
       tab.tabIndex = active ? 0 : -1;
       tab.onclick = () => {
         select(file);
+        if (!source.readOnly) onEdit();
         tabs.children[index].focus({ preventScroll: true });
       };
       if (active) byId('buffer').setAttribute('aria-labelledby', tab.id);
@@ -233,16 +237,45 @@ export function setupEditor({ canDebug, onChange }) {
     const file = project.active ?? project.files.at(-1);
     project.active = null;
     select(file);
-    if (workspaces.length > 1) onChange(true);
+    if (initialized) onChange(true);
   }
   projects.onchange = () => switchProject(projects.selectedIndex);
 
+  function addProject({ files, label, stdin = '', active }) {
+    const entries = files.map(makeFile);
+    const index = workspaces.length;
+    workspaces.push({ files: entries, stdin, label, active: entries.find(f => f.path === active) });
+    projects.add(new Option(label, index));
+  }
+
   function openProject(files, title) {
     const index = workspaces.length;
-    workspaces.push({ files: files.map(makeFile), stdin: '' });
     const label = index ? '作例 ' + index + (title ? ' · ' + title : '') : '自分のコード';
-    projects.add(new Option(label, index));
+    addProject({ files, label });
     switchProject(index);
+  }
+
+  function importProject(data) {
+    const index = workspaces.length;
+    addProject({ ...data, label: '読込 ' + index + ' · ' + data.files[0].path });
+    switchProject(index);
+  }
+
+  function closeProject() {
+    const index = projects.selectedIndex;
+    if (index <= 0) return;
+    workspaces.splice(index, 1);
+    projects.remove(index);
+    Array.from(projects.options).forEach((option, i) => { option.value = i; });
+    switchProject(0);
+  }
+
+  function restore(restored, selected) {
+    project = null;
+    workspaces.length = 0;
+    projects.replaceChildren();
+    restored.forEach(addProject);
+    switchProject(selected);
   }
 
   function move(delta) {
@@ -331,12 +364,27 @@ export function setupEditor({ canDebug, onChange }) {
     drawEditor();
   }
 
-  function snapshot() {
-    return project.files.map(({ path, source, breakpoints }) => ({
+  function snapshot(entry = project) {
+    return entry.files.map(({ path, source, breakpoints }) => ({
       path, source, breakpoints: [...breakpoints]
     }));
   }
 
+  function serialize(entry) {
+    return {
+      label: entry.label,
+      active: entry.active?.path ?? 'main.rb',
+      stdin: entry === project ? input.value : entry.stdin,
+      files: snapshot(entry)
+    };
+  }
+
+  function state() {
+    return { projects: workspaces.map(serialize), selected: projects.selectedIndex };
+  }
+
   openProject([{ path: 'main.rb', source: source.value }]);
-  return { insert, openProject, reveal, resetLocation, snapshot };
+  initialized = true;
+  return { insert, openProject, reveal, resetLocation, snapshot, restore, state,
+    current: () => serialize(project), importProject, closeProject };
 }

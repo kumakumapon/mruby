@@ -280,3 +280,63 @@ a:hover { color: white; }
   #colors { display: none; }
   #source.highlighted { color: CanvasText; }
 }
+
+#project-menu {
+  border: none;
+  background: transparent;
+  color: #b7d9ff;
+  padding: .55rem .8rem;
+  font-size: .82rem;
+}
+#project-menu:hover:enabled { background: #293344; }
+#save-status {
+  margin-left: auto;
+  margin-right: 1rem;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#save-status:not(.stderr), #save-detail { color: #7de0be; }
+#position { white-space: nowrap; }
+#project-dialog {
+  width: min(32rem, 96vw);
+  padding: 1.3rem;
+  border-radius: .9rem;
+  border: 1px solid #434f65;
+  background: var(--panel);
+  color: inherit;
+}
+#project-dialog::backdrop { background: #05080ed1; }
+#project-dialog form, .save-actions, #ruby-files { display: flex; flex-wrap: wrap; gap: .5rem; }
+#project-dialog form { align-items: center; justify-content: space-between; }
+#project-title { font-size: 1.05rem; }
+#project-dialog h3 { border-top: 1px solid var(--edge); padding: .9rem 0 0; margin: 1rem 0 .4rem; }
+#project-dialog p, #project-dialog summary {
+  font-size: .84rem;
+  line-height: 1.55;
+  color: #c6cfdb;
+  margin: .55rem 0;
+  overflow-wrap: anywhere;
+}
+#project-dialog summary { cursor: pointer; }
+#project-dialog button, #import-files::file-selector-button { padding: .48rem .72rem; font-size: .82rem; }
+#import-files { max-width: 100%; }
+#import-files::file-selector-button {
+  background: #293544;
+  color: #b7d9ff;
+  border: 1px solid #445366;
+  border-radius: .45rem;
+  margin-right: .6rem;
+  cursor: pointer;
+}
+#export-project { background: var(--red); color: #23070d; }
+#project-dialog #project-error, #project-dialog #save-detail.stderr { color: var(--red); }
+#ruby-files button { white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 660px) {
+  #project-menu { padding: .4rem; font-size: .75rem; }
+  #project-menu svg { display: none; }
+  #save-status { margin: 0 .4rem; }
+  .editor-info { flex-wrap: wrap; height: auto; row-gap: .2rem; }
+  #hint, #unsupported { width: 100%; }
+  #save-status { margin-left: 0; max-width: 70%; }
+}
