@@ -1,3 +1,4 @@
+import { setupUpdates } from './updates.js';
 import { setupProjects } from './projects.js';
 import { createSession, supportsDebug } from './runtime.js';
 import { setupEditor } from './editor.js';
@@ -7,14 +8,14 @@ const byId = id => document.getElementById(id);
 const output = byId('console');
 const canDebug = supportsDebug();
 const session = createSession(onEvent);
-let scheduleSave;
+let projects;
 const editor = setupEditor({
-  onEdit: () => scheduleSave?.(),
+  onEdit: () => projects?.scheduleSave(),
   canDebug,
   onChange(switched) {
     if (switched || byId('diagnostic')) output.replaceChildren();
     setState('idle');
-    scheduleSave?.();
+    projects?.scheduleSave();
   }
 });
 const labels = {
@@ -40,7 +41,7 @@ function setState(state, event = {}) {
   byId('status').textContent = checked ? '構文 OK' : labels[state];
   output.dataset.empty = checked ? 'すべてのファイルの構文を確認しました。' : '実行結果がここに表示されます';
   byId('location').textContent = paused ? formatLocation(event) : '';
-  for (const name of ['run', 'check', 'examples', 'project-menu']) byId(name).disabled = busy;
+  for (const name of ['run', 'check', 'examples', 'project-menu', 'apply-update']) byId(name).disabled = busy;
   byId('debug').disabled = busy || !canDebug;
   byId('stop').disabled = !busy;
   for (const name of ['step', 'next', 'continue']) byId(name).disabled = !paused;
@@ -102,6 +103,7 @@ function showError(event) {
 function onEvent(event) {
   if (event.type === 'output') return writeOutput(event.text, event.stream);
   if (event.type === 'error') showError(event);
+  if (event.loadFailed) checkAfterLoadFailure();
   setState(event.type, event);
 }
 
@@ -124,6 +126,7 @@ for (const command of ['step', 'next', 'continue']) {
 }
 byId('unsupported').hidden = canDebug;
 byId('hint').hidden = !canDebug;
-scheduleSave = setupProjects(editor);
+projects = setupProjects(editor);
+const checkAfterLoadFailure = setupUpdates(projects.saveForUpdate);
 setupExamples({ insert: editor.insert, openProject: editor.openProject });
 setState('idle');

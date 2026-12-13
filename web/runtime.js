@@ -91,7 +91,7 @@ export function createSession(report) {
       worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
       worker.onerror = event => {
         if (id === run && worker) {
-          finish({ type: 'error', message: event.message || 'Worker を起動できません。' });
+          finish({ type: 'error', loadFailed: true, message: event.message || 'Worker を起動できません。' });
         }
       };
       worker.onmessage = ({ data }) => {
