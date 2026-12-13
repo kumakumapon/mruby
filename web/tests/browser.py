@@ -3,11 +3,13 @@
 import argparse
 from contextlib import contextmanager, nullcontext
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 from threading import Thread
 from time import perf_counter
 from urllib.parse import urlsplit
+from zipfile import ZipFile
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -47,6 +49,150 @@ def serve():
 def click(page, button, state):
     page.locator("#" + button).click()
     expect(page.locator("body")).to_have_attribute("data-state", state, timeout=15_000)
+
+
+def check_projects(page, debug):
+    key = "mruby-playground:workspaces"
+
+    def saved():
+        return page.evaluate("key => localStorage.getItem(key)", key)
+
+    def upload(name, data):
+        return {"name": name, "mimeType": "application/octet-stream", "buffer": data}
+
+    def download(button):
+        with page.expect_download() as pending:
+            page.locator(button).click()
+        return Path(pending.value.path())
+
+    menu = page.locator("#project-menu")
+    dialog = page.locator("#project-dialog")
+    picker = page.locator("#import-files")
+    source = page.locator("#source")
+    stdin = page.locator("#stdin")
+    status = page.locator("#save-status")
+    projects = page.locator("#projects")
+    first_line = page.locator('#gutter button[data-line="1"]')
+    source.fill("# draft")
+    stdin.fill("original")
+    menu.click()
+    picker.set_input_files([
+        upload("main.rb", b"puts gets.chomp"),
+        upload("z.rb", b'print "Z"'),
+        upload("あ.rb", 'print "あ"\r\n'.encode()),
+    ])
+    expect(dialog).not_to_be_visible()
+    expect(source).to_have_value("puts gets.chomp")
+    expect(stdin).to_have_value("")
+    stdin.fill("test\n")
+    page.locator('#tabs [data-path="lib/あ.rb"]').click()
+    page.locator("#move-left").click()
+    if debug:
+        first_line.click()
+    # Reload without waiting for the debounce interval.
+    source.fill('print "い"\n')
+    page.reload()
+    expect(projects).to_have_value("1")
+    expect(source).to_have_value('print "い"\n')
+    expect(stdin).to_have_value("test\n")
+    if debug:
+        expect(first_line).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#console")).to_be_empty()
+    expect(page.locator("body")).to_have_attribute("data-state", "idle")
+    click(page, "run", "done")
+    expect(page.locator("#console")).to_have_text("いZtest")
+    menu.click()
+    raw = download("#export-project").read_bytes()
+    data = json.loads(raw)
+    assert data["active"] == "lib/あ.rb" and data["stdin"] == "test\n"
+    assert data["files"][0]["breakpoints"] == ([1] if debug else [])
+    with ZipFile(download("#export-zip")) as archive:
+        assert archive.namelist() == ["lib/あ.rb", "lib/z.rb", "main.rb"]
+        assert [archive.read(path).decode() for path in archive.namelist()] == [
+            'print "い"\n', 'print "Z"', "puts gets.chomp"]
+    page.locator("#project-dialog summary").click()
+    assert download("#ruby-files button >> nth=0").read_bytes() == 'print "い"\n'.encode()
+
+    # Reopen an exported project independently of the original.
+    picker.set_input_files(upload("project.json", raw))
+    expect(dialog).not_to_be_visible()
+    expect(projects).to_have_value("2")
+    expect(source).to_have_value('print "い"\n')
+    expect(stdin).to_have_value("test\n")
+    if debug:
+        expect(first_line).to_have_attribute("aria-pressed", "true")
+    source.fill("# separate")
+    projects.select_option("1")
+    expect(source).to_have_value('print "い"\n')
+    projects.select_option("0")
+    expect(source).to_have_value("# draft")
+    expect(stdin).to_have_value("original")
+    menu.click()
+    before = saved()
+    data["files"][0]["path"] = "../outside.rb"
+    for batch in [
+        [upload("invalid.json", b"{")],
+        [upload("invalid.json", json.dumps(data).encode())],
+        [upload("bad.rb", b"\xff")],
+        [upload("one.rb", b""), upload("one.rb", b"duplicate")],
+        [upload("big.rb", b"x" * 131073)],
+    ]:
+        picker.set_input_files(batch)
+        expect(picker).to_be_enabled()
+        expect(page.locator("#project-error")).not_to_be_empty()
+        expect(page.locator("#projects option")).to_have_count(3)
+        expect(source).to_have_value("# draft")
+        assert saved() == before
+    picker.set_input_files(upload("only.rb", b"# lib"))
+    expect(dialog).not_to_be_visible()
+    expect(source).to_have_value("# lib")
+    page.locator('#tabs [data-path="main.rb"]').click()
+    expect(source).to_have_value("")
+    menu.click()
+    page.once("dialog", lambda d: d.accept())
+    page.locator("#close-project").click()
+    expect(page.locator("#projects option")).to_have_count(3)
+    expect(source).to_have_value("# draft")
+    expect(status).to_contain_text("保存済み")
+
+    # An older tab must not silently overwrite changes made elsewhere.
+    other = page.context.new_page()
+    other.goto(page.url)
+    other.locator("#source").fill("# newer")
+    expect(other.locator("#save-status")).to_contain_text("保存済み")
+    other.close()
+    source.fill("# stale")
+    expect(status).to_contain_text("別タブ")
+    page.reload()
+    expect(source).to_have_value("# newer")
+
+    # Corrupt storage and quota errors must leave the existing value intact.
+    page.evaluate("key => localStorage.setItem(key, '{')", key)
+    page.reload()
+    expect(status).to_contain_text("復元できません")
+    source.fill('puts "working"')
+    menu.click()
+    assert saved() == "{"
+    page.once("dialog", lambda d: d.accept())
+    page.locator("#retry-save").click()
+    expect(status).to_contain_text("保存済み")
+    before = saved()
+    page.keyboard.press("Escape")
+    page.evaluate("""() => {
+        Storage.prototype.setItem = () => { throw new DOMException('full', 'QuotaExceededError'); };
+    }""")
+    source.fill('puts "still working"')
+    expect(status).to_contain_text("未保存")
+    assert saved() == before
+    click(page, "run", "done")
+    expect(page.locator("#console")).to_have_text("still working")
+    menu.click()
+    page.once("dialog", lambda d: d.accept())
+    page.locator("#erase-save").click()
+    page.reload()
+    assert saved() is None
+    expect(source).not_to_have_value('puts "still working"')
+    print("PASS workspace recovery, imports, downloads and storage errors")
 
 
 def check_ui(page, debug):
@@ -446,7 +592,7 @@ def main():
         browser = getattr(pw, args.browser).launch(
             executable_path=path, proxy={"server": proxy} if proxy else None)
         errors = []
-        page = browser.new_page()
+        page = browser.new_context().new_page()
         page.on("pageerror", lambda e: errors.append(str(e)))
         requests = []
         page.context.on("request", lambda r: requests.append((r.method, r.url)))
@@ -457,6 +603,7 @@ def main():
         }""")
         print(args.browser, browser.version, "JSPI:", debug)
         assert debug or args.browser != "chromium", "Chromium CI must exercise JSPI"
+        check_projects(page, debug)
         check_ui(page, debug)
         check_examples_ui(page, debug)
         check_files_ui(page, debug)
@@ -471,7 +618,11 @@ def main():
             response = page.request.head(page.url.rsplit("/", 1)[0] + "/" + name + ".wasm")
             assert response.ok and response.headers["content-type"].startswith("application/wasm")
         if debug:
-            page.add_init_script("delete WebAssembly.Suspending; delete WebAssembly.promising;")
+            page.add_init_script("""
+                localStorage.removeItem('mruby-playground:workspaces');
+                delete WebAssembly.Suspending;
+                delete WebAssembly.promising;
+            """)
             page.reload()
             check_ui(page, False)
         for method, target in requests:

@@ -1,3 +1,4 @@
+import { setupProjects } from './projects.js';
 import { createSession, supportsDebug } from './runtime.js';
 import { setupEditor } from './editor.js';
 import { setupExamples } from './examples.js';
@@ -6,11 +7,14 @@ const byId = id => document.getElementById(id);
 const output = byId('console');
 const canDebug = supportsDebug();
 const session = createSession(onEvent);
+let scheduleSave;
 const editor = setupEditor({
+  onEdit: () => scheduleSave?.(),
   canDebug,
   onChange(switched) {
     if (switched || byId('diagnostic')) output.replaceChildren();
     setState('idle');
+    scheduleSave?.();
   }
 });
 const labels = {
@@ -36,7 +40,7 @@ function setState(state, event = {}) {
   byId('status').textContent = checked ? '構文 OK' : labels[state];
   output.dataset.empty = checked ? 'すべてのファイルの構文を確認しました。' : '実行結果がここに表示されます';
   byId('location').textContent = paused ? formatLocation(event) : '';
-  for (const name of ['run', 'check', 'examples']) byId(name).disabled = busy;
+  for (const name of ['run', 'check', 'examples', 'project-menu']) byId(name).disabled = busy;
   byId('debug').disabled = busy || !canDebug;
   byId('stop').disabled = !busy;
   for (const name of ['step', 'next', 'continue']) byId(name).disabled = !paused;
@@ -120,5 +124,6 @@ for (const command of ['step', 'next', 'continue']) {
 }
 byId('unsupported').hidden = canDebug;
 byId('hint').hidden = !canDebug;
+scheduleSave = setupProjects(editor);
 setupExamples({ insert: editor.insert, openProject: editor.openProject });
 setState('idle');
