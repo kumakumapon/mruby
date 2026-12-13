@@ -82,9 +82,9 @@ export function setupProjects(editor) {
     byId('retry-save').hidden = !warning;
   }
 
-  function save(force = false) {
+  function save({ force = false, beforeUpdate = false } = {}) {
     clearTimeout(timer);
-    if (!dirty && !force) return;
+    if (!dirty && !force && !beforeUpdate) return;
     try {
       // Refuse to overwrite a newer snapshot from another tab or unreadable data.
       if (!force && localStorage.getItem(key) !== baseline) {
@@ -104,6 +104,7 @@ export function setupProjects(editor) {
       baseline = text;
       dirty = false;
       show('この端末に保存済み');
+      return true;
     } catch {
       show('未保存 · 容量とブラウザー設定を確認してください', true);
     }
@@ -144,7 +145,7 @@ export function setupProjects(editor) {
     }
   });
   byId('retry-save').onclick = () => {
-    if (confirm('このブラウザーの保存データを、現在開いている全作業領域で置き換えますか？')) save(true);
+    if (confirm('このブラウザーの保存データを、現在開いている全作業領域で置き換えますか？')) save({ force: true });
   };
   byId('erase-save').onclick = () => {
     if (!confirm('このブラウザーに保存した全作業領域を削除しますか？ 画面の内容は残り、次の編集で再保存されます。')) return;
@@ -212,5 +213,5 @@ export function setupProjects(editor) {
       picker.disabled = false;
     }
   };
-  return scheduleSave;
+  return { scheduleSave, saveForUpdate: () => save({ beforeUpdate: true }) };
 }

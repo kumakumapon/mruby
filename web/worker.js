@@ -61,9 +61,10 @@ self.onmessage = async ({ data: { id, files, stdin, debug, checkOnly } }) => {
     });
   }
 
+  let vm;
   try {
     const { default: createVM } = debug ? await import('./debug.mjs') : await import('./run.mjs');
-    const vm = await createVM({
+    vm = await createVM({
       writeBytes, printErr, pause,
       syntaxError(file, line, byteColumn, reason) {
         const source = files.find(f => f.path === file).source;
@@ -98,6 +99,6 @@ self.onmessage = async ({ data: { id, files, stdin, debug, checkOnly } }) => {
     }
   } catch (error) {
     flush();
-    send({ type: 'error', message: error.message || String(error) });
+    send({ type: 'error', loadFailed: !vm, message: error.message || String(error) });
   }
 };

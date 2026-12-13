@@ -6,6 +6,9 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
+import shutil
+from tempfile import TemporaryDirectory
 from threading import Thread
 from time import perf_counter
 from urllib.parse import urlsplit
@@ -21,7 +24,7 @@ class SiteHandler(SimpleHTTPRequestHandler):
     def translate_path(self, path):
         path = urlsplit(path).path
         if not path.startswith("/mruby/"):
-            return str(SITE / ".missing")
+            return str(Path(self.directory) / ".missing")
         return super().translate_path(path[len("/mruby"):])
 
     def log_message(self, *args):
@@ -29,14 +32,16 @@ class SiteHandler(SimpleHTTPRequestHandler):
 
 
 @contextmanager
-def serve():
-    if not (SITE / "index.html").is_file():
-        raise FileNotFoundError(f"Build {SITE} before testing.")
-    for wasm in SITE.rglob("*.wasm"):
-        print(f"{wasm.name}: {wasm.stat().st_size:,} bytes")
+def serve(site=SITE):
+    if not (site / "index.html").is_file():
+        raise FileNotFoundError(f"Build {site} before testing.")
+    if site == SITE:
+        version = json.loads((site / "version.json").read_text())["version"]
+        for wasm in (site / "assets" / version).glob("*.wasm"):
+            print(f"{wasm.name}: {wasm.stat().st_size:,} bytes")
 
     def handler(*args):
-        return SiteHandler(*args, directory=str(SITE))
+        return SiteHandler(*args, directory=str(site))
 
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         Thread(target=server.serve_forever, daemon=True).start()
@@ -49,6 +54,107 @@ def serve():
 def click(page, button, state):
     page.locator("#" + button).click()
     expect(page.locator("body")).to_have_attribute("data-state", state, timeout=15_000)
+
+
+def check_updates(browser, debug):
+    # Serve the previous release, then deploy the real bundle while a tab is open.
+    current = json.loads((SITE / "version.json").read_text())["version"]
+    old = "000000000000-0000000000000000"
+    html = (SITE / "index.html").read_text(encoding="utf-8")
+    cached = html.replace(current, old)
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        assets = root / "assets"
+        for version in (old, current):
+            shutil.copytree(SITE / "assets" / current, assets / version)
+        (root / "index.html").write_text(cached, encoding="utf-8")
+        (root / "version.json").write_text(json.dumps({"version": old}), encoding="utf-8")
+        with serve(root) as url:
+            context = browser.new_context()
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            requests = []
+            context.on("request", lambda r: requests.append(r.url))
+            with page.expect_response("**/version.json?*"):
+                page.goto(url)
+            notice = page.locator("#update-notice")
+            apply = page.locator("#apply-update")
+            source = page.locator("#source")
+            expect(notice).not_to_be_visible()
+            source.fill('puts "before"')
+            if debug:
+                page.locator('#gutter button[data-line="1"]').click()
+                click(page, "debug", "paused")
+
+            (root / "index.html").write_text(html, encoding="utf-8")
+            (root / "version.json").write_bytes((SITE / "version.json").read_bytes())
+            page.evaluate("window.dispatchEvent(new Event('focus'))")
+            expect(notice).to_be_visible()
+            if debug:
+                expect(apply).to_be_disabled()
+                expect(page.locator("body")).to_have_attribute("data-state", "paused")
+                click(page, "continue", "done")
+            page.locator("#later").click()
+            expect(notice).not_to_be_visible()
+            expect(page.locator("#show-update")).to_be_visible()
+            # An old tab must request only its own Worker and VM, even after a deploy.
+            click(page, "run", "done")
+            expect(page.locator("#console")).to_have_text("before")
+            assert not any("/assets/" + current + "/" in target for target in requests)
+            page.locator("#show-update").click()
+            expect(apply).to_be_enabled()
+
+            # A failed flush must leave the live editor and its draft intact.
+            page.evaluate("""() => {
+                window.originalSetItem = Storage.prototype.setItem;
+                Storage.prototype.setItem = () => { throw new DOMException('full', 'QuotaExceededError'); };
+            }""")
+            source.fill('puts "unsaved"')
+            apply.click()
+            expect(notice).to_contain_text("更新を中止")
+            expect(source).to_have_value('puts "unsaved"')
+            page.evaluate("() => { Storage.prototype.setItem = window.originalSetItem; }")
+            # Exercise the update click within the normal autosave debounce window.
+            requests.clear()
+            with page.expect_navigation():
+                page.evaluate("""() => {
+                    const editor = document.getElementById('source');
+                    editor.value = 'puts "restored"';
+                    editor.dispatchEvent(new Event('input'));
+                    document.getElementById('apply-update').click();
+                }""")
+            expect(source).to_have_value('puts "restored"')
+            expect(notice).not_to_be_visible()
+            expect(page.locator("#console")).to_be_empty()
+            assert url + "?refresh=" + current in requests
+            assert not any("/assets/" + old + "/" in target for target in requests)
+            assert page.url == url
+            click(page, "run", "done")
+            expect(page.locator("#console")).to_have_text("restored")
+            assert not errors, errors
+            context.close()
+
+            # Remove the old release while another editor is open. Starting the
+            # VM must offer the update instead of falling back to a different VM.
+            page = browser.new_page()
+            page.route(url, lambda route: route.fulfill(content_type="text/html", body=cached))
+            page.goto(url)
+            page.locator("#later").click()
+            (assets / old / "worker.js").rename(root / "removed-worker.js")
+            click(page, "run", "error")
+            expect(page.locator("#update-notice")).to_contain_text("実行環境")
+            page.close()
+
+            # Pages may evict the old bundle before a cached index.html expires.
+            page = browser.new_page()
+            stale = cached.replace(old, "111111111111-1111111111111111")
+            page.route(url, lambda route: route.fulfill(content_type="text/html", body=stale))
+            page.goto(url, wait_until="commit")
+            expect(page.locator("#run")).to_be_enabled(timeout=10_000)
+            assert current in page.locator("#app").get_attribute("src")
+            page.close()
+    print("PASS version isolation, update notification, save guard and stale entry recovery")
 
 
 def check_projects(page, debug):
@@ -360,7 +466,7 @@ class Session:
     def __init__(self, page):
         self.page = page
         page.evaluate("""async () => {
-            const {createSession} = await import(new URL('./runtime.js', location.href));
+            const {createSession} = await import(new URL('./runtime.js', document.getElementById('app').src));
             window.session = createSession(event => {
                 if (event.type === 'output') window.output += event.text;
                 else window.result = event;
@@ -437,7 +543,7 @@ def check_files(vm):
 
 def check_examples(vm, debug):
     examples = vm.page.evaluate("""async () => {
-        const {examples} = await import(new URL('./examples.js', location.href));
+        const {examples} = await import(new URL('./examples.js', document.getElementById('app').src));
         return examples.filter(item => item.available);
     }""")
     assert {item["category"] for item in examples} == {"文法", "ライブラリ"}
@@ -561,7 +667,7 @@ def check_timeout(vm, debug):
     if debug:
         vm.start("puts 42", 1, debug=True)
     timer = vm.page.evaluate("""async () => {
-        const {createSession} = await import(new URL('./runtime.js', location.href));
+        const {createSession} = await import(new URL('./runtime.js', document.getElementById('app').src));
         return new Promise((resolve, reject) => {
             const guard = setTimeout(() => reject(Error('Worker deadline missed')), 15000);
             const start = performance.now();
@@ -596,9 +702,16 @@ def main():
         page.on("pageerror", lambda e: errors.append(str(e)))
         requests = []
         page.context.on("request", lambda r: requests.append((r.method, r.url)))
-        page.goto(url)
+        with page.expect_response("**/version.json?*") as check:
+            page.goto(url)
+        assert check.value.ok
+        version = check.value.json()["version"]
+        assert re.fullmatch(r"[0-9a-f]{12}-[0-9a-f]{16}", version)
+        bundle = url + "assets/" + version + "/"
+        assert page.locator("#app").evaluate("el => el.src") == bundle + "app.js"
+        expect(page.locator("#update-notice")).not_to_be_visible()
         debug = page.evaluate("""async () => {
-            const {supportsDebug} = await import(new URL('./runtime.js', location.href));
+            const {supportsDebug} = await import(new URL('./runtime.js', document.getElementById('app').src));
             return supportsDebug();
         }""")
         print(args.browser, browser.version, "JSPI:", debug)
@@ -615,7 +728,7 @@ def main():
             check_debug(vm)
         check_timeout(vm, debug)
         for name in (["run", "debug"] if debug else ["run"]):
-            response = page.request.head(page.url.rsplit("/", 1)[0] + "/" + name + ".wasm")
+            response = page.request.head(bundle + name + ".wasm")
             assert response.ok and response.headers["content-type"].startswith("application/wasm")
         if debug:
             page.add_init_script("""
@@ -626,8 +739,14 @@ def main():
             page.reload()
             check_ui(page, False)
         for method, target in requests:
-            assert method == "GET" and target.startswith(url) and not urlsplit(target).query, target
+            assert method == "GET", target
+            if target.startswith(url + "version.json?"):
+                assert re.fullmatch(r"t=[0-9]+", urlsplit(target).query), target
+            else:
+                assert target == url or (target.startswith(bundle) and not urlsplit(target).query), target
         assert not errors, errors
+        if not args.url:
+            check_updates(browser, debug)
         browser.close()
         print("PASS")
 

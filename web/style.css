@@ -340,3 +340,26 @@ a:hover { color: white; }
   #hint, #unsupported { width: 100%; }
   #save-status { margin-left: 0; max-width: 70%; }
 }
+
+#update-notice:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .6rem;
+  padding: .65rem 1rem;
+  margin-bottom: .8rem;
+  border: 1px solid #395976;
+  border-radius: .7rem;
+  background: #182a3e;
+  font-size: .9rem;
+}
+#update-message { margin-right: auto; }
+#apply-update, #later, #show-update { padding: .4rem .8rem; }
+#apply-update:enabled { background: #b7d9ff; color: #121b29; }
+#show-update { color: #b7d9ff; }
+@media (max-width: 660px) {
+  #update-message { width: 100%; }
+}
+@media (min-width: 931px) {
+  #update-notice:not([hidden]) + main { height: calc(100dvh - 12.2rem); }
+}

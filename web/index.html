@@ -5,11 +5,26 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#12151c">
   <title>mruby Wasm Playground</title>
-  <link rel="stylesheet" href="./style.css">
-  <link rel="stylesheet" href="./examples.css">
-  <script type="module" src="./app.js"></script>
+  <script>
+    // A cached entry point can outlive its bundle on Pages. Retry only
+    // before the editor starts, and never loop on network failures.
+    window.addEventListener('error', event => {
+      if (event.target.id !== 'app') return;
+      const url = new URL(location.href);
+      const retry = url.searchParams.has('refresh');
+      url.searchParams.set('refresh', Date.now());
+      if (!retry) return location.replace(url);
+      const link = document.getElementById('retry-load');
+      link.href = url;
+      link.hidden = false;
+    }, true);
+  </script>
+  <link rel="stylesheet" href="./assets/@VERSION@/style.css">
+  <link rel="stylesheet" href="./assets/@VERSION@/examples.css">
+  <script type="module" id="app" src="./assets/@VERSION@/app.js"></script>
 </head>
 <body data-state="idle">
+  <a id="retry-load" hidden>読み込みに失敗しました。再試行する</a>
   <header>
     <h1>
       <svg class="gem" viewBox="0 0 40 36" aria-hidden="true">
@@ -22,6 +37,7 @@
       mruby <span>Wasm Playground</span>
     </h1>
     <select id="projects" aria-label="作業領域を切り替え" hidden></select>
+    <button id="show-update" type="button" hidden>更新あり</button>
     <div class="actions">
       <button id="examples" type="button" aria-haspopup="dialog" disabled>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1Zm0 0v14"/></svg>
@@ -45,6 +61,11 @@
       </button>
     </div>
   </header>
+  <div id="update-notice" hidden>
+    <span id="update-message" role="status">新しいバージョンがあります。</span>
+    <button id="apply-update" type="button">保存して更新</button>
+    <button id="later" type="button">あとで</button>
+  </div>
   <main>
     <section class="editor" aria-label="エディター">
       <div class="bar files">
@@ -73,7 +94,7 @@
         <div class="code">
           <div id="marker" hidden></div>
           <pre id="colors" aria-hidden="true"></pre>
-          <textarea id="source" aria-label="Ruby ソースコード" wrap="off"
+          <textarea readonly id="source" aria-label="Ruby ソースコード" wrap="off"
             spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off">def calc(x)
   y = x * 2
   puts y
@@ -90,7 +111,7 @@ calc(21)</textarea>
     </section>
     <section class="input">
       <h2 class="bar"><label for="stdin">標準入力</label></h2>
-      <textarea id="stdin" placeholder="gets で読み込む内容を実行前に入力" spellcheck="false"></textarea>
+      <textarea readonly id="stdin" placeholder="gets で読み込む内容を実行前に入力" spellcheck="false"></textarea>
     </section>
     <section class="output">
       <div class="bar">
@@ -171,7 +192,7 @@ calc(21)</textarea>
   </dialog>
   <footer>
     <span>ブラウザ内で実行 · 制限時間 10 秒</span>
-    <a href="./LICENSES.txt" target="_blank" rel="noopener">ライセンス</a>
+    <a href="./assets/@VERSION@/LICENSES.txt" target="_blank" rel="noopener">ライセンス</a>
   </footer>
 </body>
 </html>
