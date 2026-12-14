@@ -26,6 +26,7 @@ EM_ASYNC_JS(int, snapshot_pause, (void), {
   return await Module.pause(Module.snapshot);
 });
 #include "debugger.h"
+#include "terminal.h"
 #endif
 
 EM_JS(void, write_bytes, (const char *bytes, size_t length, int err), {
@@ -120,7 +121,7 @@ load_source(mrb_state *mrb, const struct source_file *file, mrb_bool check)
 
 EMSCRIPTEN_KEEPALIVE int
 run_ruby(int file_count, const char *paths, const char *sources, const char *stdin_text,
-         const char *breakpoints, int check_only)
+         const char *breakpoints, int check_only, int debug, int terminal)
 {
   if (file_count < 1 || file_count > MAX_FILES) return 1;
   /* The worker supplies one NUL-terminated string per file in each buffer,
@@ -148,7 +149,8 @@ run_ruby(int file_count, const char *paths, const char *sources, const char *std
     input = stdin_text;
     install_console(mrb);
 #ifdef WEB_DEBUG
-    debug_setup(mrb, files, file_count, breakpoints);
+    if (terminal) install_terminal(mrb);
+    if (debug) debug_setup(mrb, files, file_count, breakpoints);
 #endif
     for (int i = 0; i < file_count && !mrb->exc && !failed; i++) {
       failed = load_source(mrb, &files[i], FALSE);

@@ -109,6 +109,25 @@ end`,
 
 const libraries = [
   {
+    id: 'terminal', title: '対話モード · キーで移動',
+    keywords: 'ターミナル 操作 リアルタイム ゲーム ANSI Terminal.read_key',
+    description: 'コンソールの「対話モード」をオンにして実行します。左右の矢印キーで @ を移動し、q で終了します。通常実行では開始位置だけを表示します。',
+    source: `x = 5
+loop do
+  line = "." * x + "@" + "." * (10 - x)
+  unless Object.const_defined?(:Terminal)
+    puts line
+    break
+  end
+  print "\\e[H", line
+  key = Terminal.read_key
+  break if key == "q"
+  x -= 1 if key == "\\e[D" && x > 0
+  x += 1 if key == "\\e[C" && x < 10
+end`,
+    expected: '.....@.....\n', line: 4, variables: ['line']
+  },
+  {
     id: 'array', title: 'Array · 重複を除く',
     keywords: '配列 Array#uniq Array#join 重複排除 一意',
     description: 'uniq は各値が最初に現れた順序を保ちます。元の配列と作り直した配列の要素数を比べてみます。',

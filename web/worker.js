@@ -10,9 +10,8 @@ function sourcePosition(source, line, byteColumn) {
   return { column: [...before].length + 1, offset: start + before.length };
 }
 
-// One worker and one VM per invocation. Only a stopped VM receives commands.
-self.onmessage = async ({ data: { id, files, stdin, debug, checkOnly } }) => {
-  self.onmessage = null;
+// One worker and one VM per invocation.
+self.onmessage = async ({ data: { id, files, stdin, debug, terminal, checkOnly } }) => {
   const send = event => postMessage({ id, ...event });
   let diagnostics = '';
   const errors = [];
@@ -49,23 +48,61 @@ self.onmessage = async ({ data: { id, files, stdin, debug, checkOnly } }) => {
     diagnostics += text + '\n';
   }
 
+  const keys = [];
+  let resume, wake;
+  let frame = performance.now();
+  self.onmessage = ({ data }) => {
+    if (data.id !== id) return;
+    if (resume) {
+      const mode = { continue: 0, step: 1, next: 2 }[data.command];
+      if (!Number.isInteger(mode)) return;
+      resume(mode);
+      resume = null;
+    } else if (terminal && typeof data.key === 'string') {
+      if (wake) wake(data.key);
+      else if (keys.length < 128) keys.push(data.key);
+    }
+  };
+
   function pause(snapshot) {
     flush();
     return new Promise(resolve => {
-      self.onmessage = ({ data }) => {
-        if (data.id !== id) return;
-        self.onmessage = null;
-        resolve({ continue: 0, step: 1, next: 2 }[data.command]);
-      };
+      resume = resolve;
       send(snapshot);
     });
   }
 
+  async function waitKey(ms, sleepOnly) {
+    flush();
+    send({ type: 'waiting' });
+    const key = await new Promise(resolve => {
+      let timer;
+      function finish(value) {
+        clearTimeout(timer);
+        wake = null;
+        resolve(value);
+      }
+      // Yield to the worker event queue even on a zero-timeout poll.
+      if (!sleepOnly && keys.length) setTimeout(() => finish(keys.shift()), 0);
+      else {
+        if (!sleepOnly) wake = finish;
+        if (ms >= 0) timer = setTimeout(() => finish(null), ms);
+      }
+    });
+    const now = performance.now();
+    if (now - frame >= 16) {
+      bytes = 0;
+      frame = now;
+    }
+    send({ type: 'awake' });
+    return key;
+  }
+
   let vm;
   try {
-    const { default: createVM } = debug ? await import('./debug.mjs') : await import('./run.mjs');
+    const { default: createVM } = debug || terminal ? await import('./debug.mjs') : await import('./run.mjs');
     vm = await createVM({
-      writeBytes, printErr, pause,
+      writeBytes, printErr, pause, waitKey,
       syntaxError(file, line, byteColumn, reason) {
         const source = files.find(f => f.path === file).source;
         const pos = sourcePosition(source, line, byteColumn);
@@ -81,9 +118,9 @@ self.onmessage = async ({ data: { id, files, stdin, debug, checkOnly } }) => {
     const points = debug ? files.flatMap(({ breakpoints = [] }, index) =>
       breakpoints.map(line => index + ':' + line)).join(',') : '';
     const result = await vm.ccall('run_ruby', 'number',
-      ['number', 'array', 'array', 'array', 'array', 'number'],
+      ['number', 'array', 'array', 'array', 'array', 'number', 'number', 'number'],
       [files.length, pack(files.map(f => f.path)), pack(files.map(f => f.source)),
-        pack([stdin]), pack([points]), Number(checkOnly)], { async: debug });
+        pack([stdin]), pack([points]), Number(checkOnly), Number(debug), Number(terminal)], { async: debug || terminal });
     flush();
     if (result) {
       // The last mruby frame (unindented) is the site of the exception.

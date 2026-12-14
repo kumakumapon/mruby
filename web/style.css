@@ -363,3 +363,29 @@ a:hover { color: white; }
 @media (min-width: 931px) {
   #update-notice:not([hidden]) + main { height: calc(100dvh - 12.2rem); }
 }
+
+.mode { margin-left: auto; margin-right: .7rem; color: #b7d9ff; font-size: .8rem; cursor: pointer; }
+.mode input { vertical-align: middle; accent-color: #7de0be; }
+.interactive .input { display: none; }
+.interactive #console { white-space: pre; font: 13px/1.35 var(--mono); background: #0b1018; padding: .65rem; }
+.interactive #console:focus { outline: 2px solid #7de0be; outline-offset: -2px; }
+#terminal-keys:not([hidden]) { display: flex; gap: .3rem; padding: .55rem; flex-wrap: wrap; align-items: center; }
+#terminal-keys span { color: var(--muted); font-size: .75rem; margin-right: auto; }
+#terminal-keys button { padding: .45rem .55rem; }
+.interactive main {
+  grid-template-columns: minmax(0, 1fr) minmax(23rem, 36%) minmax(17rem, 23%);
+  grid-template-rows: 100%;
+  grid-template-areas: "editor output debug";
+}
+@media (max-width: 1100px) {
+  .interactive main {
+    height: auto;
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: max(36rem, 75dvh) auto;
+    grid-template-areas: "editor output" "debug debug";
+  }
+}
+@media (max-width: 760px) {
+  .interactive main { grid-template-columns: 100%; grid-template-rows: 45dvh 36rem auto; grid-template-areas: "editor" "output" "debug"; }
+  .interactive #console { font-size: 12px; }
+}
