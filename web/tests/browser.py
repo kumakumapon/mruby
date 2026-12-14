@@ -157,6 +157,66 @@ def check_updates(browser, debug):
     print("PASS version isolation, update notification, save guard and stale entry recovery")
 
 
+def check_terminal(page):
+    mode = page.locator("#terminal")
+    source = page.locator("#source")
+    out = page.locator("#console")
+    mode.check()
+    source.fill('print "name? "; puts gets.chomp.upcase')
+    click(page, "run", "running")
+    expect(out).to_be_focused()
+    expect(out).to_contain_text("name?")
+    page.keyboard.type("abc")
+    page.keyboard.press("Backspace")
+    page.keyboard.press("Enter")
+    expect(out).to_contain_text("AB")
+    expect(mode).to_be_enabled()
+
+    source.fill(r'''print "old\e[2J\e[H\e[92mREADY\e[0m"
+if IO.select([STDIN], nil, nil, 2)
+  a = STDIN.sysread(1)
+  b = STDIN.sysread(2)
+  print "\e[H#{b}\e[K" if a == "\e"
+end''')
+    click(page, "run", "running")
+    expect(out).to_have_text("READY")
+    expect(out.locator("span").first).to_have_css("color", "rgb(80, 239, 150)")
+    page.keyboard.press("ArrowLeft")
+    expect(out).to_have_text("[D")
+    expect(mode).to_be_enabled()
+
+    source.fill('print "key"\nk = Terminal.read_key\nputs k\nputs "finished"')
+    point = page.locator('#gutter button[data-line="3"]')
+    point.click()
+    click(page, "debug", "running")
+    expect(out).to_have_text("key")
+    page.keyboard.press("z")
+    expect(page.locator("body")).to_have_attribute("data-state", "paused")
+    expect(page.locator("#locals")).to_contain_text("z")
+    click(page, "continue", "done")
+    expect(out).to_contain_text("finished")
+    point.click()
+
+    # Exceed both regular limits while yielding to the browser each frame.
+    source.fill(r'''110.times do |i|
+  print "\e[H", "a" * 650, "\n", i
+  Terminal.sleep(100)
+end
+print "\e[2Jcomplete"
+Terminal.read_key''')
+    click(page, "run", "running")
+    expect(out).to_have_text("complete", timeout=20000)
+    click(page, "stop", "stopped")
+    source.fill("Terminal.read_key(5); loop {}")
+    click(page, "run", "error")
+    expect(out).to_contain_text("10 秒")
+    mode.uncheck()
+    source.fill('puts "normal"')
+    click(page, "run", "done")
+    expect(out).to_have_text("normal")
+    print("PASS terminal input, ANSI, debugger, frame limits, stop and recovery")
+
+
 def check_projects(page, debug):
     key = "mruby-playground:workspaces"
 
@@ -716,6 +776,8 @@ def main():
         }""")
         print(args.browser, browser.version, "JSPI:", debug)
         assert debug or args.browser != "chromium", "Chromium CI must exercise JSPI"
+        if debug:
+            check_terminal(page)
         check_projects(page, debug)
         check_ui(page, debug)
         check_examples_ui(page, debug)
@@ -737,6 +799,7 @@ def main():
                 delete WebAssembly.promising;
             """)
             page.reload()
+            expect(page.locator("#terminal")).to_be_disabled()
             check_ui(page, False)
         for method, target in requests:
             assert method == "GET", target

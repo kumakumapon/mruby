@@ -104,7 +104,7 @@ calc(21)</textarea>
       </div>
       <div class="editor-info">
         <span id="hint">行番号を押してブレークポイントを設定</span>
-        <span id="unsupported" hidden>WebAssembly JSPI に未対応のため、デバッグは利用できません。</span>
+        <span id="unsupported" hidden>WebAssembly JSPI に未対応のため、デバッグ・対話モードは利用できません。</span>
         <span id="save-status" role="status">自動保存 · この端末</span>
         <span id="position"></span>
       </div>
@@ -116,9 +116,16 @@ calc(21)</textarea>
     <section class="output">
       <div class="bar">
         <h2><span class="prompt">&gt;_</span> コンソール</h2>
+        <label class="mode"><input type="checkbox" id="terminal" autocomplete="off"> 対話モード</label>
         <button id="clear" class="link" type="button">クリア</button>
       </div>
       <pre id="console" aria-label="コンソール出力" tabindex="0" data-empty="実行結果がここに表示されます"></pre>
+      <div id="terminal-keys" hidden>
+        <span>画面を選択してキー入力</span>
+        <button data-key="ArrowLeft">←</button><button data-key="ArrowUp">↑</button>
+        <button data-key="ArrowDown">↓</button><button data-key="ArrowRight">→</button>
+        <button data-key=" ">Space</button><button data-key="Enter">Enter</button>
+      </div>
     </section>
     <aside>
       <h2 class="bar">デバッガー <span id="location"></span></h2>
@@ -191,7 +198,7 @@ calc(21)</textarea>
     </form>
   </dialog>
   <footer>
-    <span>ブラウザ内で実行 · 制限時間 10 秒</span>
+    <span>ブラウザ内で実行 · <span id="limit">制限時間 10 秒</span></span>
     <a href="./assets/@VERSION@/LICENSES.txt" target="_blank" rel="noopener">ライセンス</a>
   </footer>
 </body>

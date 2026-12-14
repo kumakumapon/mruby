@@ -75,13 +75,13 @@ export function createSession(report) {
     }), remaining);
   }
 
-  function start({ source, stdin = '', debug = false, breakpoints = [], checkOnly = false,
+  function start({ source, stdin = '', debug = false, terminal = false, breakpoints = [], checkOnly = false,
                    files = [{ path: 'main.rb', source, breakpoints }] }) {
     if (worker) finish({ type: 'stopped' });
     const error = validateProject(files, stdin);
     if (error) return finish({ type: 'error', message: error });
-    if (checkOnly) debug = false;
-    if (debug && !supportsDebug()) {
+    if (checkOnly) debug = terminal = false;
+    if ((debug || terminal) && !supportsDebug()) {
       return finish({ type: 'error', message: 'このブラウザーは JSPI に対応していません。' });
     }
 
@@ -96,6 +96,14 @@ export function createSession(report) {
       };
       worker.onmessage = ({ data }) => {
         if (!worker || data.id !== run) return;
+        // Only a suspended terminal call can disable the watchdog. Re-arm
+        // before returning to user code, even for a non-blocking poll.
+        if (terminal && (data.type === 'waiting' || data.type === 'awake')) {
+          clearTimeout(timer);
+          remaining = timeout;
+          if (data.type === 'awake') arm();
+          return;
+        }
         if (data.type === 'paused') {
           clearTimeout(timer);
           remaining -= performance.now() - started;
@@ -107,7 +115,7 @@ export function createSession(report) {
       };
       arm();
       // Structured cloning freezes this run's source order and breakpoints.
-      worker.postMessage({ id, files, stdin, debug, checkOnly });
+      worker.postMessage({ id, files, stdin, debug, terminal, checkOnly });
     } catch (error) {
       finish({ type: 'error', message: error.message });
     }
@@ -120,5 +128,9 @@ export function createSession(report) {
     worker.postMessage({ id: run, command });
   }
 
-  return { start, resume, stop() { if (worker) finish({ type: 'stopped' }); } };
+  function key(value) {
+    if (worker && !paused) worker.postMessage({ id: run, key: value });
+  }
+
+  return { start, resume, key, stop() { if (worker) finish({ type: 'stopped' }); } };
 }

@@ -1,3 +1,4 @@
+import { setupTerminal } from './terminal.js';
 import { setupUpdates } from './updates.js';
 import { setupProjects } from './projects.js';
 import { createSession, supportsDebug } from './runtime.js';
@@ -8,6 +9,10 @@ const byId = id => document.getElementById(id);
 const output = byId('console');
 const canDebug = supportsDebug();
 const session = createSession(onEvent);
+const mode = byId('terminal');
+const screen = setupTerminal(output, session.key);
+mode.disabled = !canDebug;
+let interactive = false;
 let projects;
 const editor = setupEditor({
   onEdit: () => projects?.scheduleSave(),
@@ -42,6 +47,8 @@ function setState(state, event = {}) {
   output.dataset.empty = checked ? 'すべてのファイルの構文を確認しました。' : '実行結果がここに表示されます';
   byId('location').textContent = paused ? formatLocation(event) : '';
   for (const name of ['run', 'check', 'examples', 'project-menu', 'apply-update']) byId(name).disabled = busy;
+  mode.disabled = busy || !canDebug;
+  if (interactive && state === 'running') output.focus();
   byId('debug').disabled = busy || !canDebug;
   byId('stop').disabled = !busy;
   for (const name of ['step', 'next', 'continue']) byId(name).disabled = !paused;
@@ -101,6 +108,7 @@ function showError(event) {
 }
 
 function onEvent(event) {
+  if (interactive && event.type === 'output') return screen.write(event.text, event.stream);
   if (event.type === 'output') return writeOutput(event.text, event.stream);
   if (event.type === 'error') showError(event);
   if (event.loadFailed) checkAfterLoadFailure();
@@ -108,16 +116,17 @@ function onEvent(event) {
 }
 
 function start(debug, checkOnly = false) {
-  output.replaceChildren();
+  screen.clear();
+  interactive = mode.checked && !checkOnly;
   setState('running');
-  session.start({ files: editor.snapshot(), stdin: byId('stdin').value, debug, checkOnly });
+  session.start({ files: editor.snapshot(), stdin: interactive ? '' : byId('stdin').value, debug, checkOnly, terminal: interactive });
 }
 
 byId('check').onclick = () => start(false, true);
 byId('run').onclick = () => start(false);
 byId('debug').onclick = () => start(true);
 byId('stop').onclick = () => session.stop();
-byId('clear').onclick = () => output.replaceChildren();
+byId('clear').onclick = screen.clear;
 for (const command of ['step', 'next', 'continue']) {
   byId(command).onclick = () => {
     setState('running');
