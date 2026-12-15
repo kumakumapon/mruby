@@ -369,23 +369,83 @@ a:hover { color: white; }
 .interactive .input { display: none; }
 .interactive #console { white-space: pre; font: 13px/1.35 var(--mono); background: #0b1018; padding: .65rem; }
 .interactive #console:focus { outline: 2px solid #7de0be; outline-offset: -2px; }
-#terminal-keys:not([hidden]) { display: flex; gap: .3rem; padding: .55rem; flex-wrap: wrap; align-items: center; }
-#terminal-keys span { color: var(--muted); font-size: .75rem; margin-right: auto; }
-#terminal-keys button { padding: .45rem .55rem; }
+[hidden], #divider { display: none; }
 .interactive main {
-  grid-template-columns: minmax(0, 1fr) minmax(23rem, 36%) minmax(17rem, 23%);
+  grid-template-columns: minmax(0, var(--pane)) .75rem minmax(0, var(--other)) .75rem minmax(17rem, 23%);
   grid-template-rows: 100%;
-  grid-template-areas: "editor output debug";
+  grid-template-areas: "editor divider output . debug";
+  gap: 0;
 }
+.interactive #divider {
+  display: grid;
+  grid-area: divider;
+  place-items: center;
+  cursor: col-resize;
+  touch-action: none;
+}
+#divider::after { content: ""; background: #58667c; width: 3px; height: 3rem; border-radius: 2px; }
+#divider:hover::after { background: #7de0be; }
+.interactive #console[data-theme=paper] { background: #f9f7ef; color: #20252d; }
+.interactive #console[data-theme=green] { background: #051a14; color: #8ffac0; }
+.interactive #console { min-height: 0; font-variant-ligatures: none; }
+.interactive .output .bar { padding: .4rem .65rem; flex-wrap: wrap; height: auto; }
+#terminal-tools:not([hidden]), #terminal-keys:not([hidden]) {
+  display: flex; gap: .35rem; padding: .5rem;
+  flex-wrap: wrap; align-items: center; background: #151c28;
+}
+#terminal-tools button, #terminal-keys button, #history-dialog button {
+  padding: .35rem .55rem; font-size: .8rem;
+}
+#term-stop { color: #ff8395; margin-left: auto; }
+#tape-status { font-size: .75rem; color: #7de0be; }
+#terminal-keys button { flex: auto; min-height: 2.5rem; touch-action: none; user-select: none; }
+#terminal-keys .held { background: #7de0be; color: #08131b; }
+body.expanded { overflow: hidden; }
+.output.expanded { position: fixed; inset: 0; z-index: 20; border-radius: 0; }
+.output.expanded #terminal-keys { justify-content: center; }
+.output.expanded #terminal-keys button { max-width: 6rem; }
+#term-dialog, #history-dialog {
+  color: inherit; background: var(--panel); border: 1px solid #46546b;
+  padding: 1.25rem; border-radius: .85rem; width: min(25rem, 94vw);
+}
+#term-dialog::backdrop, #history-dialog::backdrop { background: #05080ed1; }
+#term-dialog form, #term-dialog fieldset { display: grid; gap: .7rem; font-size: .88rem; }
+#term-dialog label { display: flex; align-items: center; gap: .5rem; }
+#term-dialog select, #term-dialog input[type=number] {
+  background: #222936; border: 1px solid #44536b; border-radius: .4rem; padding: .4rem; margin-left: auto;
+}
+#term-dialog fieldset { border: 1px solid #44536b; border-radius: .5rem; }
+#term-dialog p { color: var(--muted); font-size: .8rem; }
+#term-dialog button[value=save] { color: #102336; background: #b7d9ff; }
+.dimensions { display: flex; justify-content: space-between; }
+#history-dialog { width: min(54rem, 94vw); }
+#history-text { display: block; width: 100%; height: 55dvh; margin: 1rem 0; }
 @media (max-width: 1100px) {
   .interactive main {
-    height: auto;
-    grid-template-columns: 1fr 1fr;
-    grid-template-rows: max(36rem, 75dvh) auto;
-    grid-template-areas: "editor output" "debug debug";
+    height: auto; grid-template-columns: minmax(0, var(--pane)) .75rem minmax(0, var(--other));
+    grid-template-rows: max(39rem, 75dvh) auto; row-gap: .75rem;
+    grid-template-areas: "editor divider output" "debug debug debug";
   }
 }
 @media (max-width: 760px) {
-  .interactive main { grid-template-columns: 100%; grid-template-rows: 45dvh 36rem auto; grid-template-areas: "editor" "output" "debug"; }
-  .interactive #console { font-size: 12px; }
+  .interactive #divider { display: none; }
+  .interactive main { grid-template-columns: 100%; grid-template-rows: 45dvh 40rem auto; grid-template-areas: "editor" "output" "debug"; }
+
+}
+@media (max-width: 760px), (pointer: coarse) {
+  #terminal-keys:not([hidden]) {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-areas: ". up . pause quit enter" "left down right rotate drop drop";
+  }
+  #terminal-keys button, .output.expanded #terminal-keys button { min-height: 44px; max-width: none; padding-inline: .2rem; }
+  #terminal-keys [data-key=ArrowLeft] { grid-area: left; }
+  #terminal-keys [data-key=ArrowUp] { grid-area: up; }
+  #terminal-keys [data-key=ArrowRight] { grid-area: right; }
+  #terminal-keys [data-key=ArrowDown] { grid-area: down; }
+  #terminal-keys [data-key=x] { grid-area: rotate; color: #b7d9ff; }
+  #terminal-keys [data-key=" "] { grid-area: drop; color: #7de0be; }
+  #terminal-keys [data-key=Enter] { grid-area: enter; }
+  #terminal-keys [data-key=p] { grid-area: pause; }
+  #terminal-keys [data-key=q] { grid-area: quit; }
 }

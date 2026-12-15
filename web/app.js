@@ -10,13 +10,13 @@ const output = byId('console');
 const canDebug = supportsDebug();
 const session = createSession(onEvent);
 const mode = byId('terminal');
-const screen = setupTerminal(output, session.key);
+const screen = setupTerminal(output, session.key, () => projects?.scheduleSave());
 mode.disabled = !canDebug;
 let interactive = false;
 let projects;
 const editor = setupEditor({
   onEdit: () => projects?.scheduleSave(),
-  canDebug,
+  canDebug, screen,
   onChange(switched) {
     if (switched || byId('diagnostic')) output.replaceChildren();
     setState('idle');
@@ -43,6 +43,7 @@ function setState(state, event = {}) {
   const busy = paused || state === 'running';
   const checked = state === 'done' && event.checkOnly;
   document.body.dataset.state = state;
+  screen.state(state);
   byId('status').textContent = checked ? '構文 OK' : labels[state];
   output.dataset.empty = checked ? 'すべてのファイルの構文を確認しました。' : '実行結果がここに表示されます';
   byId('location').textContent = paused ? formatLocation(event) : '';
@@ -108,6 +109,8 @@ function showError(event) {
 }
 
 function onEvent(event) {
+  if (event.type === 'playback') return screen.playback(event);
+  if (event.type === 'tone') return screen.tone(event);
   if (interactive && event.type === 'output') return screen.write(event.text, event.stream);
   if (event.type === 'output') return writeOutput(event.text, event.stream);
   if (event.type === 'error') showError(event);
@@ -118,8 +121,9 @@ function onEvent(event) {
 function start(debug, checkOnly = false) {
   screen.clear();
   interactive = mode.checked && !checkOnly;
+  const inputLog = interactive ? screen.begin() : undefined;
   setState('running');
-  session.start({ files: editor.snapshot(), stdin: interactive ? '' : byId('stdin').value, debug, checkOnly, terminal: interactive });
+  session.start({ files: editor.snapshot(), stdin: interactive ? '' : byId('stdin').value, debug, checkOnly, terminal: interactive, inputLog });
 }
 
 byId('check').onclick = () => start(false, true);

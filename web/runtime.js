@@ -75,7 +75,7 @@ export function createSession(report) {
     }), remaining);
   }
 
-  function start({ source, stdin = '', debug = false, terminal = false, breakpoints = [], checkOnly = false,
+  function start({ source, stdin = '', debug = false, terminal = false, inputLog, breakpoints = [], checkOnly = false,
                    files = [{ path: 'main.rb', source, breakpoints }] }) {
     if (worker) finish({ type: 'stopped' });
     const error = validateProject(files, stdin);
@@ -104,6 +104,7 @@ export function createSession(report) {
           if (data.type === 'awake') arm();
           return;
         }
+        if (terminal && (data.type === 'tone' || data.type === 'playback')) return report(data);
         if (data.type === 'paused') {
           clearTimeout(timer);
           remaining -= performance.now() - started;
@@ -115,7 +116,7 @@ export function createSession(report) {
       };
       arm();
       // Structured cloning freezes this run's source order and breakpoints.
-      worker.postMessage({ id, files, stdin, debug, terminal, checkOnly });
+      worker.postMessage({ id, files, stdin, debug, terminal, inputLog, checkOnly });
     } catch (error) {
       finish({ type: 'error', message: error.message });
     }
@@ -128,8 +129,8 @@ export function createSession(report) {
     worker.postMessage({ id: run, command });
   }
 
-  function key(value) {
-    if (worker && !paused) worker.postMessage({ id: run, key: value });
+  function key(event) {
+    if (worker && (!paused || event.hidden != null)) worker.postMessage({ ...event, id: run });
   }
 
   return { start, resume, key, stop() { if (worker) finish({ type: 'stopped' }); } };

@@ -113,18 +113,55 @@ calc(21)</textarea>
       <h2 class="bar"><label for="stdin">標準入力</label></h2>
       <textarea readonly id="stdin" placeholder="gets で読み込む内容を実行前に入力" spellcheck="false"></textarea>
     </section>
+    <div id="divider" role="separator" aria-label="ペインの境界" aria-orientation="vertical" tabindex="0"></div>
     <section class="output">
       <div class="bar">
         <h2><span class="prompt">&gt;_</span> コンソール</h2>
         <label class="mode"><input type="checkbox" id="terminal" autocomplete="off"> 対話モード</label>
         <button id="clear" class="link" type="button">クリア</button>
       </div>
+      <div id="terminal-tools" hidden>
+        <button id="term-settings">画面設定</button>
+        <button id="term-history">履歴</button>
+        <button id="term-full" aria-pressed="false">全画面</button>
+        <button id="term-stop">停止</button>
+        <span id="tape-status" role="status"></span>
+      </div>
+      <dialog id="term-dialog" aria-label="ターミナル設定">
+        <form method="dialog">
+          <h2>ターミナル設定</h2>
+          <label>画面 <select id="preset"><option>80×25</option><option>80×40</option><option>カスタム</option></select></label>
+          <div class="dimensions">
+            <label>列 <input type="number" min="10" max="200" id="columns"></label>
+            <label>行 <input type="number" min="5" max="100" id="rows"></label>
+          </div>
+          <label>文字サイズ（px） <input id="font-size" type="number" min="8" max="36"></label>
+          <label><input type="checkbox" id="fit"> 画面に合わせる</label>
+          <label>配色 <select id="theme"><option value="night">ナイト</option><option value="paper">ペーパー</option><option value="green">グリーン</option></select></label>
+          <label><input type="checkbox" id="sound"> 効果音</label>
+          <label><input type="checkbox" id="gamepad"> 外部ゲームパッド</label>
+          <fieldset><legend>次の対話実行</legend>
+            <label><input type="checkbox" id="record-input"> キー操作を記録</label>
+            <label><input type="checkbox" id="play-input" disabled> 記録を再生</label>
+            <button type="button" id="forget-input">記録を消去</button>
+            <p>入力文字も含みます。このタブ内だけに保持し、作業領域の切り替えで消去します。</p>
+          </fieldset>
+          <button value="save">設定を適用</button>
+        </form>
+      </dialog>
+      <dialog id="history-dialog" aria-label="出力履歴">
+        <h2>出力履歴</h2>
+        <textarea id="history-text" readonly wrap="off" aria-label="履歴のテキスト"></textarea>
+        <button id="copy-text">コピー</button>
+        <button id="save-text">テキスト保存</button>
+        <button id="close-history">閉じる</button>
+      </dialog>
       <pre id="console" aria-label="コンソール出力" tabindex="0" data-empty="実行結果がここに表示されます"></pre>
       <div id="terminal-keys" hidden>
-        <span>画面を選択してキー入力</span>
+        <button data-key="p">P</button><button data-key="q">Q</button>
         <button data-key="ArrowLeft">←</button><button data-key="ArrowUp">↑</button>
         <button data-key="ArrowDown">↓</button><button data-key="ArrowRight">→</button>
-        <button data-key=" ">Space</button><button data-key="Enter">Enter</button>
+        <button data-key="x">X</button><button data-key=" ">Space</button><button data-key="Enter">Enter</button>
       </div>
     </section>
     <aside>

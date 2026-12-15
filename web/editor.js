@@ -16,7 +16,7 @@ function makeFile({ path, source = '', breakpoints = [] }) {
   return { path, source, breakpoints: stops, start: 0, end: 0, top: 0, left: 0 };
 }
 
-export function setupEditor({ canDebug, onChange, onEdit }) {
+export function setupEditor({ canDebug, onChange, onEdit, screen }) {
   const source = byId('source');
   const input = byId('stdin');
   const gutter = byId('gutter');
@@ -229,11 +229,13 @@ export function setupEditor({ canDebug, onChange, onEdit }) {
     if (project) {
       remember();
       project.stdin = input.value;
+      project.terminal = screen.settings();
     }
     project = workspaces[index];
     projects.value = index;
     projects.hidden = workspaces.length === 1;
     input.value = project.stdin;
+    screen.restore(project.terminal);
     const file = project.active ?? project.files.at(-1);
     project.active = null;
     select(file);
@@ -241,10 +243,10 @@ export function setupEditor({ canDebug, onChange, onEdit }) {
   }
   projects.onchange = () => switchProject(projects.selectedIndex);
 
-  function addProject({ files, label, stdin = '', active }) {
+  function addProject({ files, label, stdin = '', active, terminal }) {
     const entries = files.map(makeFile);
     const index = workspaces.length;
-    workspaces.push({ files: entries, stdin, label, active: entries.find(f => f.path === active) });
+    workspaces.push({ files: entries, stdin, label, terminal, active: entries.find(f => f.path === active) });
     projects.add(new Option(label, index));
   }
 
@@ -373,6 +375,7 @@ export function setupEditor({ canDebug, onChange, onEdit }) {
   function serialize(entry) {
     return {
       label: entry.label,
+      terminal: entry === project ? screen.settings() : entry.terminal,
       active: entry.active?.path ?? 'main.rb',
       stdin: entry === project ? input.value : entry.stdin,
       files: snapshot(entry)

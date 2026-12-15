@@ -1,3 +1,5 @@
+import { frameController } from './frame.js';
+
 // Prism reports one-based UTF-8 byte columns. Count code points for the
 // displayed column and UTF-16 code units for textarea.setSelectionRange().
 function sourcePosition(source, line, byteColumn) {
@@ -11,7 +13,7 @@ function sourcePosition(source, line, byteColumn) {
 }
 
 // One worker and one VM per invocation.
-self.onmessage = async ({ data: { id, files, stdin, debug, terminal, checkOnly } }) => {
+self.onmessage = async ({ data: { id, files, stdin, debug, terminal, inputLog, checkOnly } }) => {
   const send = event => postMessage({ id, ...event });
   let diagnostics = '';
   const errors = [];
@@ -40,7 +42,7 @@ self.onmessage = async ({ data: { id, files, stdin, debug, terminal, checkOnly }
     if (stream !== target) flush();
     stream = target;
     pending += decoder.decode(buffer);
-    if (pending.length >= 4096 || performance.now() - lastFlush >= 50) flush();
+    if (!terminal && (pending.length >= 4096 || performance.now() - lastFlush >= 50)) flush();
   }
 
   function printErr(text) {
@@ -48,61 +50,41 @@ self.onmessage = async ({ data: { id, files, stdin, debug, terminal, checkOnly }
     diagnostics += text + '\n';
   }
 
-  const keys = [];
-  let resume, wake;
+  let resume, hidden = false;
   let frame = performance.now();
+  const controller = frameController(send, inputLog, flush, () => {
+    const now = performance.now();
+    if (now - frame >= 16) {
+      bytes = 0;
+      frame = now;
+    }
+  });
   self.onmessage = ({ data }) => {
     if (data.id !== id) return;
+    if (data.hidden != null) hidden = data.hidden;
     if (resume) {
       const mode = { continue: 0, step: 1, next: 2 }[data.command];
       if (!Number.isInteger(mode)) return;
+      controller.suspend(hidden);
       resume(mode);
       resume = null;
-    } else if (terminal && typeof data.key === 'string') {
-      if (wake) wake(data.key);
-      else if (keys.length < 128) keys.push(data.key);
-    }
+    } else if (terminal) controller.input(data);
   };
 
   function pause(snapshot) {
     flush();
+    controller.suspend(true);
     return new Promise(resolve => {
       resume = resolve;
       send(snapshot);
     });
   }
 
-  async function waitKey(ms, sleepOnly) {
-    flush();
-    send({ type: 'waiting' });
-    const key = await new Promise(resolve => {
-      let timer;
-      function finish(value) {
-        clearTimeout(timer);
-        wake = null;
-        resolve(value);
-      }
-      // Yield to the worker event queue even on a zero-timeout poll.
-      if (!sleepOnly && keys.length) setTimeout(() => finish(keys.shift()), 0);
-      else {
-        if (!sleepOnly) wake = finish;
-        if (ms >= 0) timer = setTimeout(() => finish(null), ms);
-      }
-    });
-    const now = performance.now();
-    if (now - frame >= 16) {
-      bytes = 0;
-      frame = now;
-    }
-    send({ type: 'awake' });
-    return key;
-  }
-
   let vm;
   try {
     const { default: createVM } = debug || terminal ? await import('./debug.mjs') : await import('./run.mjs');
     vm = await createVM({
-      writeBytes, printErr, pause, waitKey,
+      writeBytes, printErr, pause, flush, ...controller.api,
       syntaxError(file, line, byteColumn, reason) {
         const source = files.find(f => f.path === file).source;
         const pos = sourcePosition(source, line, byteColumn);
