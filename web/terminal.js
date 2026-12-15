@@ -7,7 +7,8 @@ const clamp = (n, min, max, fallback) => Number.isInteger(n) ? Math.max(min, Mat
 export function terminalSettings(value) {
   const v = value || {};
   return {
-    enabled: v.enabled === true,
+    enabled: v.enabled === true && v.graphics !== true,
+    graphics: v.graphics === true,
     columns: clamp(v.columns, 10, 200, 80),
     rows: clamp(v.rows, 5, 100, 25),
     font: clamp(v.font, 8, 36, 13),
@@ -19,6 +20,10 @@ export function terminalSettings(value) {
 
 export function setupTerminal(output, send, changed) {
   const mode = get('terminal');
+  const graphics = get('graphics');
+  const canvas = get('canvas');
+  const stage = get('stage');
+  stage.onclick = () => output.focus({ preventScroll: true });
   const panel = output.closest('section');
   const controls = setupControls(output, send);
   const dialog = get('term-dialog');
@@ -30,6 +35,9 @@ export function setupTerminal(output, send, changed) {
   function clear() {
     screen = createScreen(output, settings.columns, settings.rows);
     output.replaceChildren();
+    canvas.width = 640;
+    canvas.height = 480;
+    stage.classList.remove('painted');
   }
 
   function resize() {
@@ -67,7 +75,7 @@ export function setupTerminal(output, send, changed) {
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && panel.classList.contains('expanded') && !dialog.open && !history.open) fullscreen(false);
   });
-  get('term-stop').onclick = () => get('stop').click();
+  get('term-stop').onclick = () => get(get('stop').disabled ? 'run' : 'stop').click();
   divider.onpointerdown = e => divider.setPointerCapture(e.pointerId);
   divider.onpointermove = e => {
     if (!divider.hasPointerCapture(e.pointerId)) return;
@@ -84,17 +92,22 @@ export function setupTerminal(output, send, changed) {
 
   function apply() {
     mode.checked = settings.enabled && !mode.disabled;
-    document.body.classList.toggle('interactive', mode.checked);
-    get('terminal-keys').hidden = get('terminal-tools').hidden = !mode.checked;
-    get('limit').textContent = mode.checked ? '入力待ちの間は時間制限なし' : '制限時間 10 秒';
-    if (!mode.checked) fullscreen(false);
+    graphics.checked = settings.graphics && !graphics.disabled;
+    const interactive = mode.checked || graphics.checked;
+    document.body.classList.toggle('interactive', interactive);
+    document.body.classList.toggle('graphics', graphics.checked);
+    stage.hidden = !graphics.checked;
+    get('terminal-keys').hidden = get('terminal-tools').hidden = !interactive;
+    get('limit').textContent = interactive ? '入力待ちの間は時間制限なし' : '制限時間 10 秒';
+    if (!interactive) fullscreen(false);
     output.dataset.theme = settings.theme;
     output.style.fontSize = '';
     split(settings.split);
     resize();
   }
-  mode.onchange = () => {
-    settings.enabled = mode.checked;
+  mode.onchange = graphics.onchange = ({ target }) => {
+    settings.enabled = target === mode && mode.checked;
+    settings.graphics = target === graphics && graphics.checked;
     apply();
     clear();
     changed();
@@ -159,11 +172,17 @@ export function setupTerminal(output, send, changed) {
   clear();
   return {
     clear, restore, settings: () => ({ ...settings }), begin: controls.begin, playback: controls.playback, tone: controls.tone,
+    paint(pixels) {
+      if (canvas.width !== pixels.width) canvas.width = pixels.width;
+      if (canvas.height !== pixels.height) canvas.height = pixels.height;
+      canvas.getContext('2d').putImageData(pixels, 0, 0);
+      stage.classList.add('painted');
+    },
     state(value) {
       const busy = value === 'running' || value === 'paused';
       controls.state(value);
       get('term-settings').disabled = busy;
-      get('term-stop').disabled = !busy;
+      get('term-stop').textContent = busy ? '停止' : '実行';
       if (value === 'paused') fullscreen(false);
     },
     write(text, stream) {

@@ -75,12 +75,13 @@ export function createSession(report) {
     }), remaining);
   }
 
-  function start({ source, stdin = '', debug = false, terminal = false, inputLog, breakpoints = [], checkOnly = false,
+  function start({ source, stdin = '', debug = false, terminal = false, graphics = false, inputLog, breakpoints = [], checkOnly = false,
                    files = [{ path: 'main.rb', source, breakpoints }] }) {
     if (worker) finish({ type: 'stopped' });
     const error = validateProject(files, stdin);
     if (error) return finish({ type: 'error', message: error });
-    if (checkOnly) debug = terminal = false;
+    if (graphics) terminal = true;
+    if (checkOnly) debug = terminal = graphics = false;
     if ((debug || terminal) && !supportsDebug()) {
       return finish({ type: 'error', message: 'このブラウザーは JSPI に対応していません。' });
     }
@@ -104,6 +105,11 @@ export function createSession(report) {
           if (data.type === 'awake') arm();
           return;
         }
+        if (graphics && data.type === 'canvas') {
+          report(data);
+          worker?.postMessage({ id, displayed: true });
+          return;
+        }
         if (terminal && (data.type === 'tone' || data.type === 'playback')) return report(data);
         if (data.type === 'paused') {
           clearTimeout(timer);
@@ -116,7 +122,7 @@ export function createSession(report) {
       };
       arm();
       // Structured cloning freezes this run's source order and breakpoints.
-      worker.postMessage({ id, files, stdin, debug, terminal, inputLog, checkOnly });
+      worker.postMessage({ id, files, stdin, debug, terminal, graphics, inputLog, checkOnly });
     } catch (error) {
       finish({ type: 'error', message: error.message });
     }

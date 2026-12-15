@@ -109,6 +109,111 @@ end`,
 
 const libraries = [
   {
+    id: 'orbit', title: 'Canvas · 図形を動かす', graphics: true,
+    keywords: 'グラフィックス キー 移動 円 効果音',
+    description: '新しい作業領域で開くと Canvas が選ばれます。矢印を押し続けて円を動かし、X で色を変更、Q で終了します。',
+    source: `Screen.open(480, 300)
+x, y = 240, 150
+color = "#57e2cb"
+Screen.loop do
+  break if Input.pressed?("q")
+  x -= 4 if Input.down?(:left) && x > 24
+  x += 4 if Input.down?(:right) && x < 456
+  y -= 4 if Input.down?(:up) && y > 62
+  y += 4 if Input.down?(:down) && y < 278
+  if Input.pressed?("x")
+    color = color == "#57e2cb" ? "#ff956b" : "#57e2cb"
+    Terminal.beep(660, 90)
+  end
+  Screen.clear("#10182b")
+  Screen.text(18, 16, "MOVE   /   矢印で移動    X  色    Q  終了")
+  Screen.rect(8, 46, 464, 246, "#1e3048")
+  Screen.circle(x, y, 16, color)
+  Screen.circle(x - 5, y - 5, 4, :white)
+end`,
+    expected: '青緑色の円が矢印の方向に動きます。', line: 4, variables: ['x', 'y', 'color']
+  },
+  {
+    id: 'maze', title: 'Canvas · 星を探す迷路', graphics: true,
+    keywords: 'グラフィックス 迷路探索 画像 PNG ゲーム',
+    description: '矢印を一度押すと一歩進みます。壁を避けて星を目指しましょう。星の画像は Base64 で埋め込んだ PNG です。Q で終了します。',
+    source: `Screen.open(416, 336)
+star = "iVBORw0KGgoAAAANSUhEUgAAAAcAAAAHCAYAAADEUlfTAAAAJklEQVR4nGNgQAL/L4f9Z8AGQBIwjFUQHeNUgFc3hiQ6G6cLQeIAtgFVHsMfH+sAAAAASUVORK5CYII="
+map = [
+  "#############",
+  "#...#.......#",
+  "###.#.#####.#",
+  "#...#...#...#",
+  "#.#####.#.###",
+  "#.....#.#...#",
+  "#.###.#.###.#",
+  "#...#.......#",
+  "#############"
+]
+x, y = 1, 1
+steps = 0
+Screen.loop(30) do
+  break if Input.pressed?("q")
+  dx, dy = 0, 0
+  if Input.pressed?(:up)
+    dy = -1
+  elsif Input.pressed?(:down)
+    dy = 1
+  elsif Input.pressed?(:left)
+    dx = -1
+  elsif Input.pressed?(:right)
+    dx = 1
+  end
+  if (dx != 0 || dy != 0) && map[y+dy][x+dx] == "."
+    x += dx
+    y += dy
+    steps += 1
+  end
+  Screen.clear("#10182b")
+  map.each_with_index do |row, j|
+    row.size.times do |i|
+      Screen.rect(i*32+1, j*32+1, 30, 30, "#355790") if row[i] == "#"
+    end
+  end
+  Screen.image(322, 226, star, 4)
+  Screen.circle(x*32+16, y*32+16, 11, "#57e2cb")
+  if x == 10 && y == 7
+    Terminal.beep(880, 200)
+    Screen.text(16, 302, "GOAL!   #{steps} 歩", "#ffd356", 20)
+    break
+  end
+  Screen.text(16, 302, "矢印で移動    Q 終了    #{steps} 歩")
+end`,
+    expected: '青い迷路と星、歩数を表示します。', line: 15, variables: ['map', 'x', 'y']
+  },
+  {
+    id: 'waves', title: 'Canvas · 三角関数のグラフ', graphics: true,
+    keywords: 'グラフィックス 数学 グラフ 関数 正弦 余弦 Math.sin Math.cos',
+    gems: ['mruby-math'], alternative: 'orbit',
+    description: '角度をラジアンに変換し、隣り合う点を直線でつなぎます。振幅や周期を変更してみましょう。',
+    source: `Screen.open(560, 320)
+Screen.clear("#10182b")
+amp = 100
+Screen.text(24, 15, "sin(x)", "#57e2cb", 20)
+Screen.text(112, 15, "cos(x)", "#ff956b", 20)
+9.times do |i|
+  x = 24 + 64*i
+  Screen.line(x, 48, x, 284, "#334965")
+end
+Screen.line(24, 168, 536, 168, "#a1b4cd")
+512.times do |i|
+  x = 24 + i
+  a = i * Math::PI / 128
+  b = (i+1) * Math::PI / 128
+  Screen.line(x, 168-amp*Math.sin(a), x+1, 168-amp*Math.sin(b), "#57e2cb")
+  Screen.line(x, 168-amp*Math.cos(a), x+1, 168-amp*Math.cos(b), "#ff956b")
+end
+Screen.text(22, 290, "0")
+Screen.text(268, 290, "2π")
+Screen.text(522, 290, "4π")`,
+    expected: '正弦波を青緑、余弦波をオレンジで描きます。', line: 4, variables: ['amp']
+  },
+  {
     id: 'frames', title: '対話モード · 30 FPS と効果音',
     keywords: 'フレーム ゲーム 同時押し 仮想パッド リプレイ Terminal.wait_frame',
     description: '対話モードで左右を押し続けて移動します。X を押すと色が変わります。画面設定で効果音を有効にすると音も鳴ります。Q で終了します。',

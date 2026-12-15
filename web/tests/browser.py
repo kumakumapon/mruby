@@ -312,6 +312,108 @@ end''')
     print("PASS terminal settings, history, glyphs, colors, frame input, replay and visibility")
 
 
+def check_graphics(browser, url):
+    page = browser.new_page()
+    errors, requests = [], []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.on("request", lambda r: requests.append(r.url))
+    page.goto(url)
+    source = page.locator("#source")
+    out = page.locator("#console")
+    mode = page.locator("#graphics")
+    canvas = page.locator("#canvas")
+
+    def pixel(x, y, color):
+        page.wait_for_function("""([x, y, rgb]) => {
+            const canvas = document.getElementById('canvas');
+            const data = canvas.getContext('2d').getImageData(x, y, 1, 1).data;
+            return rgb.every((v, i) => data[i] === v) && data[3] === 255;
+        }""", arg=[x, y, color], timeout=10000)
+
+    def example(name):
+        page.locator("#examples").click()
+        page.locator("#example-search").fill("Canvas")
+        page.locator(f'#example-list [data-example="{name}"]').click()
+        page.locator("#example-open").click()
+        expect(mode).to_be_checked()
+        expect(page.locator("#terminal")).not_to_be_checked()
+        expect(canvas).to_be_visible()
+
+    example("orbit")
+    page.reload()
+    expect(mode).to_be_checked()
+    click(page, "debug", "paused")
+    expect(page.locator("#locals")).to_contain_text("240")
+    click(page, "continue", "running")
+    pixel(240, 150, [87, 226, 203])
+    page.keyboard.press("x")
+    pixel(240, 150, [255, 149, 107])
+    page.keyboard.down("ArrowRight")
+    pixel(240, 150, [30, 48, 72])
+    page.keyboard.up("ArrowRight")
+    page.keyboard.press("q")
+    expect(page.locator("body")).to_have_attribute("data-state", "done")
+    example("maze")
+    click(page, "run", "running")
+    pixel(335, 235, [255, 211, 86])
+    pixel(48, 48, [87, 226, 203])
+    page.locator('[data-key="ArrowRight"]').click()
+    pixel(80, 48, [87, 226, 203])
+    click(page, "stop", "stopped")
+    pixel(80, 48, [87, 226, 203])
+    example("waves")
+    click(page, "run", "done")
+    expect(canvas).to_have_attribute("width", "560")
+    pixel(0, 0, [16, 24, 43])
+    # Check text, both curves and the grid, independently of font rasterization.
+    assert canvas.evaluate("""el => {
+        const ctx = el.getContext('2d');
+        function count(y, h, matches) {
+            const pixels = ctx.getImageData(0, y, el.width, h).data;
+            let n = 0;
+            for (let i = 0; i < pixels.length; i += 4)
+                if (matches(pixels[i], pixels[i+1], pixels[i+2])) n++;
+            return n;
+        }
+        return count(0, 44, (r,g) => g > 100) > 30 &&
+            count(50, 230, (r,g) => g > 110) > 100 &&
+            count(50, 230, r => r > 110) > 100 &&
+            count(50, 230, (r,g,b) => b > 58) > 1800;
+    }""")
+    source.fill('Screen.open(40, 30)\nScreen.clear(:red)\nScreen.clear(:blue)\nputs "ok"')
+    page.locator('#gutter [aria-pressed="true"]').click()
+    page.locator('#gutter [data-line="3"]').click()
+    click(page, "debug", "paused")
+    pixel(2, 2, [255, 0, 0])
+    click(page, "next", "paused")
+    pixel(2, 2, [0, 0, 255])
+    click(page, "continue", "done")
+    expect(out).to_contain_text("ok")
+    for invalid in ['Screen.open(2049, 1)', 'Screen.circle(0,0,-1,:red)',
+                    'Screen.image(0,0,"https://example.invalid/a.png")']:
+        source.fill(invalid)
+        click(page, "run", "error")
+        expect(out).to_contain_text("ArgumentError")
+    source.fill('4097.times { Screen.rect(0,0,1,1,:red) }')
+    click(page, "run", "error")
+    expect(out).to_contain_text("4096")
+    page.locator("#terminal").check()
+    expect(mode).not_to_be_checked()
+    expect(canvas).not_to_be_visible()
+    page.locator("#terminal").uncheck()
+    source.fill('puts Object.const_defined?(:Screen)')
+    click(page, "run", "done")
+    expect(out).to_have_text("false")
+    # WebKit reports createImageBitmap's in-memory PNG as a same-origin blob.
+    origin = urlsplit(url)
+    blob = f"blob:{origin.scheme}://{origin.netloc}/"
+    unexpected = [r for r in requests if not r.startswith((url, blob))]
+    assert not unexpected, unexpected
+    assert not errors, errors
+    page.close()
+    print("PASS Canvas examples, PNG, controls, debug, limits, recovery and isolation")
+
+
 def check_terminal(page):
     mode = page.locator("#terminal")
     source = page.locator("#source")
@@ -759,7 +861,7 @@ def check_files(vm):
 def check_examples(vm, debug):
     examples = vm.page.evaluate("""async () => {
         const {examples} = await import(new URL('./examples.js', document.getElementById('app').src));
-        return examples.filter(item => item.available);
+        return examples.filter(item => item.available && !item.graphics);
     }""")
     assert {item["category"] for item in examples} == {"文法", "ライブラリ"}
     for item in examples:
@@ -772,7 +874,7 @@ def check_examples(vm, debug):
             names = {v["name"] for v in pause["locals"]}
             assert set(item["variables"]) <= names, (item["id"], names)
             vm.command("stop", None, "stopped")
-    print(f"{len(examples)} available examples matched Wasm output")
+    print(f"{len(examples)} console examples matched Wasm output")
     if debug:
         geometry = next(item for item in examples if item["id"] == "geometry")
         check_geometry(vm, geometry["files"])
@@ -955,6 +1057,7 @@ def main():
             """)
             page.reload()
             expect(page.locator("#terminal")).to_be_disabled()
+            expect(page.locator("#graphics")).to_be_disabled()
             check_ui(page, False)
         for method, target in requests:
             assert method == "GET", target
@@ -965,6 +1068,7 @@ def main():
         assert not errors, errors
         if debug:
             check_enhanced_terminal(browser, url)
+            check_graphics(browser, url)
         if not args.url:
             check_updates(browser, debug)
         browser.close()

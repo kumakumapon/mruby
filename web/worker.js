@@ -1,3 +1,4 @@
+import { createGraphics } from './graphics.js';
 import { frameController } from './frame.js';
 
 // Prism reports one-based UTF-8 byte columns. Count code points for the
@@ -13,7 +14,7 @@ function sourcePosition(source, line, byteColumn) {
 }
 
 // One worker and one VM per invocation.
-self.onmessage = async ({ data: { id, files, stdin, debug, terminal, inputLog, checkOnly } }) => {
+self.onmessage = async ({ data: { id, files, stdin, debug, terminal, graphics: canvas, inputLog, checkOnly } }) => {
   const send = event => postMessage({ id, ...event });
   let diagnostics = '';
   const errors = [];
@@ -50,7 +51,7 @@ self.onmessage = async ({ data: { id, files, stdin, debug, terminal, inputLog, c
     diagnostics += text + '\n';
   }
 
-  let resume, hidden = false;
+  let graphics, resume, hidden = false;
   let frame = performance.now();
   const controller = frameController(send, inputLog, flush, () => {
     const now = performance.now();
@@ -61,6 +62,7 @@ self.onmessage = async ({ data: { id, files, stdin, debug, terminal, inputLog, c
   });
   self.onmessage = ({ data }) => {
     if (data.id !== id) return;
+    if (data.displayed) return graphics?.displayed();
     if (data.hidden != null) hidden = data.hidden;
     if (resume) {
       const mode = { continue: 0, step: 1, next: 2 }[data.command];
@@ -71,7 +73,8 @@ self.onmessage = async ({ data: { id, files, stdin, debug, terminal, inputLog, c
     } else if (terminal) controller.input(data);
   };
 
-  function pause(snapshot) {
+  async function pause(snapshot) {
+    await graphics?.present();
     flush();
     controller.suspend(true);
     return new Promise(resolve => {
@@ -83,7 +86,18 @@ self.onmessage = async ({ data: { id, files, stdin, debug, terminal, inputLog, c
   let vm;
   try {
     const { default: createVM } = debug || terminal ? await import('./debug.mjs') : await import('./run.mjs');
+    if (canvas) {
+      graphics = createGraphics(pixels => postMessage({ id, type: 'canvas', pixels }, [pixels.data.buffer]));
+      const wait = controller.api.waitKey;
+      controller.api.waitKey = async (...args) => {
+        // Begin sampling before yielding to the page. A quick tap while the
+        // frame is in flight must count towards the incoming frame.
+        const [key] = await Promise.all([wait(...args), graphics.present()]);
+        return key;
+      };
+    }
     vm = await createVM({
+      graphics,
       writeBytes, printErr, pause, flush, ...controller.api,
       syntaxError(file, line, byteColumn, reason) {
         const source = files.find(f => f.path === file).source;
@@ -102,7 +116,8 @@ self.onmessage = async ({ data: { id, files, stdin, debug, terminal, inputLog, c
     const result = await vm.ccall('run_ruby', 'number',
       ['number', 'array', 'array', 'array', 'array', 'number', 'number', 'number'],
       [files.length, pack(files.map(f => f.path)), pack(files.map(f => f.source)),
-        pack([stdin]), pack([points]), Number(checkOnly), Number(debug), Number(terminal)], { async: debug || terminal });
+        pack([stdin]), pack([points]), Number(checkOnly), Number(debug), canvas ? 2 : Number(terminal)], { async: debug || terminal });
+    await graphics?.present();
     flush();
     if (result) {
       // The last mruby frame (unindented) is the site of the exception.
