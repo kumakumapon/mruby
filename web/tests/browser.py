@@ -157,6 +157,161 @@ def check_updates(browser, debug):
     print("PASS version isolation, update notification, save guard and stale entry recovery")
 
 
+def check_enhanced_terminal(browser, url):
+    page = browser.new_page()
+    page.set_default_timeout(6000)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url)
+    mode = page.locator("#terminal")
+    mode.check()
+    config = page.locator("#term-settings")
+    apply = page.locator('#term-dialog button[value="save"]')
+    source = page.locator("#source")
+    out = page.locator("#console")
+    divider = page.locator("#divider")
+    divider.press("ArrowRight")
+    expect(divider).to_have_attribute("aria-valuenow", "50")
+    config.click()
+    page.locator("#preset").select_option(label="80×40")
+    expect(page.locator("#rows")).to_have_value("40")
+    page.locator("#columns").fill("30")
+    page.locator("#rows").fill("8")
+    page.locator("#theme").select_option("green")
+    page.locator("#font-size").fill("16")
+    apply.click()
+    page.reload()
+    expect(mode).to_be_checked()
+    expect(out).to_have_css("font-size", "16px")
+    expect(out).to_have_attribute("data-theme", "green")
+    expect(divider).to_have_attribute("aria-valuenow", "50")
+    source.fill(r'''print "日ｶé👩‍💻X\e[7G\e[38;5;196;48;2;1;2;3mY\e[0m"
+print "\e[s\e[3;4HA\e[1DB\e[u!"''')
+    click(page, "run", "done")
+    assert out.text_content() == "日ｶé👩‍💻Y!\n\n   B", out.text_content()
+    color = out.locator("span").filter(has_text="Y")
+    expect(color).to_have_css("color", "rgb(255, 0, 0)")
+    expect(color).to_have_css("background-color", "rgb(1, 2, 3)")
+    source.fill("15.times { |n| puts n }")
+    click(page, "run", "done")
+    assert out.text_content().startswith("8\n")
+    page.locator("#term-history").click()
+    log = page.locator("#history-text").input_value()
+    assert log.startswith("0\n1\n") and log.endswith("14\n")
+    with page.expect_download() as save:
+        page.locator("#save-text").click()
+    assert Path(save.value.path()).read_text() == log
+    page.locator("#close-history").click()
+    page.locator("#term-full").click()
+    expect(page.locator(".output")).to_have_class("output expanded")
+    page.locator("#term-full").click()
+    expect(page.locator(".output")).to_have_class("output")
+
+    # Exercise both edges of a chord, and replay the recorded input.
+    config.click()
+    page.locator("#record-input").check()
+    page.locator("#fit").check()
+    apply.click()
+    source.fill('''Terminal.clear
+Terminal.draw(0, 0, "ready", :green)
+Terminal.refresh
+loop do
+  Terminal.wait_frame(60)
+  puts "chord" if Terminal.key_down?(:left) && Terminal.key_pressed?("x")
+  break if Terminal.key_released?(:left)
+end
+puts "done"''')
+    click(page, "run", "running")
+    expect(out).to_contain_text("ready")
+    page.keyboard.down("ArrowLeft")
+    page.keyboard.down("x")
+    expect(out).to_contain_text("chord")
+    page.keyboard.up("x")
+    page.keyboard.up("ArrowLeft")
+    expect(out).to_contain_text("done")
+    config.click()
+    page.locator("#play-input").check()
+    apply.click()
+    click(page, "run", "running")
+    expect(out).to_contain_text("done")
+    expect(out).to_contain_text("chord")
+
+    # Substitute the physical controller and audio destination in headless CI.
+    page.evaluate("""() => {
+        window.pressed = [];
+        window.notes = [];
+        Object.defineProperty(navigator, 'getGamepads', {
+            value: () => [{ axes: [0, 0], buttons: pressed.map(i => ({pressed: i})) }]
+        });
+        window.AudioContext = class {
+            state = 'running';
+            resume() { return Promise.resolve(); }
+            suspend() { return Promise.resolve(); }
+            createGain() { return { gain: { exponentialRampToValueAtTime() {} }, connect() {} }; }
+            createOscillator() {
+                return { frequency: {}, connect(v) { return v; },
+                         start() { notes.push(this.frequency.value); }, stop() {} };
+            }
+        };
+    }""")
+    config.click()
+    page.locator("#sound").check()
+    page.locator("#gamepad").check()
+    apply.click()
+    source.fill('''print "ready"
+loop do
+  Terminal.wait_frame(30)
+  break if Terminal.key_down?(:space) && Terminal.key_down?("x")
+end
+Terminal.beep(660, 80)
+puts "sound"''')
+    click(page, "run", "running")
+    expect(out).to_contain_text("ready")
+    page.evaluate("window.pressed = [true, true]")
+    expect(out).to_contain_text("sound")
+    assert page.evaluate("notes") == [660]
+    page.evaluate("window.pressed = []")
+
+    # Simulate visibility changes in an isolated tab without OS focus races.
+    page.evaluate("""() => {
+        window.hide = hidden => {
+            Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+            document.dispatchEvent(new Event('visibilitychange'));
+        };
+    }""")
+    source.fill('''loop do
+  Terminal.wait_frame(30)
+  print "\\e[H", Terminal.millis, " ", Terminal.key_down?(:right), "\\e[K"
+end''')
+    click(page, "run", "running")
+    page.keyboard.down("ArrowRight")
+    expect(out).to_contain_text("true")
+    page.evaluate("hide(true)")
+    page.wait_for_timeout(100)
+    frozen = out.inner_text()
+    page.wait_for_timeout(350)
+    assert out.inner_text() == frozen
+    page.evaluate("hide(false)")
+    expect(out).to_contain_text("false")
+    assert int(out.inner_text().split()[0]) - int(frozen.split()[0]) < 350
+    page.keyboard.up("ArrowRight")
+    click(page, "stop", "stopped")
+
+    page.locator("#project-menu").click()
+    page.locator("#import-files").set_input_files(
+        {"name": "main.rb", "mimeType": "text/plain", "buffer": b"puts 1"})
+    expect(mode).not_to_be_checked()
+    page.locator("#projects").select_option("0")
+    expect(mode).to_be_checked()
+    config.click()
+    expect(page.locator("#play-input")).to_be_disabled()
+    expect(page.locator("#fit")).to_be_checked()
+    expect(page.locator("#rows")).to_have_value("8")
+    assert not errors, errors
+    page.close()
+    print("PASS terminal settings, history, glyphs, colors, frame input, replay and visibility")
+
+
 def check_terminal(page):
     mode = page.locator("#terminal")
     source = page.locator("#source")
@@ -808,6 +963,8 @@ def main():
             else:
                 assert target == url or (target.startswith(bundle) and not urlsplit(target).query), target
         assert not errors, errors
+        if debug:
+            check_enhanced_terminal(browser, url)
         if not args.url:
             check_updates(browser, debug)
         browser.close()

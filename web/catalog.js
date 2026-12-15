@@ -109,6 +109,31 @@ end`,
 
 const libraries = [
   {
+    id: 'frames', title: '対話モード · 30 FPS と効果音',
+    keywords: 'フレーム ゲーム 同時押し 仮想パッド リプレイ Terminal.wait_frame',
+    description: '対話モードで左右を押し続けて移動します。X を押すと色が変わります。画面設定で効果音を有効にすると音も鳴ります。Q で終了します。',
+    source: `x = 4
+color = :green
+if Object.const_defined?(:Terminal)
+  loop do
+    Terminal.wait_frame(30)
+    break if Terminal.key_pressed?("q")
+    x -= 1 if Terminal.key_down?(:left) && x > 0
+    x += 1 if Terminal.key_down?(:right) && x < 9
+    if Terminal.key_pressed?("x")
+      color = color == :green ? :yellow : :green
+      Terminal.beep(660, 80)
+    end
+    Terminal.clear
+    Terminal.draw(x, 1, "@", color)
+    Terminal.refresh
+  end
+else
+  puts " " * x + "@"
+end`,
+    expected: '    @\n', line: 3, variables: ['x', 'color']
+  },
+  {
     id: 'terminal', title: '対話モード · キーで移動',
     keywords: 'ターミナル 操作 リアルタイム ゲーム ANSI Terminal.read_key',
     description: 'コンソールの「対話モード」をオンにして実行します。左右の矢印キーで @ を移動し、q で終了します。通常実行では開始位置だけを表示します。',
