@@ -104,7 +104,7 @@ calc(21)</textarea>
       </div>
       <div class="editor-info">
         <span id="hint">行番号を押してブレークポイントを設定</span>
-        <span id="unsupported" hidden>WebAssembly JSPI に未対応のため、デバッグ・対話モードは利用できません。</span>
+        <span id="unsupported" hidden>WebAssembly JSPI に未対応のため、デバッグ・対話モード・Canvasは利用できません。</span>
         <span id="save-status" role="status">自動保存 · この端末</span>
         <span id="position"></span>
       </div>
@@ -117,7 +117,10 @@ calc(21)</textarea>
     <section class="output">
       <div class="bar">
         <h2><span class="prompt">&gt;_</span> コンソール</h2>
-        <label class="mode"><input type="checkbox" id="terminal" autocomplete="off"> 対話モード</label>
+        <div class="mode">
+          <label><input type="checkbox" id="terminal" autocomplete="off" disabled> 対話モード</label>
+          <label title="グラフィックスモード"><input type="checkbox" id="graphics" autocomplete="off" disabled> Canvas</label>
+        </div>
         <button id="clear" class="link" type="button">クリア</button>
       </div>
       <div id="terminal-tools" hidden>
@@ -129,7 +132,8 @@ calc(21)</textarea>
       </div>
       <dialog id="term-dialog" aria-label="ターミナル設定">
         <form method="dialog">
-          <h2>ターミナル設定</h2>
+          <h2>画面設定</h2>
+          <div class="text-options">
           <label>画面 <select id="preset"><option>80×25</option><option>80×40</option><option>カスタム</option></select></label>
           <div class="dimensions">
             <label>列 <input type="number" min="10" max="200" id="columns"></label>
@@ -138,6 +142,7 @@ calc(21)</textarea>
           <label>文字サイズ（px） <input id="font-size" type="number" min="8" max="36"></label>
           <label><input type="checkbox" id="fit"> 画面に合わせる</label>
           <label>配色 <select id="theme"><option value="night">ナイト</option><option value="paper">ペーパー</option><option value="green">グリーン</option></select></label>
+          </div>
           <label><input type="checkbox" id="sound"> 効果音</label>
           <label><input type="checkbox" id="gamepad"> 外部ゲームパッド</label>
           <fieldset><legend>次の対話実行</legend>
@@ -156,6 +161,10 @@ calc(21)</textarea>
         <button id="save-text">テキスト保存</button>
         <button id="close-history">閉じる</button>
       </dialog>
+      <div id="stage" hidden>
+        <canvas id="canvas" width="640" height="480" aria-label="グラフィックス描画領域"></canvas>
+        <span>「文法・ライブラリ」で Canvas の作例を検索</span>
+      </div>
       <pre id="console" aria-label="コンソール出力" tabindex="0" data-empty="実行結果がここに表示されます"></pre>
       <div id="terminal-keys" hidden>
         <button data-key="p">P</button><button data-key="q">Q</button>

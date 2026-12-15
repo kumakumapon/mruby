@@ -10,8 +10,12 @@ const output = byId('console');
 const canDebug = supportsDebug();
 const session = createSession(onEvent);
 const mode = byId('terminal');
+const graphics = byId('graphics');
+const canDraw = canDebug && typeof OffscreenCanvas === 'function';
+if (!canDraw) graphics.parentElement.title = 'Canvas には JSPI と OffscreenCanvas が必要です。';
 const screen = setupTerminal(output, session.key, () => projects?.scheduleSave());
 mode.disabled = !canDebug;
+graphics.disabled = !canDraw;
 let interactive = false;
 let projects;
 const editor = setupEditor({
@@ -49,6 +53,7 @@ function setState(state, event = {}) {
   byId('location').textContent = paused ? formatLocation(event) : '';
   for (const name of ['run', 'check', 'examples', 'project-menu', 'apply-update']) byId(name).disabled = busy;
   mode.disabled = busy || !canDebug;
+  graphics.disabled = busy || !canDraw;
   if (interactive && state === 'running') output.focus();
   byId('debug').disabled = busy || !canDebug;
   byId('stop').disabled = !busy;
@@ -109,6 +114,7 @@ function showError(event) {
 }
 
 function onEvent(event) {
+  if (event.type === 'canvas') return screen.paint(event.pixels);
   if (event.type === 'playback') return screen.playback(event);
   if (event.type === 'tone') return screen.tone(event);
   if (interactive && event.type === 'output') return screen.write(event.text, event.stream);
@@ -120,10 +126,10 @@ function onEvent(event) {
 
 function start(debug, checkOnly = false) {
   screen.clear();
-  interactive = mode.checked && !checkOnly;
+  interactive = (mode.checked || graphics.checked) && !checkOnly;
   const inputLog = interactive ? screen.begin() : undefined;
   setState('running');
-  session.start({ files: editor.snapshot(), stdin: interactive ? '' : byId('stdin').value, debug, checkOnly, terminal: interactive, inputLog });
+  session.start({ files: editor.snapshot(), stdin: interactive ? '' : byId('stdin').value, debug, checkOnly, terminal: interactive, graphics: graphics.checked, inputLog });
 }
 
 byId('check').onclick = () => start(false, true);

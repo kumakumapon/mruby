@@ -187,7 +187,7 @@ export function setupExamples({ insert, openProject }) {
   };
   get('open').onclick = () => {
     dialog.close();
-    openProject(structuredClone(files), entry.title);
+    openProject(structuredClone(files), entry.title, entry.graphics ? { graphics: true } : undefined);
   };
   get('close').onclick = () => dialog.close();
   document.getElementById('examples').onclick = () => {

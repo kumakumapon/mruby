@@ -449,3 +449,20 @@ body.expanded { overflow: hidden; }
   #terminal-keys [data-key=p] { grid-area: pause; }
   #terminal-keys [data-key=q] { grid-area: quit; }
 }
+
+.output .bar { flex-wrap: wrap; height: auto; min-height: 2.85rem; }
+.mode { display: flex; gap: .65rem; flex-wrap: wrap; }
+.mode label { white-space: nowrap; cursor: pointer; }
+#term-dialog .text-options { display: contents; }
+.graphics #term-dialog .text-options { display: none; }
+#stage:not([hidden]) {
+  flex: 1; min-height: 0; position: relative; background: #070b12;
+  display: grid; place-items: center; cursor: pointer;
+}
+#canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+#stage span { font-size: .82rem; color: #aabed9; text-align: center; padding: 1rem; }
+#stage.painted span { display: none; }
+.graphics #console { flex: none; max-height: 22%; padding: .45rem .65rem; white-space: pre-wrap; }
+.graphics #console:empty { height: 0; padding: 0; }
+.graphics #console:empty::before { content: none; }
+.graphics .output:focus-within #stage { box-shadow: inset 0 0 0 1px #7de0be; }

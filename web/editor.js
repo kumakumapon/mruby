@@ -250,10 +250,10 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
     projects.add(new Option(label, index));
   }
 
-  function openProject(files, title) {
+  function openProject(files, title, terminal) {
     const index = workspaces.length;
     const label = index ? '作例 ' + index + (title ? ' · ' + title : '') : '自分のコード';
-    addProject({ files, label });
+    addProject({ files, label, terminal });
     switchProject(index);
   }
 
