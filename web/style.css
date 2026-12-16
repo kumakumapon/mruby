@@ -562,3 +562,35 @@ aside { scroll-padding-top: 11rem; }
 .player #examples, .player .mode, .player #projects, .invalid-share main { display: none; }
 body.player main { grid-template-columns: 100%; grid-template-rows: 1fr 8rem; grid-template-areas: "output" "input"; height: max(35rem, 72dvh); }
 body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "output"; }
+
+.player #learn { display: none; }
+#learn-dialog { width: min(54rem, 96vw); }
+#learn-title { margin-right: auto; }
+#learn-tabs, .lab-actions { display: flex; flex-wrap: wrap; gap: .45rem; align-items: center; }
+#learn-tabs { border-bottom: 1px solid var(--edge); padding-block: .8rem; }
+#learn-tabs [aria-pressed=true], .lab-actions button:first-child { background: #ff8799; color: #180c10; }
+#learn-dialog pre, #learn-dialog textarea, #versions {
+  background: #0d1119; color: #e0e9ff; border: 1px solid var(--edge); border-radius: .5rem;
+  padding: .7rem; font: .85rem/1.6 var(--mono); margin: .6rem 0;
+}
+#learn-dialog textarea { display: block; width: 100%; resize: vertical; min-height: 6rem; }
+#learn-dialog #test-source { min-height: 12rem; }
+#learn-dialog pre { max-height: 44vh; overflow: auto; white-space: pre; }
+#learn-dialog pre:empty { display: none; }
+#learn-dialog #repl-log { max-height: 32vh; white-space: pre-wrap; overflow-wrap: anywhere; }
+#learn-dialog summary { cursor: pointer; margin: .7rem 0; color: #acd0ff; }
+#learn-dialog .versions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr)); gap: .7rem; }
+.versions > div { min-width: 0; }
+#api-search { width: 100%; }
+#api-list article { border-top: 1px solid var(--edge); padding: .8rem 0; }
+#api-list code { color: #7de0be; overflow-wrap: anywhere; }
+#api-list button { margin-right: .65rem; }
+#learn-status { color: #ffd18d; }
+@media (max-width: 660px) {
+  #examples, #learn, #check { grid-column: span 2; }
+  #learn-tabs { gap: .2rem; }
+  #learn-tabs button { font-size: .74rem; padding: .42rem; }
+}
+#learn-dialog form, #learn-tabs { position: sticky; background: var(--panel); z-index: 1; }
+#learn-dialog form { top: -1rem; padding-top: .5rem; margin-bottom: 0; }
+#learn-tabs { top: 1.8rem; }

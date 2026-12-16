@@ -1439,6 +1439,12 @@ def check_offline(browser, url, root=None):
     page.locator("#source").fill("puts 456")
     click(page, "run", "done")
     expect(page.locator("#console")).to_have_text("456")
+    page.locator("#learn").click()
+    page.locator('[data-tool="compare"]').click()
+    page.locator("#run-compare").click()
+    expect(page.locator("#legacy-result")).to_contain_text("456", timeout=15000)
+    expect(page.locator("#compare-status")).to_contain_text("同じ")
+    page.keyboard.press("Escape")
     if root:
         root.with_name("held").rename(root)
         version = json.loads((root / "version.json").read_text())["version"]
@@ -1476,6 +1482,99 @@ def check_cached_release(browser):
             shutil.copyfile(SITE / name, root / name)
         with serve(root) as url:
             check_offline(browser, url, root)
+
+
+def check_learning(browser, url):
+    page = browser.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url)
+    loc = lambda name: page.locator("#" + name)
+    def tab(name):
+        page.locator('[data-tool="' + name + '"]').click()
+
+    loc("source").fill('def twice(x)\n  x * 2\nend\nputs MRUBY_VERSION\nputs gets')
+    loc("stdin").fill("同じ入力")
+    loc("learn").click()
+    expect(loc("compatibility")).to_contain_text("require")
+    loc("api-search").fill("mruby-math")
+    expect(loc("gem-list")).to_contain_text("mruby-math")
+    loc("api-search").fill("Array#map")
+    loc("api-list").locator("button").click()
+    expect(loc("api-reference")).to_be_hidden()
+    expect(loc("reference")).to_be_hidden()
+    expect(loc("repl-source")).to_have_value("[1, 2, 3].map { |n| n * 2 }")
+    loc("evaluate").click()
+    expect(loc("repl-log")).to_contain_text("=> [2, 4, 6]", timeout=15000)
+    for expression, expected in [
+            ("x = 21", "=> 21"), ('raise "bad"', "RuntimeError"),
+            ("if", "SyntaxError"), ("x *= 2", "=> 42"),
+            ("def twice(y); y * 2; end", "=> :twice"), ("twice(x)", "=> 84")]:
+        loc("repl-source").fill(expression)
+        loc("repl-source").press("Control+Enter")
+        expect(loc("repl-log")).to_contain_text(expected)
+    loc("repl-reset").click()
+    expect(loc("repl-log")).to_be_empty()
+    loc("repl-source").fill("x")
+    loc("evaluate").click()
+    expect(loc("repl-log")).to_contain_text("NoMethodError")
+    loc("repl-source").fill("loop {}")
+    loc("evaluate").click()
+    loc("learn-stop").click()
+    expect(loc("learn-status")).to_contain_text("停止")
+    loc("repl-source").fill('puts "x" * 70000')
+    loc("evaluate").click()
+    expect(loc("learn-status")).to_contain_text("64 KiB")
+    tab("tests")
+    suite = '''test("合格") { assert_equal 42, twice(21) }
+test("失敗") { assert_equal 7, twice(3) }
+test("例外") { assert_raises(RuntimeError) { raise "sample" } }'''
+    loc("test-source").fill(suite)
+    loc("run-tests").click()
+    expect(loc("test-status")).to_have_text("成功 2 件 · 失敗 1 件", timeout=15000)
+    expect(loc("test-output")).to_contain_text("expected 7, got 6")
+    expect(loc("test-output")).to_contain_text("✓ 例外")
+    tab("inspect")
+    loc("ast").click()
+    expect(loc("inspect-output")).to_contain_text("PROGRAM")
+    expect(loc("inspect-output")).to_contain_text("DEF")
+    expect(loc("inspect-output")).not_to_contain_text("同じ入力")
+    loc("bytecode").click()
+    expect(loc("inspect-output")).to_contain_text("RETURN")
+    expect(loc("inspect-output")).to_contain_text("IREP · 深さ 1")
+    tab("compare")
+    loc("run-compare").click()
+    expect(loc("current-result")).to_contain_text("4.1.0\n同じ入力", timeout=15000)
+    expect(loc("legacy-result")).to_contain_text("4.0.0\n同じ入力", timeout=15000)
+    expect(loc("compare-status")).to_contain_text("違い")
+    loc("versions").select_option("legacy")
+    loc("run-compare").click()
+    expect(loc("legacy-result")).to_contain_text("4.0.0")
+    expect(loc("current-result")).to_be_hidden()
+    page.keyboard.press("Escape")
+    page.reload()
+    loc("learn").click()
+    tab("tests")
+    expect(loc("test-source")).to_have_value(suite)
+    tab("repl")
+    expect(loc("repl-log")).to_be_empty()
+    page.keyboard.press("Escape")
+    loc("project-menu").click()
+    with page.expect_download() as download:
+        loc("export-project").click()
+    assert json.loads(Path(download.value.path()).read_text(encoding="utf-8"))["tests"] == suite
+    loc("publish").click()
+    loc("make-share").click()
+    link = loc("share-url").input_value()
+    guest = browser.new_page()
+    guest.goto(link)
+    guest.locator("#learn").click()
+    guest.locator('[data-tool="tests"]').click()
+    expect(guest.locator("#test-source")).to_have_value("")
+    guest.close()
+    assert not errors, errors
+    page.close()
+    print("PASS reference, stateful REPL, tests, Prism tree, bytecode and version comparison")
 
 
 def main():
@@ -1548,6 +1647,7 @@ def main():
             check_graphics(browser, url)
             check_inspector(browser, url)
         check_editing(browser, url)
+        check_learning(browser, url)
         check_publish(browser, url)
         if args.url:
             check_offline(browser, url)

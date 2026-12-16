@@ -13,7 +13,7 @@ site = build / 'site'
 html = (web / 'index.html').read_bytes()
 assets = [*web.glob('*.js'), *web.glob('*.css'), web / 'playground.webmanifest', web / 'gem.svg']
 assets.extend(linked / name for name in (
-    'gems.js', 'run.mjs', 'run.wasm', 'debug.mjs', 'debug.wasm', 'LICENSES.txt'))
+    'gems.js', 'run.mjs', 'run.wasm', 'debug.mjs', 'debug.wasm', 'legacy.mjs', 'legacy.wasm', 'LICENSES.txt'))
 
 # Include generated files so even rebuilding the same commit with a changed
 # toolchain or uncommitted edits cannot reuse a URL for different bytes.

@@ -163,6 +163,11 @@ load_source(mrb_state *mrb, const struct source_file *file, mrb_bool check)
   return failed || mrb->exc;
 }
 
+#ifdef WEB_STUDY
+#include "testing.h"
+static const char *test_source;
+#endif
+
 EMSCRIPTEN_KEEPALIVE int
 run_ruby(int file_count, const char *paths, const char *sources, const char *stdin_text,
          const char *breakpoints, int check_only, int debug, int terminal)
@@ -189,9 +194,16 @@ run_ruby(int file_count, const char *paths, const char *sources, const char *std
   for (int i = 0; i < file_count && !mrb->exc; i++) {
     failed |= load_source(mrb, &files[i], TRUE);
   }
+#ifdef WEB_STUDY
+  struct source_file suite = { "(tests)", test_source, test_source ? strlen(test_source) : 0 };
+  if (test_source && !failed) failed = load_source(mrb, &suite, TRUE);
+#endif
   if (!failed && !check_only) {
     input = stdin_text;
     install_console(mrb);
+#ifdef WEB_STUDY
+    if (test_source) install_tests(mrb);
+#endif
 #ifdef WEB_DEBUG
     if (terminal) install_terminal(mrb);
     if (terminal == 2) install_graphics(mrb);
@@ -204,6 +216,9 @@ run_ruby(int file_count, const char *paths, const char *sources, const char *std
     if (debug) debug_stats(mrb);
     mrb->code_fetch_hook = NULL;
 #endif
+#ifdef WEB_STUDY
+    if (test_source && !failed && !mrb->exc) failed = load_source(mrb, &suite, FALSE);
+#endif
   }
   if (mrb->exc) {
     mrb_print_error(mrb);
@@ -212,3 +227,16 @@ run_ruby(int file_count, const char *paths, const char *sources, const char *std
   mrb_close(mrb);
   return failed;
 }
+
+#ifdef WEB_STUDY
+EMSCRIPTEN_KEEPALIVE int
+run_tests(int count, const char *paths, const char *sources, const char *in, const char *tests)
+{
+  test_source = tests;
+  int status = run_ruby(count, paths, sources, in, "", 0, 0, 0);
+  test_source = NULL;
+  return status;
+}
+
+#include "study.h"
+#endif

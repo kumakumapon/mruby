@@ -44,6 +44,7 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1Zm0 0v14"/></svg>
         文法・ライブラリ
       </button>
+      <button id="learn" type="button" aria-haspopup="dialog" disabled>開発・学習</button>
       <button id="check" type="button" disabled>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 12 6 6L21 5"/></svg>
         構文チェック
@@ -242,6 +243,64 @@ calc(21)</textarea>
       </details>
     </aside>
   </main>
+  <dialog id="learn-dialog" class="utility" aria-labelledby="learn-title">
+    <form method="dialog">
+      <h2 id="learn-title">開発・学習</h2>
+      <button id="learn-stop" type="button" disabled>停止</button>
+      <button aria-label="閉じる">×</button>
+    </form>
+    <nav id="learn-tabs" aria-label="学習ツール">
+      <button data-tool="api-reference">API</button><button data-tool="repl">REPL</button>
+      <button data-tool="tests">単体テスト</button><button data-tool="inspect">構文木・命令</button>
+      <button data-tool="compare">バージョン比較</button>
+    </nav>
+    <div id="api-reference">
+      <p>現在のビルドで使える主な API です。例を REPL に送ってから評価できます。</p>
+      <input id="api-search" type="search" aria-label="API と gem を検索" placeholder="配列、Array#map、mruby-math など">
+      <details id="compatibility" open>
+        <summary>CRuby との違い・未対応機能</summary>
+        <p>このビルドには File、Socket、Process、Thread、require、eval はありません。複数ファイルはタブ順に読み込み、最後に main.rb を実行します。Fiber は利用できます。</p>
+        <p>gets は事前入力から読みます。端末操作は対話モードの Terminal、描画は Canvas の Screen を使います。CRuby の標準ライブラリや任意の gem を追加で読み込むことはできません。</p>
+      </details>
+      <details id="gem-list"><summary>組み込み mrbgem</summary><pre></pre></details>
+      <div id="api-list"></div>
+    </div>
+    <div id="repl" hidden>
+      <p>専用 VM で変数やメソッドを保持します。閉じるか、停止・リセットすると状態を破棄します。</p>
+      <pre id="repl-log" aria-live="polite"></pre>
+      <textarea id="repl-source" aria-label="REPL 入力" spellcheck="false" placeholder="x = 21"></textarea>
+      <div class="lab-actions">
+        <button id="evaluate">評価</button><button id="repl-copy">編集中のコードを転記</button>
+        <button id="repl-reset">リセット</button><small>Ctrl / ⌘ + Enter</small>
+      </div>
+    </div>
+    <div id="tests" hidden>
+      <p>全ソースを通常モードで実行した後、同じ VM でテストします。テストは作業領域と JSON に保存されます。共有リンクや配布物には含めません。</p>
+      <textarea id="test-source" aria-label="テストコード" maxlength="32768" spellcheck="false"></textarea>
+      <div class="lab-actions"><button id="run-tests">テスト実行</button><button id="test-example">例を追加</button></div>
+      <p id="test-status" role="status"></p><pre id="test-output"></pre>
+    </div>
+    <div id="inspect" hidden>
+      <p>選択ファイル <code id="inspect-file"></code> を実行せずに解析します。</p>
+      <div class="lab-actions"><button id="ast">Prism 構文木</button><button id="bytecode">バイトコード</button></div>
+      <p id="inspect-guide"></p><pre id="inspect-output"></pre>
+    </div>
+    <div id="compare" hidden>
+      <p>同じ全ソースと標準入力を独立した VM で通常実行します。利用できる gem や構文は版によって異なります。</p>
+      <div class="lab-actions">
+        <select id="versions" aria-label="比較するバージョン">
+          <option value="both">両方を比較</option><option value="current">mruby 4.1.0</option><option value="legacy">mruby 4.0.0</option>
+        </select>
+        <button id="run-compare">選択した版で実行</button>
+      </div>
+      <p id="compare-status" role="status"></p>
+      <div class="versions">
+        <div><h3>mruby 4.1.0</h3><pre id="current-result"></pre></div>
+        <div><h3>mruby 4.0.0</h3><pre id="legacy-result"></pre></div>
+      </div>
+    </div>
+    <p id="learn-status" role="status"></p>
+  </dialog>
   <dialog id="search-dialog" class="utility" aria-labelledby="search-title">
     <form method="dialog"><h2 id="search-title">検索</h2><button aria-label="閉じる">×</button></form>
     <input type="search" id="query" aria-label="検索語" placeholder="検索語を入力" maxlength="256" autocomplete="off">
