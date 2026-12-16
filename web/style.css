@@ -551,3 +551,14 @@ aside { scroll-padding-top: 11rem; }
   main:has(#split[aria-pressed=true]) { grid-template-rows: max(38rem, 78dvh) 7rem 11rem auto; }
   .interactive main:has(#split[aria-pressed=true]) { grid-template-rows: max(38rem, 78dvh) 40rem auto; }
 }
+
+#guest:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; padding-bottom: .6rem; }
+#guest a { color: #9ec7ff; }
+#publish-dialog p, #project-dialog p { overflow-wrap: anywhere; }
+#github-url, #share-url { min-width: 0; flex: 1; padding: .55rem; background: #10141c; color: inherit; border: 1px solid var(--edge); border-radius: .4rem; }
+#publish-dialog .save-actions { margin-block: .6rem; }
+#publish-error, #offline-status { color: #ffd18d; }
+.player .editor, .player aside, .player #divider, .player #check, .player #debug,
+.player #examples, .player .mode, .player #projects, .invalid-share main { display: none; }
+body.player main { grid-template-columns: 100%; grid-template-rows: 1fr 8rem; grid-template-areas: "output" "input"; height: max(35rem, 72dvh); }
+body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "output"; }

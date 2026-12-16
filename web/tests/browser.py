@@ -1303,6 +1303,181 @@ def check_timeout(vm, debug):
         assert vm.output == "42\n"
 
 
+def check_publish(browser, url):
+    context = browser.new_context()
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url)
+    key = "mruby-playground:workspaces"
+    source = page.locator("#source")
+    source.fill('puts "原稿"')
+    page.locator("#project-menu").click()
+    saved = page.evaluate("key => localStorage.getItem(key)", key)
+    assert '原稿' in saved
+    page.keyboard.press("Escape")
+    code = 'puts "共有 </script>"'
+    source.fill(code)
+    page.locator("#stdin").fill("private-input")
+    page.locator("#project-menu").click()
+    page.locator("#publish").click()
+    links = []
+    for kind in ("share", "run"):
+        page.locator("#make-" + kind).click()
+        link = page.locator("#share-url").input_value()
+        assert link.startswith(url + "#" + kind + "=")
+        links.append(link)
+    with TemporaryDirectory() as tmp:
+        for kind in ("html", "pages"):
+            with page.expect_download(timeout=30000) as download:
+                page.locator("#make-" + kind).click()
+            path = Path(tmp) / download.value.suggested_filename
+            download.value.save_as(path)
+            if kind == "pages":
+                with ZipFile(path) as archive:
+                    assert set(archive.namelist()) == {"index.html", "LICENSES.txt", ".nojekyll"}
+                    assert b"mruby/LICENSE" in archive.read("LICENSES.txt")
+                    archive.extractall(tmp)
+            html = Path(tmp) / "index.html"
+            player = context.new_page()
+            player.on("pageerror", lambda e: errors.append(str(e)))
+            if kind == "html" and browser.browser_type.name != "chromium":
+                player.goto(html.as_uri())
+            else:
+                with serve(Path(tmp)) as published:
+                    player.goto(published)
+            expect(player.locator("#run")).to_be_enabled(timeout=10000)
+            expect(player.locator("#source")).to_be_hidden()
+            expect(player.locator("#stdin")).to_have_value("")
+            click(player, "run", "done")
+            expect(player.locator("#console")).to_contain_text("共有 </script>")
+            player.close()
+        if page.evaluate("!!WebAssembly.Suspending && !!window.OffscreenCanvas"):
+            page.keyboard.press("Escape")
+            page.keyboard.press("Escape")
+            source.fill('Screen.open(40, 30)\nScreen.clear(:red)\nputs "canvas"')
+            page.locator("#graphics").check()
+            page.locator("#project-menu").click()
+            page.locator("#publish").click()
+            with page.expect_download(timeout=30000) as download:
+                page.locator("#make-html").click()
+            download.value.save_as(html)
+            player = context.new_page()
+            with serve(Path(tmp)) as published:
+                player.goto(published)
+            expect(player.locator("#graphics")).to_be_checked()
+            click(player, "run", "done")
+            expect(player.locator("#console")).to_contain_text("canvas")
+            player.close()
+    page.close()
+    page = context.new_page()
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url)
+    page.evaluate("([key, data]) => localStorage.setItem(key, data)", [key, saved])
+    for link in [links[1], links[0], url + "#share=broken"]:
+        page.goto("about:blank")
+        page.goto(link)
+        expect(page.locator("#guest")).to_be_visible()
+        if link == links[1]:
+            expect(page.locator("#source")).to_be_hidden()
+            expect(page.locator("#stdin")).to_have_value("")
+            expect(page.locator("#console")).to_be_empty()
+            click(page, "run", "done")
+            expect(page.locator("#console")).to_contain_text("共有 </script>")
+        elif link == links[0]:
+            expect(page.locator("#source")).to_have_value(code)
+            page.locator("#source").fill("puts 42")
+            page.wait_for_timeout(450)
+            page.evaluate("window.dispatchEvent(new Event('pagehide'))")
+        else:
+            expect(page.locator("#guest-note")).to_contain_text("不正")
+        assert page.evaluate("key => localStorage.getItem(key)", key) == saved
+    page.goto("about:blank")
+    page.goto(links[0])
+    page.once("dialog", lambda d: d.dismiss())
+    page.locator("#adopt").click()
+    assert page.evaluate("key => localStorage.getItem(key)", key) == saved
+    page.once("dialog", lambda d: d.accept())
+    page.locator("#adopt").click()
+    expect(page.locator("#guest")).to_be_hidden()
+    page.reload()
+    expect(page.locator("#source")).to_have_value(code)
+    page.locator("#source").fill("puts 88")
+    page.locator("#project-menu").click()
+    page.reload()
+    expect(page.locator("#source")).to_have_value("puts 88")
+    page.locator("#project-menu").click()
+    github = page.locator("#github-url")
+    github.fill("https://example.org/a/r/blob/main/app.rb")
+    page.locator("#github-load").click()
+    expect(page.locator("#project-error")).to_contain_text("GitHub")
+    page.route("https://raw.githubusercontent.com/a/r/main/app.rb",
+               lambda route: route.fulfill(body='puts "repo"', content_type="text/plain"))
+    github.fill("https://github.com/a/r/blob/main/app.rb")
+    page.locator("#github-load").click()
+    expect(page.locator("#source")).to_have_value('puts "repo"')
+    expect(page.locator("body")).to_have_attribute("data-state", "idle")
+    assert not errors, errors
+    context.close()
+    print("PASS share, player, isolated draft, HTML and Pages ZIP")
+
+
+def check_offline(browser, url, root=None):
+    context = browser.new_context()
+    page = context.new_page()
+    page.goto(url)
+    page.locator("#project-menu").click()
+    page.locator("#publish").click()
+    page.locator("#offline").click()
+    expect(page.locator("#offline-status")).to_contain_text("利用できます", timeout=30000)
+    page.wait_for_function("!!navigator.serviceWorker.controller")
+    if root:
+        root.rename(root.with_name("held"))
+    if browser.browser_type.name != "webkit":
+        context.set_offline(True)
+    page.reload()
+    page.locator("#source").fill("puts 456")
+    click(page, "run", "done")
+    expect(page.locator("#console")).to_have_text("456")
+    if root:
+        root.with_name("held").rename(root)
+        version = json.loads((root / "version.json").read_text())["version"]
+        # Publish a new worker and entry while the previous tab is offline.
+        new = "111111111111-1111111111111111"
+        shutil.copytree(root / "assets" / version, root / "assets" / new)
+        for path in (root / "offline.js", root / "index.html", root / "version.json",
+                     root / "assets" / new / "entry.html"):
+            path.write_text(path.read_text(encoding="utf-8").replace(version, new), encoding="utf-8")
+    context.set_offline(False)
+    if root:
+        page.evaluate("window.dispatchEvent(new Event('online'))")
+        expect(page.locator("#update-notice")).to_be_visible()
+        page.wait_for_function("""async id => {
+          const prefix = 'mruby:' + location.href + ':';
+          const meta = await (await caches.open(prefix + 'meta')).match(location.href);
+          return meta && await meta.text() === prefix + id;
+        }""", arg=new)
+        click(page, "run", "done")
+        page.locator("#apply-update").click()
+        expect(page.locator("#app")).to_have_attribute("src", "./assets/" + new + "/app.js")
+    else:
+        page.reload()
+    expect(page.locator("#source")).to_have_value("puts 456")
+    context.close()
+    print("PASS offline reload, Worker and reconnect")
+
+
+def check_cached_release(browser):
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp) / "site"
+        version = json.loads((SITE / "version.json").read_text())["version"]
+        shutil.copytree(SITE / "assets" / version, root / "assets" / version)
+        for name in ("index.html", "version.json", "offline.js"):
+            shutil.copyfile(SITE / name, root / name)
+        with serve(root) as url:
+            check_offline(browser, url, root)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser", choices=["chromium", "firefox", "webkit"], default="chromium")
@@ -1373,7 +1548,11 @@ def main():
             check_graphics(browser, url)
             check_inspector(browser, url)
         check_editing(browser, url)
-        if not args.url:
+        check_publish(browser, url)
+        if args.url:
+            check_offline(browser, url)
+        else:
+            check_cached_release(browser)
             check_updates(browser, debug)
         browser.close()
         print("PASS")

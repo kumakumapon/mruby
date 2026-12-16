@@ -1,0 +1,11 @@
+{
+  "name": "mruby Wasm Playground",
+  "short_name": "mruby",
+  "start_url": "../../",
+  "scope": "../../",
+  "display": "standalone",
+  "lang": "ja",
+  "background_color": "#0e1118",
+  "theme_color": "#12151c",
+  "icons": [{ "src": "gem.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

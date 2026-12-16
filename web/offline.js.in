@@ -1,0 +1,50 @@
+// Generated alongside version.json. Keep each Pages project in its own scope.
+const scope = self.registration.scope;
+const prefix = 'mruby:' + scope + ':';
+const version = '@VERSION@';
+const name = prefix + version;
+const root = new URL('assets/' + version + '/', scope).href;
+const files = @FILES@;
+
+self.addEventListener('install', event => {
+  event.waitUntil((async () => {
+    const cache = await caches.open(name);
+    // addAll commits the complete set or none of it. A failed update leaves
+    // the old active worker and its complete offline release in place.
+    await cache.addAll(files.map(file => new Request(root + file, { cache: 'reload' })));
+    await self.skipWaiting();
+  })());
+});
+
+self.addEventListener('activate', event => {
+  event.waitUntil((async () => {
+    const old = (await caches.keys()).filter(key => key.startsWith(prefix) && key !== name);
+    // Retain the previous active release for open tabs.
+    const previous = await (await caches.open(prefix + 'meta')).match(scope);
+    const keep = previous && await previous.text();
+    await Promise.all(old.filter(key => key !== keep && key !== prefix + 'meta').map(key => caches.delete(key)));
+    await (await caches.open(prefix + 'meta')).put(scope, new Response(name));
+    await self.clients.claim();
+  })());
+});
+
+self.addEventListener('fetch', event => {
+  const request = event.request;
+  if (request.method !== 'GET') return;
+  const url = new URL(request.url);
+  const path = url.origin + url.pathname;
+  if (request.mode === 'navigate' && (path === scope || path === scope + 'index.html')) {
+    event.respondWith((async () => {
+      try {
+        const network = await fetch(request, { cache: 'no-store' });
+        if (network.ok) return network;
+      } catch { /* Use the last complete bundle offline. */ }
+      const entry = await (await caches.open(name)).match(root + 'entry.html');
+      return new Response(await entry.arrayBuffer(), { headers: { 'Content-Type': 'text/html;charset=utf-8' } });
+    })());
+  } else if (path.startsWith(scope + 'assets/') && !url.search) {
+    const id = path.slice((scope + 'assets/').length).split('/')[0];
+    if (!/^[a-f0-9]{12}-[a-f0-9]{16}$/.test(id)) return;
+    event.respondWith(caches.match(request, { cacheName: prefix + id }).then(hit => hit || fetch(request)));
+  }
+});

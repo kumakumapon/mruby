@@ -63,6 +63,8 @@ export function setupUpdates(saveForUpdate) {
   };
 
   check();
+  setupOffline(current);
+  window.addEventListener('online', check);
   setInterval(check, 5 * 60 * 1000);
   window.addEventListener('focus', check);
   window.addEventListener('pageshow', event => { if (event.persisted) check(); });
@@ -76,5 +78,52 @@ export function setupUpdates(saveForUpdate) {
       show.hidden = true;
       message.textContent = '実行環境を読み込めません。新しいバージョンに更新してください。';
     }
+  };
+}
+
+function setupOffline(current) {
+  const button = byId('offline');
+  const status = byId('offline-status');
+  if (!navigator.serviceWorker || !window.caches) {
+    button.disabled = true;
+    status.textContent = 'オフライン保存には HTTPS と Service Worker が必要です。';
+    return;
+  }
+  const scope = new URL('./', location.href).href;
+  async function refresh() {
+    const registration = await navigator.serviceWorker.getRegistration(scope);
+    if (registration?.scope !== scope || !registration.active) return;
+    const cached = await caches.match(new URL('./assets/' + current + '/entry.html', scope), {
+      cacheName: 'mruby:' + scope + ':' + current
+    });
+    if (cached) {
+      status.textContent = 'この版はオフラインで利用できます。';
+      button.textContent = 'オフライン版を更新';
+    }
+    if (navigator.onLine) await registration.update();
+  }
+  const sync = () => refresh().catch(() => {});
+  window.addEventListener('online', sync);
+  navigator.serviceWorker.addEventListener('controllerchange', sync);
+  sync();
+  button.onclick = async () => {
+    button.disabled = true;
+    status.textContent = '実行環境を保存中…';
+    try {
+      const registration = await navigator.serviceWorker.register('./offline.js', { updateViaCache: 'none' });
+      const worker = registration.installing || registration.waiting || registration.active;
+      if (worker.state !== 'activated') await new Promise((resolve, reject) => {
+        worker.onstatechange = () => {
+          if (worker.state === 'activated') resolve();
+          if (worker.state === 'redundant') reject(new Error());
+        };
+      });
+      const entry = new URL('./assets/' + current + '/entry.html', scope);
+      if (!await caches.match(entry, { cacheName: 'mruby:' + scope + ':' + current })) throw new Error();
+      status.textContent = 'この版はオフラインで利用できます。';
+      button.textContent = 'オフライン版を更新';
+    } catch {
+      status.textContent = '保存できません。接続・容量・更新の有無を確認してください。';
+    } finally { button.disabled = false; }
   };
 }

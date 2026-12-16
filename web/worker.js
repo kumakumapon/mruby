@@ -16,7 +16,7 @@ function sourcePosition(source, line, byteColumn) {
 }
 
 // One worker and one VM per invocation.
-self.onmessage = async ({ data: { id, files, stdin, debug, exceptions, terminal, graphics: canvas, inputLog, checkOnly } }) => {
+self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exceptions, terminal, graphics: canvas, inputLog, checkOnly } }) => {
   const send = event => postMessage({ id, ...event });
   const profiler = createProfiler(files);
   let interrupted = false, lastPoll = 0, drew = false;
@@ -117,6 +117,7 @@ self.onmessage = async ({ data: { id, files, stdin, debug, exceptions, terminal,
       };
     }
     vm = await createVM({
+      ...(wasmBinary && { wasmBinary, locateFile: file => file }),
       graphics, profiler, stopOnException: Boolean(exceptions),
       frameReady: () => drew || graphics?.painted(),
       accept: snapshot => accept(snapshot, files),
