@@ -80,7 +80,7 @@ function boot(resources) {
 async function standalone(payload) {
   const assets = await (await asset('files.json')).json();
   const resources = {};
-  await Promise.all(assets.filter(name => !/\.(svg|webmanifest)$/.test(name)).map(async name => {
+  await Promise.all(assets.filter(name => !name.startsWith('legacy.') && !/\.(svg|webmanifest)$/.test(name)).map(async name => {
     resources[name] = encode(new Uint8Array(await (await asset(name)).arrayBuffer()));
   }));
   // Only base64 passes through the HTML parser, never raw user code.

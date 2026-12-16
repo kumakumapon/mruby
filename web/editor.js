@@ -27,6 +27,8 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
   const tabs = byId('tabs');
   const projects = byId('projects');
   input.oninput = onEdit;
+  const tests = byId('test-source');
+  tests.oninput = onEdit;
   const watch = byId('watch');
   watch.addEventListener('input', onEdit);
   const workspaces = [];
@@ -278,6 +280,7 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
     if (project) {
       remember();
       project.stdin = input.value;
+      project.tests = tests.value;
       project.watch = watch.value;
       project.terminal = screen.settings();
     }
@@ -285,6 +288,7 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
     projects.value = index;
     projects.hidden = workspaces.length === 1;
     input.value = project.stdin;
+    tests.value = project.tests;
     watch.value = project.watch;
     screen.restore(project.terminal);
     const file = project.active ?? project.files.at(-1);
@@ -294,10 +298,10 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
   }
   projects.onchange = () => switchProject(projects.selectedIndex);
 
-  function addProject({ files, label, stdin = '', active, terminal, watch = '' }) {
+  function addProject({ files, label, stdin = '', active, terminal, tests = '', watch = '' }) {
     const entries = files.map(makeFile);
     const index = workspaces.length;
-    workspaces.push({ files: entries, stdin, label, terminal, watch, active: entries.find(f => f.path === active) });
+    workspaces.push({ files: entries, stdin, label, terminal, tests, watch, active: entries.find(f => f.path === active) });
     projects.add(new Option(label, index));
   }
 
@@ -438,6 +442,7 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
   function serialize(entry) {
     return {
       label: entry.label,
+      tests: entry === project ? tests.value : entry.tests,
       watch: entry === project ? watch.value : entry.watch,
       terminal: entry === project ? screen.settings() : entry.terminal,
       active: entry.active?.path ?? 'main.rb',
