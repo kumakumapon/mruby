@@ -10,10 +10,10 @@ function element(tag, text) {
 
 // Each workspace owns its files, including their cursor, viewport and stops.
 // Renaming and reordering only change the path or order of these same objects.
-function makeFile({ path, source = '', breakpoints = [] }) {
+function makeFile({ path, source = '', breakpoints = [], conditions = {} }) {
   const lines = source.split('\n').length;
   const stops = new Set(breakpoints.filter(line => line > 0 && line <= lines));
-  return { path, source, breakpoints: stops, start: 0, end: 0, top: 0, left: 0 };
+  return { path, source, breakpoints: stops, conditions: { ...conditions }, start: 0, end: 0, top: 0, left: 0 };
 }
 
 export function setupEditor({ canDebug, onChange, onEdit, screen }) {
@@ -25,6 +25,8 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
   const tabs = byId('tabs');
   const projects = byId('projects');
   input.oninput = onEdit;
+  const watch = byId('watch');
+  watch.addEventListener('input', onEdit);
   const workspaces = [];
   let initialized = false;
   let project;
@@ -100,14 +102,37 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
         button.disabled = source.readOnly;
         button.setAttribute('aria-label', label + ' のブレークポイントを解除');
         button.onclick = () => toggleBreakpoint(file, line);
-        list.append(button);
+        const row = element('div', '');
+        const condition = document.createElement('input');
+        condition.setAttribute('aria-label', label + ' の停止条件');
+        condition.placeholder = '条件なし';
+        condition.maxLength = 160;
+        condition.disabled = source.readOnly;
+        condition.value = file.conditions[line] || '';
+        condition.oninput = () => {
+          if (condition.value && !file.conditions[line] && Object.keys(file.conditions).length >= 128) {
+            condition.value = '';
+            condition.setCustomValidity('停止条件はファイルごとに 128 件までです。');
+            condition.reportValidity();
+            condition.setCustomValidity('');
+            return;
+          }
+          if (condition.value) file.conditions[line] = condition.value;
+          else delete file.conditions[line];
+          onEdit();
+        };
+        row.append(button, condition);
+        list.append(row);
       }
     }
     byId('count').textContent = list.childElementCount;
   }
 
   function toggleBreakpoint(file, line) {
-    if (file.breakpoints.has(line)) file.breakpoints.delete(line);
+    if (file.breakpoints.has(line)) {
+      file.breakpoints.delete(line);
+      delete file.conditions[line];
+    }
     else file.breakpoints.add(line);
     drawBreakpoints();
     drawEditor();
@@ -137,7 +162,10 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
     file.source = source.value;
     lineCount = file.source.split('\n').length;
     for (const line of file.breakpoints) {
-      if (line > lineCount) file.breakpoints.delete(line);
+      if (line > lineCount) {
+        file.breakpoints.delete(line);
+        delete file.conditions[line];
+      }
     }
     gutter.style.width = (String(lineCount).length + 5) + 'ch';
     highlight();
@@ -229,12 +257,14 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
     if (project) {
       remember();
       project.stdin = input.value;
+      project.watch = watch.value;
       project.terminal = screen.settings();
     }
     project = workspaces[index];
     projects.value = index;
     projects.hidden = workspaces.length === 1;
     input.value = project.stdin;
+    watch.value = project.watch;
     screen.restore(project.terminal);
     const file = project.active ?? project.files.at(-1);
     project.active = null;
@@ -243,10 +273,10 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
   }
   projects.onchange = () => switchProject(projects.selectedIndex);
 
-  function addProject({ files, label, stdin = '', active, terminal }) {
+  function addProject({ files, label, stdin = '', active, terminal, watch = '' }) {
     const entries = files.map(makeFile);
     const index = workspaces.length;
-    workspaces.push({ files: entries, stdin, label, terminal, active: entries.find(f => f.path === active) });
+    workspaces.push({ files: entries, stdin, label, terminal, watch, active: entries.find(f => f.path === active) });
     projects.add(new Option(label, index));
   }
 
@@ -367,14 +397,15 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
   }
 
   function snapshot(entry = project) {
-    return entry.files.map(({ path, source, breakpoints }) => ({
-      path, source, breakpoints: [...breakpoints]
+    return entry.files.map(({ path, source, breakpoints, conditions }) => ({
+      path, source, breakpoints: [...breakpoints], conditions: { ...conditions }
     }));
   }
 
   function serialize(entry) {
     return {
       label: entry.label,
+      watch: entry === project ? watch.value : entry.watch,
       terminal: entry === project ? screen.settings() : entry.terminal,
       active: entry.active?.path ?? 'main.rb',
       stdin: entry === project ? input.value : entry.stdin,

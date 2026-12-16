@@ -312,6 +312,134 @@ end''')
     print("PASS terminal settings, history, glyphs, colors, frame input, replay and visibility")
 
 
+def check_inspector(browser, url):
+    page = browser.new_page(viewport={"width": 1440, "height": 990})
+    page.set_default_timeout(8000)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url)
+    source = page.locator("#source")
+    out = page.locator("#console")
+    watch = page.locator("#watch")
+    values = page.locator("#watch-results dd")
+    pauses = page.locator("#debug-reason")
+
+    def point(line):
+        page.locator(f'#gutter button[data-line="{line}"]').click()
+
+    source.fill("""class Player
+  def initialize
+    @hp = 12
+  end
+  def play
+    board = [[1, 2], [3, 4]]
+    score = {points: 8}
+    looped = []
+    looped << looped
+    4.times do |i|
+      puts i
+    end
+  end
+end
+player = Player.new
+player.play
+puts "done" """)
+    point(11)
+    cond = page.locator("#breakpoints input")
+    cond.fill('i == 2 && board[1][0] == 3')
+    watch.fill('i + @hp\nscore[:points]\nboard[0][1]\nboard.length')
+    page.reload()
+    expect(cond).to_have_value("i == 2 && board[1][0] == 3")
+    click(page, "debug", "paused")
+    expect(out).to_have_text("0\n1")
+    expect(values).to_have_text(["14", "8", "2", "2"])
+    expect(page.locator("#locals")).to_contain_text("@hp")
+    page.locator("#locals summary").filter(has_text="board").first.click()
+    expect(page.locator("#locals table td")).to_have_text(["1", "2", "3", "4"])
+    page.locator("#locals summary").filter(has_text="looped").first.click()
+    expect(page.locator("#locals")).to_contain_text("↩")
+    watch.fill('i = 42\nscore.clear\nboard[0][1] + 2 * 5\nfalse && missing')
+    expect(values.nth(0)).to_have_class("stderr")
+    expect(values.nth(1)).to_have_class("stderr")
+    expect(values.nth(2)).to_have_text("12")
+    expect(values.nth(3)).to_have_text("false")
+    click(page, "next", "paused")
+    expect(page.get_by_role("table", name="board の二次元配列")).to_be_visible()
+    click(page, "continue", "done")
+    expect(out).to_have_text("0\n1\n2\n3\ndone")
+    page.locator("#profile summary").click()
+    metrics = page.locator("#metrics")
+    for text in ("play", "ms", "MiB", "ヒープ使用量", "GC"):
+        expect(metrics).to_contain_text(text)
+
+    cond.fill("i = 9")
+    click(page, "debug", "paused")
+    expect(pauses).to_contain_text("停止条件のエラー")
+    click(page, "stop", "stopped")
+    point(11)
+    source.fill("def twice(x)\n  x * 2\nend\nn = twice(3)\nputs n")
+    point(2)
+    click(page, "debug", "paused")
+    click(page, "out", "paused")
+    expect(page.locator("#location")).to_have_text("main.rb:5")
+    click(page, "continue", "done")
+    expect(out).to_have_text("6")
+    point(2)
+
+    page.locator("#exceptions").check()
+    source.fill("begin\n  a = 1\n  raise 'oops'\nrescue\n  puts a\nend")
+    click(page, "debug", "paused")
+    click(page, "continue", "paused")
+    expect(pauses).to_contain_text("oops")
+    expect(page.locator("#location")).to_have_text("main.rb:3")
+    click(page, "continue", "done")
+    expect(out).to_have_text("1")
+    source.fill("n = 0\nputs 3 / n")
+    click(page, "debug", "paused")
+    click(page, "continue", "paused")
+    expect(pauses).to_contain_text("例外発生")
+    click(page, "continue", "error")
+    expect(out).to_contain_text("ZeroDivisionError")
+    page.locator("#exceptions").uncheck()
+
+    source.fill("i = 0\nwhile true\n  i += 1\nend")
+    click(page, "debug", "paused")
+    click(page, "continue", "running")
+    click(page, "pause", "paused")
+    expect(pauses).to_have_text("手動で一時停止")
+    click(page, "stop", "stopped")
+    page.locator("#terminal").check()
+    source.fill('print "ready"\nputs Terminal.read_key')
+    click(page, "debug", "paused")
+    click(page, "continue", "running")
+    expect(out).to_have_text("ready")
+    click(page, "pause", "paused")
+    expect(pauses).to_have_text("手動で一時停止")
+    click(page, "continue", "running")
+    page.keyboard.press("z")
+    expect(out).to_have_text("readyz")
+    page.locator("#graphics").check()
+    source.fill("""Screen.open(48, 48)
+n = 0
+Screen.loop do
+  n += 1
+  Screen.clear(n == 1 ? :red : :blue)
+  break if n == 3
+end""")
+    watch.fill("n")
+    click(page, "debug", "paused")
+    for frame, rgb in [(1, [255, 0, 0]), (2, [0, 0, 255])]:
+        click(page, "frame", "paused")
+        expect(pauses).to_have_text("フレーム境界")
+        expect(values).to_have_text(str(frame))
+        assert page.locator("#canvas").evaluate(
+            "el => Array.from(el.getContext('2d').getImageData(0,0,1,1).data)") == rgb + [255]
+    click(page, "continue", "done")
+    assert not errors, errors
+    page.close()
+    print("PASS watches, conditions, trees, step out, exceptions, pause, frames and profiling")
+
+
 def check_graphics(browser, url):
     page = browser.new_page()
     errors, requests = [], []
@@ -1069,6 +1197,7 @@ def main():
         if debug:
             check_enhanced_terminal(browser, url)
             check_graphics(browser, url)
+            check_inspector(browser, url)
         if not args.url:
             check_updates(browser, debug)
         browser.close()

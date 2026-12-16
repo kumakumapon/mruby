@@ -13,12 +13,55 @@ struct source_file {
 };
 
 #ifdef WEB_DEBUG
-EM_JS(void, snapshot_begin, (const char *path, int line), {
-  Module.snapshot = {type: 'paused', file: UTF8ToString(path), line, locals: [], stack: []};
+#include <malloc.h>
+EM_JS(void, snapshot_begin, (const char *path, int line, int reason), {
+  Module.snapshot = {type: 'paused', file: UTF8ToString(path), line, reason, locals: [], stack: []};
+  Module.levels = [Module.snapshot.locals];
 });
-EM_JS(void, snapshot_local, (const char *name, const char *value), {
-  Module.snapshot.locals.push({name: UTF8ToString(name), value: UTF8ToString(value)});
+
+EM_JS(void, snapshot_local, (int depth, const char *name, const char *value, int flags), {
+  const item = {name: UTF8ToString(name), value: UTF8ToString(value)};
+  if (flags & 1) item.partial = true;
+  if (flags & 2) item.cycle = true;
+  if (depth) {
+    const parent = Module.levels[depth - 1].at(-1);
+    Module.levels[depth] = parent.children || (parent.children = []);
+  }
+  Module.levels[depth].push(item);
 });
+
+EM_JS(void, snapshot_stats, (int allocated, int live, int state, int growth), {
+  Module.stats = Module.profiler.stats(HEAPU8.length, allocated, live, state, growth);
+});
+
+EM_JS(void, profile_method, (int file, const char *name), {
+  Module.profiler.enter(file, UTF8ToString(name));
+});
+
+EM_JS(void, snapshot_exception, (const char *message), {
+  Module.snapshot.exception = UTF8ToString(message);
+});
+
+EM_JS(int, snapshot_accept, (void), {
+  return Module.accept(Module.snapshot);
+});
+
+EM_JS(int, pause_requested, (int poll), {
+  return Module.requested(poll);
+});
+
+EM_ASYNC_JS(int, debug_poll, (void), {
+  return await Module.poll();
+});
+
+EM_JS(int, frame_ready, (void), {
+  return Module.frameReady();
+});
+
+EM_JS(int, stop_on_exception, (void), {
+  return Module.stopOnException;
+});
+
 EM_JS(void, snapshot_frame, (const char *name, const char *path, int line), {
   Module.snapshot.stack.push({name: UTF8ToString(name), file: UTF8ToString(path), line});
 });
@@ -158,6 +201,7 @@ run_ruby(int file_count, const char *paths, const char *sources, const char *std
       failed = load_source(mrb, &files[i], FALSE);
     }
 #ifdef WEB_DEBUG
+    if (debug) debug_stats(mrb);
     mrb->code_fetch_hook = NULL;
 #endif
   }

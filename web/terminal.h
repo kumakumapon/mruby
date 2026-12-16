@@ -1,6 +1,7 @@
 /* Only the JSPI build can suspend a Ruby call while the worker receives keys. */
 EM_ASYNC_JS(int, terminal_wait, (int ms, int sleep_only, int frame, char *buffer), {
   const key = await Module.waitKey(ms, sleep_only, frame);
+  if (key === false) return -1;
   return key ? stringToUTF8(key, buffer, 16) : 0;
 });
 
@@ -14,7 +15,14 @@ terminal_read(mrb_state *mrb, mrb_value self)
     mrb_raise(mrb, E_ARGUMENT_ERROR, "invalid timeout in milliseconds");
   }
   char key[16];
-  int n = terminal_wait((int)ms, sleep_only, frame, key);
+  if (frame && mrb->code_fetch_hook && debugger.mode == DBG_FRAME) {
+    if (debugger.frame_seen || frame_ready()) debug_caller(mrb, STOP_FRAME);
+    debugger.frame_seen = TRUE;
+  }
+  int n;
+  while ((n = terminal_wait((int)ms, sleep_only, frame, key)) < 0) {
+    debug_caller(mrb, STOP_MANUAL);
+  }
   return n ? mrb_str_new(mrb, key, n) : mrb_nil_value();
 }
 

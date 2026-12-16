@@ -5,13 +5,14 @@ export function createGraphics(publish) {
   const ctx = surface.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('OffscreenCanvas 2D を利用できません。');
   const cache = new Map();
-  let dirty = false, commands = 0, textBytes = 0, acknowledge;
+  let dirty = false, painted = false, commands = 0, textBytes = 0, acknowledge;
   const point = n => Number.isFinite(n) && Math.abs(n) <= 32768;
   const dimension = n => Number.isInteger(n) && n > 0 && n <= 2048;
 
-  function budget() {
+  function budget(paint = true) {
     if (++commands > 4096) throw new Error('描画命令の上限（4096 件）を超えました。');
     dirty = true;
+    painted = paint;
   }
 
   function draw(op, x, y, a, b, color, text) {
@@ -24,7 +25,7 @@ export function createGraphics(publish) {
       ctx.fillStyle = color;
       if (ctx.fillStyle !== '#010203') return 0;
     }
-    budget();
+    budget(op !== 0);
     switch (op) {
       case 0:
         if (!dimension(x) || !dimension(y)) return 0;
@@ -93,7 +94,7 @@ export function createGraphics(publish) {
 
   function present() {
     if (!dirty) return;
-    dirty = false;
+    dirty = painted = false;
     commands = textBytes = 0;
     // Transfer owned pixels. A GPU-backed ImageBitmap can turn black when
     // WebKit tears down the worker that produced the final frame.
@@ -101,5 +102,5 @@ export function createGraphics(publish) {
     // Backpressure even when user code repeatedly polls with a zero timeout.
     return new Promise(resolve => { acknowledge = resolve; });
   }
-  return { draw, image, present, displayed() { acknowledge?.(); acknowledge = null; } };
+  return { draw, image, present, painted: () => painted, displayed() { acknowledge?.(); acknowledge = null; } };
 }
