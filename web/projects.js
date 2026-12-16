@@ -1,3 +1,4 @@
+import { incoming, setupPublish, githubProject } from './publish.js';
 import { terminalSettings } from './terminal.js';
 import { readZip, rubyZip } from './zip.js';
 import { historyStore } from './history.js';
@@ -76,6 +77,11 @@ function download(name, blob) {
 }
 
 export function setupProjects(editor) {
+  const shared = incoming();
+  let guest = Boolean(shared);
+  if (!byId('embedded')) window.addEventListener('hashchange', () => {
+    if (guest || /^#(share|run)=/.test(location.hash)) location.reload();
+  });
   const status = byId('save-status');
   const dialog = byId('project-dialog');
   const error = byId('project-error');
@@ -96,6 +102,7 @@ export function setupProjects(editor) {
   }
 
   function save({ force = false, beforeUpdate = false } = {}) {
+    if (guest) return shared.player;
     clearTimeout(timer);
     if (!dirty && !force && !beforeUpdate) return;
     try {
@@ -126,7 +133,7 @@ export function setupProjects(editor) {
   }
 
   try {
-    const saved = localStorage.getItem(key);
+    const saved = shared?.player ? null : localStorage.getItem(key);
     if (saved !== null) {
       const { projects, selected } = parse(saved);
       if (!Array.isArray(projects) || !Number.isInteger(selected) || !projects[selected]) {
@@ -145,7 +152,52 @@ export function setupProjects(editor) {
     show('自動保存を停止中 · 復元できませんでした', true);
   }
 
+  if (shared) {
+    const note = byId('guest-note');
+    const adopt = byId('adopt');
+    const original = editor.state();
+    const player = shared.player;
+    document.body.classList.toggle('player', player);
+    byId('guest').hidden = Boolean(byId('embedded'));
+    adopt.hidden = player || !!shared.error;
+    byId('manage-projects').hidden = byId('erase-save').hidden = true;
+    if (player) note.textContent = '実行専用 · 内容を確認してから実行してください。';
+    if (player && shared.project) {
+      const { enabled, graphics } = shared.project.terminal;
+      if ((enabled && byId('terminal').disabled) || (graphics && byId('graphics').disabled)) {
+        shared.error = 'この作品には JSPI 対応ブラウザーが必要です。Canvas には OffscreenCanvas も必要です。';
+        byId('guest').hidden = false;
+      }
+    }
+    if (shared.error) {
+      note.textContent = shared.error;
+      document.body.classList.add('invalid-share');
+    }
+    const data = shared.project ?? { files: [{ path: 'main.rb', source: '' }] };
+    editor.restore([{ ...projectData(data), label: '共有された作業' }], 0);
+    show('共有中 · 自動保存なし');
+    adopt.onclick = () => {
+      if (!confirm('保存済みの「' + original.projects[original.selected].label + '」を現在の作業領域で置き換えますか？')) return;
+      const edited = editor.state();
+      const next = original.projects.slice();
+      next[original.selected] = { ...editor.current(), label: next[original.selected].label };
+      editor.restore(next, original.selected);
+      guest = false;
+      if (!save({ beforeUpdate: true })) {
+        guest = true;
+        editor.restore(edited.projects, edited.selected);
+        note.textContent = status.textContent;
+        byId('retry-save').hidden = true;
+        return;
+      }
+      window.history.replaceState(null, '', location.pathname);
+      byId('guest').hidden = true;
+      byId('manage-projects').hidden = byId('erase-save').hidden = false;
+    };
+  }
+
   function scheduleSave() {
+    if (guest) return;
     if (!dirty && !status.classList.contains('stderr')) show('保存中…');
     dirty = true;
     clearTimeout(timer);
@@ -156,7 +208,7 @@ export function setupProjects(editor) {
     if (document.hidden) save();
   });
   window.addEventListener('storage', event => {
-    if ((event.key === key || event.key === null) && event.newValue !== baseline) {
+    if (!guest && (event.key === key || event.key === null) && event.newValue !== baseline) {
       show('別タブで変更されました · 保存停止中', true);
     }
   });
@@ -179,6 +231,21 @@ export function setupProjects(editor) {
     } catch {
       show('保存データを削除できません', true);
     }
+  };
+
+  if (!byId('embedded')) setupPublish(editor, download);
+  byId('github-load').onclick = async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    error.textContent = '';
+    try {
+      const data = projectData(await githubProject(byId('github-url').value));
+      if (dialog.open) {
+        dialog.close();
+        editor.importProject(data);
+      }
+    } catch (e) { error.textContent = e.message; }
+    finally { button.disabled = false; }
   };
 
   byId('project-menu').onclick = () => {

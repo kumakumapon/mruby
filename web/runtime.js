@@ -129,7 +129,8 @@ export function createSession(report) {
       };
       arm();
       // Structured cloning freezes this run's source order and breakpoints.
-      worker.postMessage({ id, files, stdin, debug, exceptions, terminal, graphics, inputLog, checkOnly });
+      const wasmBinary = globalThis.embeddedWasm?.(debug || terminal);
+      worker.postMessage({ id, wasmBinary, files, stdin, debug, exceptions, terminal, graphics, inputLog, checkOnly });
     } catch (error) {
       finish({ type: 'error', message: error.message });
     }

@@ -19,6 +19,7 @@
       link.hidden = false;
     }, true);
   </script>
+  <link rel="manifest" href="./assets/@VERSION@/playground.webmanifest">
   <link rel="stylesheet" href="./assets/@VERSION@/style.css">
   <link rel="stylesheet" href="./assets/@VERSION@/examples.css">
   <script type="module" id="app" src="./assets/@VERSION@/app.js"></script>
@@ -61,6 +62,11 @@
       </button>
     </div>
   </header>
+  <div id="guest" hidden>
+    <span id="guest-note" role="status">共有された作業 · 自動保存は停止中です。</span>
+    <button id="adopt">下書きを置き換える</button>
+    <a href="./">自分の作業に戻る</a>
+  </div>
   <div id="update-notice" hidden>
     <span id="update-message" role="status">新しいバージョンがあります。</span>
     <button id="apply-update" type="button">保存して更新</button>
@@ -251,10 +257,16 @@ calc(21)</textarea>
       <h2 id="project-title">ファイルと保存</h2>
       <button aria-label="閉じる">×</button>
     </form>
+    <button id="publish">共有・配布</button>
     <button id="manage-projects" type="button">作業領域の管理・履歴</button>
     <h3>インポート</h3>
     <p>複数の .rb、ZIP または作業用 JSON を新しい作業領域で開きます。ZIP 内のフォルダーは維持します。自動実行はしません。</p>
     <input id="import-files" type="file" multiple accept=".rb,.json,.zip" aria-label="インポートするファイル">
+    <div class="save-actions">
+      <input id="github-url" type="url" aria-label="公開 GitHub の Ruby ファイル URL" placeholder="https://github.com/…/blob/main/app.rb">
+      <button id="github-load">GitHub から読込</button>
+    </div>
+    <p>公開 .rb ファイルを main.rb として新しい作業領域に読み込みます。</p>
     <h3>エクスポート</h3>
     <p>JSON は全ファイルと順序、標準入力、ブレークポイントを保存します。ZIP はソースのみです。</p>
     <div class="save-actions">
@@ -274,6 +286,20 @@ calc(21)</textarea>
       <button id="close-project" hidden>この作業領域を削除</button>
       <button id="erase-save">保存データを削除</button>
     </div>
+  </dialog>
+  <dialog id="publish-dialog" class="utility" aria-labelledby="publish-title">
+    <form method="dialog"><h2 id="publish-title">共有・配布</h2><button aria-label="閉じる">×</button></form>
+    <p>現在の作業領域の全ソースと画面設定を含みます。標準入力や操作履歴は含みません。実行専用でもソースは閲覧可能です。秘密情報を除いてください。</p>
+    <h3>リンクを作成</h3>
+    <div class="save-actions"><button id="make-share">共有リンク</button><button id="make-run">実行専用 URL</button></div>
+    <div class="save-actions"><input id="share-url" aria-label="共有 URL" readonly><button id="copy-share">コピー</button></div>
+    <h3>実行専用ファイルをダウンロード</h3>
+    <div class="save-actions"><button id="make-html">単体 HTML</button><button id="make-pages">GitHub Pages 用 ZIP</button></div>
+    <p>HTML は直接開けます。ZIP は展開して公開ディレクトリに配置してください。</p>
+    <p id="publish-error" role="status"></p>
+    <h3>この端末でオフライン利用</h3>
+    <button id="offline">オフライン用に保存</button>
+    <p id="offline-status" role="status"></p>
   </dialog>
   <dialog id="workspace-dialog" class="utility" aria-labelledby="workspace-title">
     <form method="dialog"><h2 id="workspace-title">作業領域の管理</h2><button aria-label="閉じる">×</button></form>

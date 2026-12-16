@@ -54,6 +54,8 @@ function setState(state, event = {}) {
   output.dataset.empty = checked ? 'すべてのファイルの構文を確認しました。' : '実行結果がここに表示されます';
   byId('location').textContent = paused ? formatLocation(event) : '';
   for (const name of ['run', 'check', 'examples', 'project-menu', 'apply-update']) byId(name).disabled = busy;
+  byId('adopt').disabled = busy;
+  if (document.body.classList.contains('invalid-share')) byId('run').disabled = true;
   mode.disabled = busy || !canDebug;
   graphics.disabled = busy || !canDraw;
   if (interactive && state === 'running') output.focus();
@@ -147,6 +149,6 @@ for (const command of ['step', 'next', 'continue', 'out', 'frame']) {
 byId('unsupported').hidden = canDebug;
 byId('hint').hidden = !canDebug;
 projects = setupProjects(editor);
-const checkAfterLoadFailure = setupUpdates(projects.saveForUpdate);
+const checkAfterLoadFailure = byId('embedded') ? () => {} : setupUpdates(projects.saveForUpdate);
 setupExamples({ insert: editor.insert, openProject: editor.openProject });
 setState('idle');

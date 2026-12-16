@@ -11,7 +11,7 @@ build = web.parent / 'build/web'
 linked = build / 'linked'
 site = build / 'site'
 html = (web / 'index.html').read_bytes()
-assets = [*web.glob('*.js'), *web.glob('*.css')]
+assets = [*web.glob('*.js'), *web.glob('*.css'), web / 'playground.webmanifest', web / 'gem.svg']
 assets.extend(linked / name for name in (
     'gems.js', 'run.mjs', 'run.wasm', 'debug.mjs', 'debug.wasm', 'LICENSES.txt'))
 
@@ -31,3 +31,9 @@ for asset in assets:
 (site / 'index.html').write_bytes(html.replace(b'@VERSION@', version.encode()))
 (site / 'version.json').write_text(json.dumps({'version': version}) + '\n', encoding='utf-8')
 print(f'Playground build {version}')
+names = sorted(asset.name for asset in assets) + ['entry.html']
+shutil.copyfile(site / 'index.html', bundle / 'entry.html')
+(bundle / 'files.json').write_text(json.dumps(names), encoding='utf-8')
+worker = (web / 'offline.js.in').read_text(encoding='utf-8')
+(site / 'offline.js').write_text(worker.replace('@VERSION@', version).replace(
+    '@FILES@', json.dumps(names + ['files.json'])), encoding='utf-8')
