@@ -1,10 +1,11 @@
-const limit = 128 * 1024;
+export const limit = 128 * 1024;
 const timeout = 10_000;
 export const maxFiles = 32;
 
 export function validatePath(path) {
-  if (typeof path !== 'string' || !/^lib\/[\p{L}\p{N}_-]{1,64}\.rb$/u.test(path)) {
-    return 'パスは lib/名前.rb とし、名前は文字・数字・_・- の 1〜64 文字にしてください。';
+  if (typeof path !== 'string' || path.length > 256 || path === 'main.rb' ||
+      !/^(?:[\p{L}\p{N}_-]{1,64}\/){0,8}[\p{L}\p{N}_-]{1,64}\.rb$/u.test(path.normalize())) {
+    return '相対パス（例 lib/math/point.rb）を指定してください。各名前は文字・数字・_・- の 1〜64 文字です。';
   }
   return '';
 }

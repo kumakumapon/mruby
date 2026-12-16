@@ -12,7 +12,8 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from time import perf_counter
 from urllib.parse import urlsplit
-from zipfile import ZipFile
+from io import BytesIO
+from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -310,6 +311,179 @@ end''')
     assert not errors, errors
     page.close()
     print("PASS terminal settings, history, glyphs, colors, frame input, replay and visibility")
+
+
+def check_editing(browser, url):
+    page = browser.new_page()
+    page.set_default_timeout(8000)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url)
+    source = page.locator("#source")
+    menu = page.locator("#project-menu")
+    picker = page.locator("#import-files")
+    saved = page.locator("#save-status")
+    live = page.locator("#live-check")
+    projects = page.locator("#projects")
+    source.fill("def add(x)")
+    source.press("End")
+    source.press("Enter")
+    expect(source).to_have_value("def add(x)\n  ")
+    source.fill("Screen.cir")
+    source.press("End")
+    page.locator("#complete").click()
+    page.locator("#completions button").filter(has_text="Screen.circle").click()
+    expect(source).to_have_value("Screen.circle")
+    source.fill('def f(x)\nputs "end" # end\nend')
+    page.locator("#format").click()
+    expect(source).to_have_value('def f(x)\n  puts "end" # end\nend')
+    source.press("Control+Home")
+    expect(page.locator("#colors .paired")).to_have_text(["def", "end"])
+    source.evaluate("el => {el.focus(); el.setSelectionRange(6,6)}")
+    expect(page.locator("#colors .paired")).to_have_text(["(", ")"])
+    source.press("Control+a")
+    page.locator("#comment").click()
+    expect(source).to_have_value('# def f(x)\n  # puts "end" # end\n# end')
+    page.locator("#comment").click()
+    expect(source).to_have_value('def f(x)\n  puts "end" # end\nend')
+    source.fill('puts "do not run"\nwhat = )')
+    expect(live).to_contain_text("main.rb", timeout=15000)
+    live.click()
+    assert source.evaluate("el => el.selectionStart") > 16
+    source.fill('puts "do not run"')
+    expect(live).to_have_text("構文 OK", timeout=15000)
+    expect(page.locator("#console")).to_be_empty()
+    expect(saved).to_contain_text("保存済み")
+
+    def upload_zip(entries, compression=ZIP_DEFLATED, corrupt=False, undersize=False):
+        data = BytesIO()
+        with ZipFile(data, "w", compression=compression) as archive:
+            for name, content in entries:
+                archive.writestr(name, content)
+        raw = data.getvalue()
+        if undersize:
+            # Both headers agree on one byte, but the stream expands beyond the budget.
+            raw = bytearray(raw)
+            directory = raw.index(b"PK\x01\x02")
+            for offset in (22, directory + 24):
+                raw[offset:offset + 4] = (1).to_bytes(4, "little")
+            raw = bytes(raw)
+        if corrupt:
+            raw = raw.replace(b"ORIGINAL", b"MODIFIED")
+        picker.set_input_files({"name": "project.zip", "mimeType": "application/zip", "buffer": raw})
+
+    menu.click()
+    original = page.evaluate("localStorage.getItem('mruby-playground:workspaces')")
+    for batch in [[("../escape.rb", "")], [("/invalid.rb", "")], [("lib/../file.rb", "")],
+                  [("lib/é.rb", "one"), ("lib/e\u0301.rb", "two")],
+                  [("huge.rb", "x" * 131073)], [("x.rb", bytes([255]))],
+                  [(f"lib/{i}.rb", "") for i in range(32)]]:
+        upload_zip(batch)
+        expect(picker).to_be_enabled()
+        expect(page.locator("#project-error")).not_to_be_empty()
+        expect(source).to_have_value('puts "do not run"')
+        assert page.evaluate("localStorage.getItem('mruby-playground:workspaces')") == original
+    upload_zip([("main.rb", "z" * 131073)], undersize=True)
+    expect(picker).to_be_enabled()
+    expect(page.locator("#project-error")).to_contain_text("展開")
+    upload_zip([("main.rb", "ORIGINAL")], ZIP_STORED, True)
+    expect(picker).to_be_enabled()
+    expect(page.locator("#project-error")).not_to_be_empty()
+    expect(projects.locator("option")).to_have_count(1)
+    lib = "lib/計算/math.rb"
+    upload_zip([("main.rb", "puts twice(4)"), ("lib/", ""), ("lib/計算/", ""),
+                (lib, "def twice(x)\n  x * 2\nend")])
+    expect(projects).to_have_value("1")
+    expect(source).to_have_value("puts twice(4)")
+    expect(page.locator("#console")).to_be_empty()
+    click(page, "run", "done")
+    expect(page.locator("#console")).to_have_text("8")
+    page.locator("#split").click()
+    expect(page.locator("#reference-path")).to_have_value(lib)
+    expect(page.locator("#reference-text")).to_have_value("def twice(x)\n  x * 2\nend")
+    source.evaluate("el => el.setSelectionRange(7,7)")
+    page.locator("#definition").click()
+    expect(page.locator('#tabs [aria-selected="true"]')).to_have_attribute("data-path", lib)
+    assert source.evaluate("el => el.value.slice(el.selectionStart, el.selectionEnd)") == "twice"
+    page.locator("#find").click()
+    expect(page.locator("#matches button")).to_have_count(2)
+    page.locator("#replacement").fill("double_it")
+    page.once("dialog", lambda d: d.accept())
+    page.locator("#replace-all").click()
+    expect(page.locator("#reference-text")).to_have_value("def double_it(x)\n  x * 2\nend")
+    click(page, "run", "done")
+    expect(page.locator("#console")).to_have_text("8")
+    menu.click()
+    with page.expect_download() as download:
+        page.locator("#export-zip").click()
+    path = download.value.path()
+    with ZipFile(path) as archive:
+        assert archive.namelist() == [lib, "main.rb"]
+        assert archive.read("main.rb") == b"puts double_it(4)"
+    picker.set_input_files({"name": "stored.zip", "mimeType": "application/zip", "buffer": path.read_bytes()})
+    expect(projects).to_have_value("2")
+    expect(source).to_have_value("puts double_it(4)")
+    expect(page.locator("#reference")).not_to_be_visible()
+
+    def manage():
+        menu.click()
+        page.locator("#manage-projects").click()
+
+    manage()
+    row = page.locator("#workspace-list > div").nth(2)
+    row.locator("input").fill("計算")
+    row.get_by_text("改名").click()
+    expect(projects.locator("option").nth(2)).to_have_text("計算")
+    row.get_by_text("複製").click()
+    expect(projects).to_have_value("3")
+    source.fill('puts "revision one"')
+    expect(saved).to_contain_text("保存済み")
+    source.fill('puts "revision two"')
+    expect(saved).to_contain_text("保存済み")
+    page.reload()
+    expect(source).to_have_value('puts "revision two"')
+    manage()
+    first = page.locator("#revisions > div").first
+    first.locator("summary").click()
+    expect(first.locator("pre")).to_contain_text("revision one")
+    first.locator("button").click()
+    expect(projects).to_have_value("4")
+    expect(source).to_have_value('puts "revision one"')
+    projects.select_option("3")
+    expect(source).to_have_value('puts "revision two"')
+    manage()
+    page.once("dialog", lambda d: d.accept())
+    page.locator("#workspace-list > div").last.get_by_text("削除").click()
+    expect(projects.locator("option")).to_have_count(4)
+    expect(source).to_have_value('puts "revision two"')
+    page.once("dialog", lambda d: d.accept())
+    page.locator("#clear-revisions").click()
+    expect(page.locator("#history-status")).to_contain_text("まだありません")
+    assert not errors, errors
+    page.close()
+    # A pre-Phase-5 local snapshot remains readable with history unavailable.
+    page = browser.new_page()
+    page.add_init_script("""
+        Object.defineProperty(window, 'indexedDB', {get() { throw new Error('disabled'); }});
+        const key = 'mruby-playground:workspaces';
+        if (!localStorage.getItem(key)) {
+            localStorage.setItem(key, JSON.stringify({
+                format: 'mruby-playground', version: 1, selected: 0,
+                projects: [{label:'old', files:[{path:'main.rb',source:'old code'}]}]
+            }));
+        }
+    """)
+    page.goto(url)
+    expect(page.locator("#source")).to_have_value("old code")
+    page.locator("#source").fill("new code")
+    expect(page.locator("#save-status")).to_contain_text("保存済み")
+    page.locator("#project-menu").click()
+    page.locator("#manage-projects").click()
+    expect(page.locator("#history-status")).to_contain_text("利用できません")
+    page.reload()
+    expect(page.locator("#source")).to_have_value("new code")
+    page.close()
+    print("PASS editing, syntax, nested ZIP, search, workspaces and revision recovery")
 
 
 def check_inspector(browser, url):
@@ -1198,6 +1372,7 @@ def main():
             check_enhanced_terminal(browser, url)
             check_graphics(browser, url)
             check_inspector(browser, url)
+        check_editing(browser, url)
         if not args.url:
             check_updates(browser, debug)
         browser.close()

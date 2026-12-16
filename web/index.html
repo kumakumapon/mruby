@@ -89,6 +89,17 @@
           <button id="delete-file" type="button" aria-haspopup="dialog">削除</button>
         </div>
       </div>
+      <div id="edit-tools" role="group" aria-label="編集支援">
+        <button id="complete" title="コード補完（Ctrl + Space）">補完</button>
+        <button id="comment" title="コメント切り替え（Ctrl + /）"># コメント</button>
+        <button id="format" title="インデントを 2 文字に整形">整形</button>
+        <button id="find" title="全ファイルを検索・置換（Ctrl + F）">検索・置換</button>
+        <button id="definition" title="定義へ移動（F12）">定義へ</button>
+        <button id="split" aria-pressed="false" title="参照用のペインを表示">分割</button>
+        <button id="live-check" aria-live="polite" hidden></button>
+        <div id="completions" hidden></div>
+      </div>
+      <div class="panes">
       <div id="buffer" class="buffer" role="tabpanel">
         <div id="gutter" aria-label="ブレークポイント"></div>
         <div class="code">
@@ -101,6 +112,11 @@
 end
 calc(21)</textarea>
         </div>
+      </div>
+      <div id="reference" hidden>
+        <select id="reference-path" aria-label="参照するファイル"></select>
+        <textarea id="reference-text" readonly wrap="off" aria-label="参照用コード"></textarea>
+      </div>
       </div>
       <div class="editor-info">
         <span id="hint">行番号を押してブレークポイントを設定</span>
@@ -220,14 +236,25 @@ calc(21)</textarea>
       </details>
     </aside>
   </main>
+  <dialog id="search-dialog" class="utility" aria-labelledby="search-title">
+    <form method="dialog"><h2 id="search-title">検索</h2><button aria-label="閉じる">×</button></form>
+    <input type="search" id="query" aria-label="検索語" placeholder="検索語を入力" maxlength="256" autocomplete="off">
+    <div id="replace-row">
+      <input id="replacement" aria-label="置換後の文字列" placeholder="置換後の文字列" maxlength="1024">
+      <button id="replace-all">すべて置換</button>
+    </div>
+    <p id="match-count" role="status"></p>
+    <div id="matches"></div>
+  </dialog>
   <dialog id="project-dialog" aria-labelledby="project-title">
     <form method="dialog">
       <h2 id="project-title">ファイルと保存</h2>
       <button aria-label="閉じる">×</button>
     </form>
+    <button id="manage-projects" type="button">作業領域の管理・履歴</button>
     <h3>インポート</h3>
-    <p>複数の .rb または作業用 JSON を新しい作業領域で開きます。main.rb 以外は lib/ に入ります。自動実行はしません。</p>
-    <input id="import-files" type="file" multiple accept=".rb,.json" aria-label="インポートするファイル">
+    <p>複数の .rb、ZIP または作業用 JSON を新しい作業領域で開きます。ZIP 内のフォルダーは維持します。自動実行はしません。</p>
+    <input id="import-files" type="file" multiple accept=".rb,.json,.zip" aria-label="インポートするファイル">
     <h3>エクスポート</h3>
     <p>JSON は全ファイルと順序、標準入力、ブレークポイントを保存します。ZIP はソースのみです。</p>
     <div class="save-actions">
@@ -248,6 +275,16 @@ calc(21)</textarea>
       <button id="erase-save">保存データを削除</button>
     </div>
   </dialog>
+  <dialog id="workspace-dialog" class="utility" aria-labelledby="workspace-title">
+    <form method="dialog"><h2 id="workspace-title">作業領域の管理</h2><button aria-label="閉じる">×</button></form>
+    <p>名前の入力後に「改名」を押します。複製と復元は別の作業領域で開きます。</p>
+    <div id="workspace-list"></div>
+    <h3>自動保存の履歴</h3>
+    <p>上書き前の作業領域をこのブラウザーに最大 20 件保存します。削除した作業も履歴に残ります。</p>
+    <p role="status" id="history-status"></p>
+    <div id="revisions"></div>
+    <button type="button" id="clear-revisions">履歴を消去</button>
+  </dialog>
   <dialog id="file-dialog" aria-labelledby="file-title">
     <form id="file-form">
       <h2 id="file-title"></h2>
@@ -255,7 +292,7 @@ calc(21)</textarea>
         <label for="file-name">ファイル名</label>
         <input id="file-name" autocomplete="off" autocapitalize="off" spellcheck="false"
           aria-describedby="name-hint file-error" placeholder="lib/geometry.rb">
-        <p id="name-hint">lib/ と .rb の間に文字・数字・ハイフン・下線を使えます（1〜64 文字）。</p>
+        <p id="name-hint">例 lib/math/point.rb。名前は文字・数字・ハイフン・下線の 1〜64 文字。フォルダーは 8 階層まで。</p>
         <p id="file-error" role="alert"></p>
       </div>
       <p id="delete-message" hidden></p>

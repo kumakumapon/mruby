@@ -1,5 +1,6 @@
 import { terminalSettings } from './terminal.js';
-import { rubyZip } from './zip.js';
+import { readZip, rubyZip } from './zip.js';
+import { historyStore } from './history.js';
 import { maxFiles, validateProject } from './runtime.js';
 
 const format = 'mruby-playground';
@@ -45,8 +46,14 @@ async function readProject(items) {
     if (items[0].size > 3 * 1024 * 1024) throw new Error('JSON の上限は 3 MiB です。');
     return projectData(parse(await readText(items[0])));
   }
+  if (items.length === 1 && /\.zip$/i.test(items[0].name)) {
+    const files = await readZip(items[0]);
+    const main = files.findIndex(file => file.path === 'main.rb');
+    files.push(main < 0 ? { path: 'main.rb', source: '' } : files.splice(main, 1)[0]);
+    return projectData({ files });
+  }
   if (!items.length || items.length > maxFiles || items.some(item => !item.name.endsWith('.rb'))) {
-    throw new Error('Ruby ファイルを 32 件まで、または作業用 JSON を 1 件選んでください。');
+    throw new Error('Ruby ファイルを 32 件まで、または ZIP・作業用 JSON のいずれか 1 件選んでください。');
   }
   if (items.reduce((n, item) => n + item.size, 0) > 128 * 1024) {
     throw new Error('ソースの上限は全ファイル合計で 128 KiB です。');
@@ -73,7 +80,12 @@ export function setupProjects(editor) {
   const dialog = byId('project-dialog');
   const error = byId('project-error');
   const picker = byId('import-files');
-  let baseline, timer, dirty = false;
+  const history = historyStore();
+  let baseline, timer, dirty = false, previous = [];
+  const historyStatus = byId('history-status');
+  function historyError() {
+    historyStatus.textContent = '履歴を利用できません。最新の作業の保存状態はエディターで確認してください。';
+  }
 
   function show(message, warning = false) {
     status.textContent = message;
@@ -102,6 +114,8 @@ export function setupProjects(editor) {
       }
       const text = JSON.stringify({ format, version, ...state });
       if (text !== baseline || force) localStorage.setItem(key, text);
+      if (text !== baseline && previous.length) history.archive(previous, state.projects).catch(historyError);
+      previous = state.projects;
       baseline = text;
       dirty = false;
       show('この端末に保存済み');
@@ -123,6 +137,7 @@ export function setupProjects(editor) {
         return { ...projectData(data), label: data.label };
       });
       editor.restore(restored, selected);
+      previous = editor.state().projects;
       show('前回の作業を復元しました');
     }
     baseline = saved;
@@ -148,12 +163,18 @@ export function setupProjects(editor) {
   byId('retry-save').onclick = () => {
     if (confirm('このブラウザーの保存データを、現在開いている全作業領域で置き換えますか？')) save({ force: true });
   };
-  byId('erase-save').onclick = () => {
-    if (!confirm('このブラウザーに保存した全作業領域を削除しますか？ 画面の内容は残り、次の編集で再保存されます。')) return;
+  byId('erase-save').onclick = async () => {
+    if (!confirm('このブラウザーに保存した全作業領域と履歴を削除しますか？ 画面の内容は残り、次の編集で再保存されます。')) return;
     try {
       localStorage.removeItem(key);
       baseline = null;
       dirty = false;
+      previous = [];
+      try { await history.clear(); }
+      catch {
+        show('最新の保存データを削除しましたが履歴を削除できませんでした', true);
+        return;
+      }
       show('削除済み · 次の編集で自動保存');
     } catch {
       show('保存データを削除できません', true);
@@ -175,7 +196,7 @@ export function setupProjects(editor) {
     dialog.showModal();
   };
   byId('close-project').onclick = () => {
-    if (confirm('選択中の作業領域とその保存内容を削除しますか？')) {
+    if (confirm('選択中の作業領域を削除しますか？ 過去の内容は自動保存の履歴に残る場合があります。')) {
       dialog.close();
       editor.closeProject();
     }
@@ -213,6 +234,93 @@ export function setupProjects(editor) {
     } finally {
       picker.disabled = false;
     }
+  };
+  const manager = byId('workspace-dialog');
+  function action(text, handler) {
+    const button = document.createElement('button');
+    button.textContent = text;
+    button.onclick = handler;
+    return button;
+  }
+
+  let revisionRequest = 0;
+  async function showRevisions() {
+    const request = ++revisionRequest;
+    const list = byId('revisions');
+    list.replaceChildren();
+    try {
+      const rows = await history.list();
+      if (request !== revisionRequest || !manager.open) return;
+      historyStatus.textContent = rows.length ? '' : '履歴はまだありません。';
+      for (const { time, project } of rows.reverse()) {
+        const row = document.createElement('div');
+        const detail = document.createElement('details');
+        const title = document.createElement('summary');
+        title.textContent = new Date(time).toLocaleString('ja-JP') + ' · ' + project.label;
+        detail.append(title);
+        detail.ontoggle = () => {
+          if (!detail.open || detail.childElementCount > 1) return;
+          const preview = document.createElement('pre');
+          preview.textContent = project.files.map(f => f.path + '\n' + f.source).join('\n\n');
+          detail.append(preview);
+        };
+        row.append(detail, action('復元', () => {
+          try {
+            const data = projectData(project);
+            manager.close();
+            editor.copy(data, project.label + ' · 復元');
+          } catch (e) { historyStatus.textContent = e.message; }
+        }));
+        list.append(row);
+      }
+    } catch { historyError(); }
+  }
+
+  function manage() {
+    const { projects, selected } = editor.state();
+    const list = byId('workspace-list');
+    list.replaceChildren();
+    projects.forEach((data, index) => {
+      const row = document.createElement('div');
+      const name = document.createElement('input');
+      name.value = data.label;
+      name.maxLength = 100;
+      name.setAttribute('aria-label', '作業領域 ' + (index + 1) + ' の名前');
+      const open = action(index === selected ? '選択中' : '開く', () => {
+        manager.close();
+        byId('projects').selectedIndex = index;
+        byId('projects').onchange();
+      });
+      open.disabled = index === selected;
+      row.append(name, open, action('改名', () => {
+        if (!name.value.trim()) return name.focus();
+        editor.rename(index, name.value.trim());
+        save();
+        manage();
+      }), action('複製', () => {
+        manager.close();
+        editor.copy(data, data.label + ' · コピー');
+      }), action('削除', () => {
+        if (!confirm('「' + data.label + '」を削除しますか？')) return;
+        editor.closeProject(index);
+        save();
+        manage();
+      }));
+      list.append(row);
+    });
+    showRevisions();
+  }
+  byId('manage-projects').onclick = () => {
+    dialog.close();
+    manager.showModal();
+    manage();
+  };
+  byId('clear-revisions').onclick = async () => {
+    if (!confirm('このブラウザーの自動保存の履歴をすべて消去しますか？')) return;
+    try {
+      await history.clear();
+      showRevisions();
+    } catch { historyError(); }
   };
   return { scheduleSave, saveForUpdate: () => save({ beforeUpdate: true }) };
 }

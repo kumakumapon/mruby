@@ -1,3 +1,5 @@
+import { analyze } from './language.js';
+import { setupAssist } from './assist.js';
 import { maxFiles, validatePath } from './runtime.js';
 
 const byId = id => document.getElementById(id);
@@ -34,27 +36,44 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
   let location;
   let currentLine = 0;
 
-  // Highlight common tokens for readability. The textarea is the only source
-  // of program text; never interpret user code or VM output as HTML.
+  const assist = setupAssist({ source, current: () => project, select, snapshot });
+  const marks = new Map();
+  let matching = new Map(), highlighted = [];
+
   function highlight() {
     const code = source.value;
     const enabled = code.length < 32000;
     source.classList.toggle('highlighted', enabled);
     colors.replaceChildren();
+    marks.clear();
     if (!enabled) return;
-    const tokens = /#.*|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\b(?:def|end|if|else|elsif|unless|case|when|do|while|until|class|module|return|begin|rescue|ensure|break|next|nil|true|false|puts|print|gets|raise|\d+(?:\.\d+)?)\b|\b\w+(?=\()/g;
+    const { tokens, pairs } = analyze(code);
+    matching = pairs;
     const fragment = document.createDocumentFragment();
     let offset = 0;
-    for (const { index, 0: token } of code.matchAll(tokens)) {
-      const span = element('span', token);
-      span.className = token[0] === '#' ? 'comment' :
-        /^["']/.test(token) ? 'string' : /^\d/.test(token) ? 'number' :
-        code[index + token.length] === '(' ? 'method' : 'keyword';
-      fragment.append(code.slice(offset, index), span);
-      offset = index + token.length;
+    for (const token of tokens) {
+      if (!token.kind && !pairs.has(token.start)) continue;
+      const span = element('span', token.value);
+      if (token.kind) span.className = token.kind;
+      if (pairs.has(token.start)) marks.set(token.start, span);
+      fragment.append(code.slice(offset, token.start), span);
+      offset = token.end;
     }
     fragment.append(code.slice(offset), '\n');
     colors.append(fragment);
+  }
+
+  function showPair() {
+    for (const mark of highlighted) mark.classList.remove('paired');
+    highlighted = [];
+    const caret = source.selectionStart;
+    for (let start = caret; start >= Math.max(0, caret - 6); start--) {
+      const mark = marks.get(start);
+      if (!mark || start + mark.textContent.length < caret) continue;
+      highlighted = [mark, marks.get(matching.get(start).start)];
+      for (const item of highlighted) item.classList.add('paired');
+      break;
+    }
   }
 
   // A virtual gutter keeps a file with many short lines cheap to edit.
@@ -152,6 +171,7 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
   new ResizeObserver(() => drawEditor()).observe(source);
 
   function updatePosition() {
+    showPair();
     const lines = source.value.slice(0, source.selectionStart).split('\n');
     byId('position').textContent = lines.length + ' 行 ' + (Array.from(lines.at(-1)).length + 1) + ' 列';
   }
@@ -247,6 +267,7 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
     source.setAttribute('aria-label', file.path + ' の Ruby ソースコード');
     drawTabs();
     updateCode();
+    assist(source.readOnly, false);
     source.scrollTop = file.top;
     source.scrollLeft = file.left;
     currentLine = location?.file === file.path ? location.line : 0;
@@ -293,13 +314,24 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
     switchProject(index);
   }
 
-  function closeProject() {
-    const index = projects.selectedIndex;
-    if (index <= 0) return;
+  function rename(index, label) {
+    workspaces[index].label = label;
+    projects.options[index].textContent = label;
+    onEdit();
+  }
+
+  function copy(data, label) {
+    addProject({ ...data, label });
+    switchProject(workspaces.length - 1);
+  }
+
+  function closeProject(index = projects.selectedIndex) {
+    const active = project;
+    if (workspaces.length === 1) addProject({ label: '自分のコード', files: [{ path: 'main.rb', source: '' }] });
     workspaces.splice(index, 1);
     projects.remove(index);
     Array.from(projects.options).forEach((option, i) => { option.value = i; });
-    switchProject(0);
+    switchProject(Math.max(0, workspaces.indexOf(active)));
   }
 
   function restore(restored, selected) {
@@ -392,6 +424,7 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
     currentLine = 0;
     source.readOnly = input.readOnly = locked;
     controls();
+    assist(locked, !locked && document.body.dataset.state === 'idle' && initialized);
     drawBreakpoints();
     drawEditor();
   }
@@ -420,5 +453,5 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
   openProject([{ path: 'main.rb', source: source.value }]);
   initialized = true;
   return { insert, openProject, reveal, resetLocation, snapshot, restore, state,
-    current: () => serialize(project), importProject, closeProject };
+    current: () => serialize(project), importProject, closeProject, rename, copy };
 }
