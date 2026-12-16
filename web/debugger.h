@@ -1,5 +1,7 @@
 /* Included by bridge.c in the debug build. Each worker owns one VM. */
 #include <mruby/array.h>
+#include <mruby/variable.h>
+#include <mruby/error.h>
 #include <mruby/debug.h>
 #include <mruby/hash.h>
 #include <mruby/irep.h>
@@ -10,7 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { DBG_CONTINUE, DBG_STEP, DBG_NEXT };
+enum { DBG_CONTINUE, DBG_STEP, DBG_NEXT, DBG_OUT, DBG_FRAME };
+enum { STOP_STEP, STOP_POINT, STOP_MANUAL, STOP_EXCEPTION, STOP_FRAME };
 enum { DBG_LOCALS = 48, DBG_FRAMES = 24, DBG_TEXT = 128 };
 
 static struct {
@@ -18,10 +21,12 @@ static struct {
   int file_count;
   /* Each project file has its own bitmap of uint16_t line numbers. */
   unsigned char breaks[MAX_FILES][UINT16_MAX / 8 + 1];
-  mrb_bool has_breaks;
   int mode, stop_depth;
   int last_file, last_line, last_depth;
-  uint32_t last_pc;
+  uint32_t last_pc, ticks;
+  int profile_file;
+  mrb_sym profile_mid;
+  mrb_bool frame_seen;
 } debugger;
 
 /* Keep snapshots bounded even for binary strings, long identifiers and cycles.
@@ -81,12 +86,81 @@ debug_value(mrb_state *mrb, mrb_value v, char *out)
   return out;
 }
 
-static void
-debug_locals(mrb_state *mrb, const mrb_irep *irep, const mrb_value *regs)
+/* Traversal never invokes a Ruby accessor, iterator, hash or equality method. */
+enum { TREE_DEPTH = 5, TREE_WIDTH = 64, TREE_ITEMS = 1024 };
+struct traversal {
+  int depth, remaining;
+  int count[TREE_DEPTH + 1];
+  const void *parents[TREE_DEPTH];
+};
+
+static void debug_node(mrb_state*, struct traversal*, const char*, mrb_value);
+
+static int
+debug_child(mrb_state *mrb, struct traversal *tree, const char *key, mrb_value val)
 {
+  if (!tree->remaining || tree->count[tree->depth] >= TREE_WIDTH) return 1;
+  tree->remaining--;
+  tree->count[tree->depth]++;
+  debug_node(mrb, tree, key, val);
+  return 0;
+}
+
+static int
+debug_pair(mrb_state *mrb, mrb_value key, mrb_value val, void *data)
+{
+  char name[DBG_TEXT];
+  return debug_child(mrb, data, debug_value(mrb, key, name), val);
+}
+
+static int
+debug_field(mrb_state *mrb, mrb_sym id, mrb_value val, void *data)
+{
+  char name[DBG_TEXT];
+  debug_symbol(mrb, id, name, 0);
+  if (name[0] != '@') return 0;
+  return debug_child(mrb, data, name, val);
+}
+
+static void
+debug_node(mrb_state *mrb, struct traversal *tree, const char *name, mrb_value v)
+{
+  int depth = tree->depth;
+  int flags = 0;
+  char repr[DBG_TEXT];
+  const char *value = debug_value(mrb, v, repr);
+  mrb_bool expand = mrb_array_p(v) || mrb_hash_p(v) || mrb_object_p(v);
+  if (expand) {
+    for (int i = 0; i < depth; i++) {
+      if (tree->parents[i] == mrb_ptr(v)) flags |= 2;
+    }
+    if (depth == TREE_DEPTH || !tree->remaining) flags |= 1;
+  }
+  if (mrb_string_p(v) && (RSTRING_LEN(v) >= DBG_TEXT - 8 || strlen(value) >= DBG_TEXT - 8)) flags |= 1;
+  snapshot_local(depth, name, value, flags);
+  if (!expand || flags) return;
+  tree->parents[depth] = mrb_ptr(v);
+  tree->depth++;
+  tree->count[tree->depth] = 0;
+  if (mrb_array_p(v)) {
+    for (mrb_int i = 0; i < RARRAY_LEN(v); i++) {
+      char index[24];
+      snprintf(index, sizeof(index), "[%" MRB_PRId "]", i);
+      if (debug_child(mrb, tree, index, RARRAY_PTR(v)[i])) break;
+    }
+  }
+  else if (mrb_hash_p(v)) mrb_hash_foreach(mrb, mrb_hash_ptr(v), debug_pair, tree);
+  else mrb_iv_foreach(mrb, v, debug_field, tree);
+  tree->depth--;
+}
+
+static void
+debug_locals(mrb_state *mrb, const mrb_irep *irep, const mrb_value *regs, const struct RProc *proc)
+{
+  struct traversal tree = { .remaining = TREE_ITEMS };
   mrb_sym seen[DBG_LOCALS];
   int count = 0;
-  const struct RProc *proc = mrb->c->ci->proc;
+  if (mrb_object_p(regs[0])) mrb_iv_foreach(mrb, regs[0], debug_field, &tree);
   int limit = irep->nlocals;
   for (int scope = 0; scope < DBG_FRAMES; scope++) {
     for (int i = 1; irep->lv && i < limit && i <= DBG_LOCALS; i++) {
@@ -95,10 +169,10 @@ debug_locals(mrb_state *mrb, const mrb_irep *irep, const mrb_value *regs)
       int j = 0;
       while (j < count && seen[j] != id) j++;
       if (j < count) continue; /* shadowed in a block */
-      char name[DBG_TEXT], value[DBG_TEXT];
+      char name[DBG_TEXT];
       debug_symbol(mrb, id, name, 0);
       if (*name == '*' || *name == '&') continue;
-      snapshot_local(name, debug_value(mrb, regs[i], value));
+      debug_node(mrb, &tree, name, regs[i]);
       seen[count++] = id;
       if (count == DBG_LOCALS) return;
     }
@@ -126,9 +200,8 @@ debug_file(const char *path)
 }
 
 static void
-debug_stack(mrb_state *mrb, int current_file, int line)
+debug_stack(mrb_state *mrb, int current_file, int line, const mrb_callinfo *top)
 {
-  const mrb_callinfo *top = mrb->c->ci;
   for (int i = 0; i < DBG_FRAMES && i <= top - mrb->c->cibase; i++) {
     const mrb_callinfo *ci = top - i;
     if (!ci->proc || MRB_PROC_CFUNC_P(ci->proc)) continue;
@@ -151,6 +224,68 @@ debug_stack(mrb_state *mrb, int current_file, int line)
 }
 
 static void
+debug_stats(mrb_state *mrb)
+{
+  snapshot_stats(mallinfo().uordblks, mrb->gc.live, mrb->gc.state, mrb->gc.malloc_increase);
+}
+
+static void
+debug_stop(mrb_state *mrb, const mrb_callinfo *ci, int index, int line, int reason)
+{
+  snapshot_begin(debugger.files[index].path, line, reason);
+  if (reason == STOP_EXCEPTION && mrb->exc) {
+    struct RBasic *message = ((struct RException*)mrb->exc)->mesg;
+    if (message && message->tt == MRB_TT_STRING) {
+      char preview[DBG_TEXT];
+      snapshot_exception(debug_value(mrb, mrb_obj_value(message), preview));
+    }
+  }
+  debug_locals(mrb, ci->proc->body.irep, ci->stack, ci->proc);
+  if (reason == STOP_POINT && !snapshot_accept()) return;
+  debug_stack(mrb, index, line, ci);
+  debug_stats(mrb);
+  debugger.stop_depth = (int)(ci - mrb->c->cibase);
+  debugger.mode = snapshot_pause();
+  debugger.frame_seen = FALSE;
+}
+
+/* Native waits and raises can have helper frames above the user program. */
+static void
+debug_caller(mrb_state *mrb, int reason)
+{
+  const mrb_callinfo *ci = mrb->c->ci;
+  for (;;) {
+    if (ci->proc && !MRB_PROC_CFUNC_P(ci->proc)) {
+      const mrb_irep *irep = ci->proc->body.irep;
+      int32_t line;
+      const char *path;
+      if (irep && ci->pc && ci->pc > irep->iseq &&
+          mrb_debug_get_position(mrb, irep, ci->pc - irep->iseq - 1, &line, &path)) {
+        int index = debug_file(path);
+        if (index >= 0) {
+          debug_stop(mrb, ci, index, line, reason);
+          return;
+        }
+      }
+    }
+    if (ci == mrb->c->cibase) return;
+    ci--;
+  }
+}
+
+/* Link only the web debug VM with --wrap. Capture the raising frame before
+ * unwinding, including exceptions which will be handled by a rescue clause. */
+void __real_mrb_keep_backtrace(mrb_state*, mrb_value);
+void
+__wrap_mrb_keep_backtrace(mrb_state *mrb, mrb_value exc)
+{
+  __real_mrb_keep_backtrace(mrb, exc);
+  if (mrb->code_fetch_hook && mrb_exception_p(exc) && stop_on_exception()) {
+    debug_caller(mrb, STOP_EXCEPTION);
+  }
+}
+
+static void
 debug_fetch(mrb_state *mrb, const mrb_irep *irep, const mrb_code *pc, mrb_value *regs)
 {
   /* OP_ENTER has not initialized this frame's locals yet. */
@@ -163,6 +298,17 @@ debug_fetch(mrb_state *mrb, const mrb_irep *irep, const mrb_code *pc, mrb_value 
   if (index < 0) return;
 
   int depth = (int)(mrb->c->ci - mrb->c->cibase);
+  if (index != debugger.profile_file || debugger.profile_mid != mrb->c->ci->mid) {
+    char method[DBG_TEXT];
+    debugger.profile_file = index;
+    debugger.profile_mid = mrb->c->ci->mid;
+    if (debugger.profile_mid) debug_symbol(mrb, debugger.profile_mid, method, 0);
+    profile_method(index, debugger.profile_mid ? method : depth ? "<block>" : "<main>");
+  }
+  if ((++debugger.ticks & 8191) == 0 && pause_requested(TRUE) && debug_poll()) {
+    debug_stop(mrb, mrb->c->ci, index, line, STOP_MANUAL);
+    return;
+  }
   /* A backwards edge can revisit a one-line loop. Returning from a call
    * into the middle of its source line is not a second visit. */
   int same = index == debugger.last_file && depth == debugger.last_depth && line == debugger.last_line &&
@@ -178,21 +324,25 @@ debug_fetch(mrb_state *mrb, const mrb_irep *irep, const mrb_code *pc, mrb_value 
   debugger.last_depth = depth;
   debugger.last_pc = offset;
   if (same) return;
+  if (pause_requested(FALSE)) {
+    debug_stop(mrb, mrb->c->ci, index, line, STOP_MANUAL);
+    return;
+  }
+  if (debugger.mode == DBG_FRAME) return;
+  if (debugger.mode == DBG_OUT && depth >= debugger.stop_depth) return;
   if (debugger.mode == DBG_NEXT && depth > debugger.stop_depth) return;
-  if (debugger.mode == DBG_CONTINUE && !(debugger.breaks[index][line / 8] & (1u << (line % 8)))) return;
-
-  debugger.stop_depth = depth;
-  snapshot_begin(debugger.files[index].path, line);
-  debug_locals(mrb, irep, regs);
-  debug_stack(mrb, index, line);
-  debugger.mode = snapshot_pause();
-  if (debugger.mode == DBG_CONTINUE && !debugger.has_breaks) mrb->code_fetch_hook = NULL;
+  if (debugger.mode == DBG_CONTINUE) {
+    if (!(debugger.breaks[index][line / 8] & (1u << (line % 8)))) return;
+    debug_stop(mrb, mrb->c->ci, index, line, STOP_POINT);
+  }
+  else debug_stop(mrb, mrb->c->ci, index, line, STOP_STEP);
 }
 
 static void
 debug_setup(mrb_state *mrb, const struct source_file *files, int file_count, const char *breakpoints)
 {
   memset(&debugger, 0, sizeof(debugger));
+  debugger.profile_file = -1;
   debugger.files = files;
   debugger.file_count = file_count;
   debugger.mode = DBG_STEP;
@@ -205,7 +355,6 @@ debug_setup(mrb_state *mrb, const struct source_file *files, int file_count, con
       long line = strtol(end + 1, &end, 10);
       if (line > 0 && line <= UINT16_MAX && (!*end || *end == ',')) {
         debugger.breaks[index][line / 8] |= 1u << (line % 8);
-        debugger.has_breaks = TRUE;
         debugger.mode = DBG_CONTINUE;
       }
     }

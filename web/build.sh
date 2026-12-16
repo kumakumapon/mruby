@@ -19,7 +19,7 @@ link() {
     "$@" -o "$linked/$name.mjs"
 }
 link run
-link debug -DWEB_DEBUG -sJSPI -sJSPI_EXPORTS=run_ruby
+link debug -Wl,--wrap=mrb_keep_backtrace -DWEB_DEBUG -sJSPI -sJSPI_EXPORTS=run_ruby
 # Only publish the names of gems linked by this build. The catalog determines
 # which features to show, and exercises its examples against the actual VM.
 ruby -rjson -e 'puts "export const activeGems = #{File.readlines(ARGV[0], chomp: true).to_json};"' \

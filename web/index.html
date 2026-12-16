@@ -174,6 +174,7 @@ calc(21)</textarea>
       </div>
     </section>
     <aside>
+      <div class="debug-controls">
       <h2 class="bar">デバッガー <span id="location"></span></h2>
       <div class="tools">
         <button id="continue" type="button" disabled>
@@ -188,13 +189,35 @@ calc(21)</textarea>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13a9 9 0 0 1 18 0m-5-4 5 5 2-6M9 20h6"/></svg>
           ステップオーバー
         </button>
+        <button id="out" type="button" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17V4m-5 5 5-5 5 5M8 20h8"/></svg>
+          ステップアウト
+        </button>
+        <button id="pause" type="button" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4v16m8-16v16"/></svg>
+          一時停止
+        </button>
+        <button id="frame" type="button" disabled title="対話モード・Canvas の次のフレーム待ちまで実行">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h13v16H3ZM20 4v16M8 9l5 3-5 3Z"/></svg>
+          1 フレーム
+        </button>
       </div>
+      </div>
+      <div id="debug-reason" role="status"></div>
+      <label class="exception-option"><input id="exceptions" type="checkbox" autocomplete="off"> 例外発生時に停止</label>
       <h3>ブレークポイント <span id="count">0</span></h3>
       <div id="breakpoints" class="list" data-empty="設定なし"></div>
-      <h3>ローカル変数</h3>
-      <dl id="locals" class="list" data-empty="一時停止すると値が表示されます"></dl>
+      <h3><label for="watch">ウォッチ式</label> <small>1 行に 1 式</small></h3>
+      <textarea id="watch" rows="2" maxlength="2048" spellcheck="false" placeholder="例　board[y][x]  または  i % 2 == 0"></textarea>
+      <dl id="watch-results" class="list"></dl>
+      <h3>ローカル変数・インスタンス変数</h3>
+      <div id="locals" class="list" data-empty="一時停止すると値が表示されます"></div>
       <h3>コールスタック</h3>
       <ol id="stack" class="list" data-empty="一時停止すると呼び出し元が表示されます"></ol>
+      <details id="profile">
+        <summary>実行時間・メモリ・GC</summary>
+        <div class="list" id="metrics" data-empty="デバッグの一時停止・終了時に表示"></div>
+      </details>
     </aside>
   </main>
   <dialog id="project-dialog" aria-labelledby="project-title">

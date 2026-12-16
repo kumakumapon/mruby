@@ -76,6 +76,7 @@ export function frameController(send, { record, tape = [] } = {}, flush, resetBu
     return Number([held, pressed, released][kind]?.has(key));
   }
 
+  let remaining;
   function waitKey(ms, sleepOnly, frame) {
     flush();
     send({ type: 'waiting' });
@@ -96,18 +97,20 @@ export function frameController(send, { record, tape = [] } = {}, flush, resetBu
       deadline = nextFrame;
       keys.length = 0;
     } else {
-      deadline = ms < 0 ? null : now + ms;
+      deadline = ms < 0 ? null : now + (remaining ?? ms);
+      remaining = undefined;
       nextFrame = null;
     }
     return new Promise(resolve => {
       wake = {
         read: !sleepOnly,
-        finish(consume) {
+        finish(consume, interrupted = false) {
+          if (interrupted && !frame && deadline != null) remaining = Math.max(0, deadline - elapsed());
           clearTimeout(timer);
           wake = null;
           resetBudget();
           send({ type: 'awake' });
-          resolve(consume ? keys.shift() : null);
+          resolve(interrupted ? false : consume ? keys.shift() : null);
         }
       };
       schedule();
@@ -119,5 +122,8 @@ export function frameController(send, { record, tape = [] } = {}, flush, resetBu
     lastTone = elapsed();
     send({ type: 'tone', hz, ms });
   }
-  return { input, suspend, api: { waitKey, keyState, beep, elapsed } };
+  function interrupt() {
+    if (wake) wake.finish(false, true);
+  }
+  return { input, suspend, interrupt, api: { waitKey, keyState, beep, elapsed } };
 }

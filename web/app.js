@@ -1,3 +1,4 @@
+import { setupInspector } from './inspector.js';
 import { setupTerminal } from './terminal.js';
 import { setupUpdates } from './updates.js';
 import { setupProjects } from './projects.js';
@@ -16,7 +17,8 @@ if (!canDraw) graphics.parentElement.title = 'Canvas には JSPI と OffscreenCa
 const screen = setupTerminal(output, session.key, () => projects?.scheduleSave());
 mode.disabled = !canDebug;
 graphics.disabled = !canDraw;
-let interactive = false;
+const inspector = setupInspector(canDebug);
+let interactive = false, debugging = false;
 let projects;
 const editor = setupEditor({
   onEdit: () => projects?.scheduleSave(),
@@ -57,15 +59,9 @@ function setState(state, event = {}) {
   if (interactive && state === 'running') output.focus();
   byId('debug').disabled = busy || !canDebug;
   byId('stop').disabled = !busy;
-  for (const name of ['step', 'next', 'continue']) byId(name).disabled = !paused;
-  const locals = byId('locals');
+  inspector.update(state, event, debugging, interactive);
   const stack = byId('stack');
-  locals.replaceChildren();
   stack.replaceChildren();
-  locals.dataset.empty = paused ? 'ローカル変数なし' : '一時停止すると値が表示されます';
-  for (const { name, value } of event.locals ?? []) {
-    locals.append(element('dt', name), element('dd', value));
-  }
   for (const frame of event.stack ?? []) {
     const row = document.createElement('li');
     const jump = document.createElement('button');
@@ -125,11 +121,12 @@ function onEvent(event) {
 }
 
 function start(debug, checkOnly = false) {
+  debugging = debug;
   screen.clear();
   interactive = (mode.checked || graphics.checked) && !checkOnly;
   const inputLog = interactive ? screen.begin() : undefined;
   setState('running');
-  session.start({ files: editor.snapshot(), stdin: interactive ? '' : byId('stdin').value, debug, checkOnly, terminal: interactive, graphics: graphics.checked, inputLog });
+  session.start({ files: editor.snapshot(), exceptions: byId('exceptions').checked, stdin: interactive ? '' : byId('stdin').value, debug, checkOnly, terminal: interactive, graphics: graphics.checked, inputLog });
 }
 
 byId('check').onclick = () => start(false, true);
@@ -137,7 +134,11 @@ byId('run').onclick = () => start(false);
 byId('debug').onclick = () => start(true);
 byId('stop').onclick = () => session.stop();
 byId('clear').onclick = screen.clear;
-for (const command of ['step', 'next', 'continue']) {
+byId('pause').onclick = () => {
+  byId('pause').disabled = true;
+  session.pause();
+};
+for (const command of ['step', 'next', 'continue', 'out', 'frame']) {
   byId(command).onclick = () => {
     setState('running');
     session.resume(command);

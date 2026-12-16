@@ -40,6 +40,12 @@ export function validateProject(files, stdin) {
     if (source.length > limit - total || (total += encoder.encode(source).length) > limit) {
       return 'ソースの上限は全ファイル合計で 128 KiB です。';
     }
+    const conditions = Object.entries(file.conditions ?? {});
+    if (conditions.length > 128 || conditions.some(([line, expr]) =>
+        !Array.isArray(breakpoints) || !breakpoints.includes(Number(line)) ||
+        String(Number(line)) !== line || typeof expr !== 'string' || expr.length > 160)) {
+      return '停止条件は各ファイル 128 件、各式 160 文字までです。';
+    }
     const lines = source.split('\n').length;
     if (lines > 65535) return path + ' の行数の上限は 65,535 行です。';
     if (!Array.isArray(breakpoints) || breakpoints.length > lines ||
@@ -75,7 +81,7 @@ export function createSession(report) {
     }), remaining);
   }
 
-  function start({ source, stdin = '', debug = false, terminal = false, graphics = false, inputLog, breakpoints = [], checkOnly = false,
+  function start({ source, stdin = '', debug = false, exceptions = false, terminal = false, graphics = false, inputLog, breakpoints = [], checkOnly = false,
                    files = [{ path: 'main.rb', source, breakpoints }] }) {
     if (worker) finish({ type: 'stopped' });
     const error = validateProject(files, stdin);
@@ -122,14 +128,14 @@ export function createSession(report) {
       };
       arm();
       // Structured cloning freezes this run's source order and breakpoints.
-      worker.postMessage({ id, files, stdin, debug, terminal, graphics, inputLog, checkOnly });
+      worker.postMessage({ id, files, stdin, debug, exceptions, terminal, graphics, inputLog, checkOnly });
     } catch (error) {
       finish({ type: 'error', message: error.message });
     }
   }
 
   function resume(command) {
-    if (!paused || !['step', 'next', 'continue'].includes(command)) return;
+    if (!paused || !['step', 'next', 'continue', 'out', 'frame'].includes(command)) return;
     paused = false;
     arm();
     worker.postMessage({ id: run, command });
@@ -139,5 +145,5 @@ export function createSession(report) {
     if (worker && (!paused || event.hidden != null)) worker.postMessage({ ...event, id: run });
   }
 
-  return { start, resume, key, stop() { if (worker) finish({ type: 'stopped' }); } };
+  return { start, resume, key, pause() { key({ interrupt: true }); }, stop() { if (worker) finish({ type: 'stopped' }); } };
 }

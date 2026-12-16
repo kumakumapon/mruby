@@ -7,7 +7,7 @@ const version = 1;
 const key = 'mruby-playground:workspaces';
 const byId = id => document.getElementById(id);
 
-function projectData({ files, active = 'main.rb', stdin = '', terminal }) {
+function projectData({ files, active = 'main.rb', stdin = '', terminal, watch = '' }) {
   if (Array.isArray(files)) {
     files = files.map(file => typeof file?.source === 'string'
       ? { ...file, source: file.source.replace(/\r\n?/g, '\n') } : file);
@@ -16,9 +16,9 @@ function projectData({ files, active = 'main.rb', stdin = '', terminal }) {
   if (error) throw new Error(error);
   if (!files.some(file => file.path === active)) throw new Error('選択中のファイルが見つかりません。');
   return {
-    active, terminal: terminalSettings(terminal), stdin: stdin.replace(/\r\n?/g, '\n'),
-    files: files.map(({ path, source, breakpoints = [] }) => ({
-      path, source, breakpoints: [...new Set(breakpoints)]
+    active, watch: typeof watch === 'string' ? watch.slice(0, 2048) : '', terminal: terminalSettings(terminal), stdin: stdin.replace(/\r\n?/g, '\n'),
+    files: files.map(({ path, source, breakpoints = [], conditions = {} }) => ({
+      path, source, conditions: { ...conditions }, breakpoints: [...new Set(breakpoints)]
     }))
   };
 }
