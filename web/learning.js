@@ -1,69 +1,102 @@
+import { reference } from './reference.js';
 import { activeGems } from './gems.js';
 import { validateProject } from './runtime.js';
 
 const get = id => document.getElementById(id);
-const api = [
-  ['Array#map { |value| ... }', '配列の各要素を変換して新しい配列を返します。', '[1, 2, 3].map { |n| n * 2 }'],
-  ['Array#select { |value| ... }', '条件を満たす要素だけを選びます。', '[1, 2, 3].select { |n| n.odd? }'],
-  ['Array#join(separator)', '配列の要素を区切り文字で連結します。', '["a", "b"].join("-")'],
-  ['Enumerable#inject(initial) { |sum, n| ... }', '初期値から順に集計します。', '(1..5).inject(0) { |sum, n| sum + n }'],
-  ['Hash#fetch(key, default)', 'キーがなければ既定値を返します。', '{ apple: 3 }.fetch(:pear, 0)'],
-  ['Hash#keys', 'ハッシュのキーを配列で返します。', '{ a: 1, b: 2 }.keys'],
-  ['String#split(separator)', '文字列を区切って配列にします。', '"赤,青".split(",")'],
-  ['String#size', 'UTF-8 文字列の文字数を返します。', '"日本語".size'],
-  ['Integer#times { |i| ... }', '0 から指定回数だけ繰り返します。', '3.times { |i| puts i }'],
-  ['Math.sqrt(x)', '平方根を浮動小数点数で返します。', 'Math.sqrt(81)'],
-  ['Range#to_a', '範囲を配列に展開します。', '(1...4).to_a'],
-  ['Time.now', '現在時刻を取得します。', 'Time.now.year'],
-  ['Kernel#puts(*values)', '値を改行付きで出力します。', 'puts "こんにちは"'],
-  ['Kernel#p(*values)', 'inspect による表現を出力します。', 'p [1, nil, :ok]'],
-  ['Kernel#gets', '標準入力の次の行を返します。REPL では入力がなく nil です。', 'gets'],
-  ['Kernel#sprintf(format, *args)', '書式を指定して文字列を作ります。', 'sprintf("%04d", 7)'],
-  ['Fiber#resume', '協調的に処理を再開します。', 'Fiber.new { 6 * 7 }.resume'],
-  ['MRUBY_VERSION', '実行中の mruby のバージョンです。', 'MRUBY_VERSION'],
-  ['Terminal.read_key', '対話モード専用。キー入力を受け取ります。'],
-  ['Screen.open(width, height)', 'Canvas 専用。描画領域を初期化します。'],
-  ['Screen.clear(color)', 'Canvas 専用。画面を指定色で塗ります。']
-];
 
-function reference(select) {
+function setupReference(select, editor) {
   const search = get('api-search');
+  const category = get('api-category');
   const list = get('api-list');
   const gems = get('gem-list');
-  search.oninput = () => {
-    const term = search.value.trim().toLowerCase();
-    const matches = activeGems.filter(name => name.includes(term));
+  const dialog = get('learn-dialog');
+  const normalize = value => value.normalize('NFKC').toLowerCase().replaceAll('#', '.');
+  const entries = reference.map(entry => ({
+    ...entry,
+    name: normalize(entry.signature),
+    index: normalize([entry.category, entry.signature, entry.description, entry.source,
+      entry.mode === 'repl' ? 'REPL' : ''].join(' '))
+  }));
+  for (const name of new Set(entries.map(entry => entry.category))) {
+    category.add(new Option(name, name));
+  }
+
+  function transfer({ mode, source, signature }) {
+    if (mode === 'tests') {
+      const tests = get('test-source');
+      const next = tests.value + (tests.value ? '\n' : '') + source + '\n';
+      if (next.length > tests.maxLength) {
+        alert('テスト欄の文字数上限を超えます。');
+        return;
+      }
+      tests.value = next;
+      tests.dispatchEvent(new Event('input'));
+      select('tests');
+      tests.focus();
+      tests.setSelectionRange(next.length, next.length);
+    } else if (mode === 'repl') {
+      const input = get('repl-source');
+      if (input.value && !confirm('REPL の入力を例で置き換えますか？')) return;
+      input.value = source;
+      select('repl');
+      input.focus();
+    } else {
+      dialog.close();
+      editor.openProject([{ path: 'main.rb', source }], signature.split('(')[0],
+        mode === 'terminal' ? { enabled: true } : { graphics: true });
+    }
+  }
+
+  function show() {
+    const terms = normalize(search.value.trim()).split(/\s+/);
+    const matches = activeGems.filter(name => terms.every(term => name.includes(term)));
     gems.querySelector('summary').textContent = '組み込み mrbgem · ' + matches.length + ' / ' + activeGems.length;
     gems.querySelector('pre').textContent = matches.join('\n');
-    gems.open = Boolean(term && matches.length);
+    gems.open = Boolean(terms[0] && matches.length);
+    const found = entries.filter(entry => (!category.value || category.value === entry.category) &&
+      terms.every(term => entry.index.includes(term)));
+    // Prefer method names over incidental mentions inside other examples.
+    const rank = entry => terms.filter(term => entry.name.includes(term)).length;
+    found.sort((a, b) => rank(b) - rank(a));
+    get('api-count').textContent = 'API ' + found.length + ' / ' + entries.length + ' 件';
     list.replaceChildren();
-    for (const [signature, description, example] of api) {
-      if (![signature, description, example].join(' ').toLowerCase().includes(term)) continue;
+    for (const entry of found) {
+      const { signature, description, source, expected, mode } = entry;
       const row = document.createElement('article');
+      const label = document.createElement('small');
+      label.textContent = entry.category;
       const name = document.createElement('code');
-      const info = document.createElement('p');
       name.textContent = signature;
+      const info = document.createElement('p');
       info.textContent = description;
-      row.append(name, info);
-      if (example) {
-        const button = document.createElement('button');
-        button.textContent = 'REPL へ';
-        button.onclick = () => {
-          const input = get('repl-source');
-          if (input.value && !confirm('REPL の入力を例で置き換えますか？')) return;
-          input.value = example;
-          select('repl');
-          input.focus();
-        };
-        const code = document.createElement('code');
-        code.textContent = example;
-        row.append(button, code);
+      const sample = document.createElement('pre');
+      sample.textContent = source;
+      if (expected) {
+        const output = document.createElement('span');
+        output.textContent = '\n' + expected;
+        sample.append(output);
+      }
+      const button = document.createElement('button');
+      button.textContent = mode === 'repl' ? 'REPL へ' :
+        mode === 'tests' ? 'テスト欄に追加' : '新しい作業領域で開く';
+      button.onclick = () => transfer(entry);
+      row.append(label, name, info, sample, button);
+      if (['terminal', 'graphics'].includes(mode) && get(mode).disabled) {
+        button.disabled = true;
+        row.append('このブラウザーでは利用できません。');
       }
       list.append(row);
     }
-    if (!list.children.length && !matches.length) list.textContent = '該当する項目がありません。';
+    if (!found.length && !matches.length) list.textContent = '該当する項目がありません。';
+    dialog.scrollTop = 0;
+  }
+  search.oninput = category.onchange = show;
+  get('api-reset').onclick = () => {
+    search.value = category.value = '';
+    show();
+    search.focus();
   };
-  search.oninput();
+  return show;
 }
 
 export function setupLearning(editor) {
@@ -87,7 +120,7 @@ export function setupLearning(editor) {
     note.textContent = '';
   }
   tabs.forEach(tab => { tab.onclick = () => select(tab.dataset.tool); });
-  reference(select);
+  const showReference = setupReference(select, editor);
 
   function lock(value) {
     busy = value;
@@ -113,6 +146,7 @@ export function setupLearning(editor) {
   dialog.onclose = () => { cancel(); reset(); };
   get('learn').onclick = () => {
     select('api-reference');
+    showReference();
     get('inspect-file').textContent = editor.current().active;
     for (const id of ['inspect-output', 'inspect-guide', 'test-output', 'test-status', 'compare-status',
       'current-result', 'legacy-result']) get(id).textContent = '';

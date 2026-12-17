@@ -255,8 +255,13 @@ calc(21)</textarea>
       <button data-tool="compare">バージョン比較</button>
     </nav>
     <div id="api-reference">
-      <p>現在のビルドで使える主な API です。例を REPL に送ってから評価できます。</p>
-      <input id="api-search" type="search" aria-label="API と gem を検索" placeholder="配列、Array#map、mruby-math など">
+      <p>例は自動実行されません。REPL の表示例は初期状態での結果です。</p>
+      <div class="api-filters">
+        <input id="api-search" type="search" aria-label="API と gem を検索" placeholder="配列、Array#map、mruby-math など">
+        <select id="api-category" aria-label="API の分類"><option value="">すべての分類</option></select>
+        <button id="api-reset">解除</button>
+      </div>
+      <p id="api-count" role="status"></p>
       <details id="compatibility" open>
         <summary>CRuby との違い・未対応機能</summary>
         <p>このビルドには File、Socket、Process、Thread、require、eval はありません。複数ファイルはタブ順に読み込み、最後に main.rb を実行します。Fiber は利用できます。</p>
