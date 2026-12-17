@@ -18,6 +18,12 @@ link() {
     -sEXPORTED_RUNTIME_METHODS=ccall -sSTACK_SIZE=2097152 \
     -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=67108864 \
     "$@" -o "$linked/$name.mjs"
+  if [[ "$name" != debug ]]; then
+    # Same ABI and linked gems, with a build-only main for method discovery.
+    emcc "${cflags[@]}" web/bridge.c "${ldflags[@]}" "${libs[@]}" \
+      -DWEB_API_INDEX -O1 -g0 -sMODULARIZE -sEXPORT_ES6 -sENVIRONMENT=node -sSTACK_SIZE=2097152 \
+      -o "build/web/$name-index.mjs"
+  fi
 }
 compiler=mrbgems/mruby-compiler
 link run -DWEB_STUDY -Ibuild/prism/include -I"$compiler/vendor/prism/include"

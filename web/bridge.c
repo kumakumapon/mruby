@@ -240,3 +240,7 @@ run_tests(int count, const char *paths, const char *sources, const char *in, con
 
 #include "study.h"
 #endif
+
+#ifdef WEB_API_INDEX
+#include "api_index.h"
+#endif

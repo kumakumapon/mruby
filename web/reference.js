@@ -197,9 +197,130 @@ group('時刻・拡張ライブラリ', 'repl', [
   ['Kernel#Rational(n, d)', '分子と分母から有理数を作ります。', 'Rational(1, 3) * 3 == 1', '=> true'],
   ['Kernel#Complex(real, imag)', '実部と虚部から複素数を作ります。', 'Complex(3, 4).abs', '=> 5.0'],
   ['Array#pack(format)', '指定した形式で要素をバイナリ文字列に変換します。', '[65, 66].pack("C*")', '=> "AB"'],
-  ['String#unpack(format)', 'バイナリ文字列を数値などの配列に変換します。', '"AB".unpack("C*")', '=> [65, 66]'],
+  ['String#unpack(format)', 'バイナリ文字列を数値などの配列に変換します。', '"AB".unpack("C*")', '=> [65, 66]']
+]);
+
+group('配列', 'repl', [
+  ['Array#count(value)', '指定した値と等しい要素を数えます。', '[1, 2, 1].count(1)', '=> 2'],
+  ['Array#dig(index, ...)', '添字やキーで入れ子の配列とハッシュをたどります。', '[{ a: 3 }].dig(0, :a)', '=> 3'],
+  ['Array#fetch(index, default)', '範囲外の添字なら既定値を返します。', '[1].fetch(4, 0)', '=> 0'],
+  ['Array#fill(value, start, count)', '開始位置から指定個数を書き換えます。', '[1, 2, 3].fill(0, 1, 2)', '=> [1, 0, 0]'],
+  ['Array#insert(index, value)', '指定位置に挿入し、後続の要素をずらします。', '[1, 3].insert(1, 2)', '=> [1, 2, 3]'],
+  ['Array#rotate(count = 1)', '先頭を指定個数だけ末尾に回します。', '[1, 2, 3].rotate(2)', '=> [3, 1, 2]'],
+  ['Array#combination(n)', '重複なしの組み合わせを列挙します。', '[1, 2, 3].combination(2).to_a', '=> [[1, 2], [1, 3], [2, 3]]'],
+  ['Array#permutation(n)', '順番を区別して並べ方を列挙します。', '[1, 2].permutation(2).to_a', '=> [[1, 2], [2, 1]]'],
+  ['Array#product(other)', '二つの配列の直積を返します。', '[1, 2].product([:x])', '=> [[1, :x], [2, :x]]'],
+  ['Array#intersection(other)', '両方に含まれる値を重複なしで返します。', '[1, 2, 2].intersection([2, 3])', '=> [2]'],
+  ['Array#difference(other)', '指定した配列に含まれる値を除きます。', '[1, 2, 3].difference([2])', '=> [1, 3]'],
+  ['Array#assoc(key)', '先頭の値がキーと一致する最初の部分配列を返します。', '[[:a, 1], [:b, 2]].assoc(:b)', '=> [:b, 2]'],
+  ['Array#bsearch { ... }', '整列済み配列で条件を満たす最初の値を二分探索します。', '[2, 4, 6].bsearch { |x| x >= 3 }', '=> 4'],
+  ['Array#each_index', '添字を順に列挙します。', '[:a, :b].each_index.to_a', '=> [0, 1]'],
+  ['Array#map! { ... }', '各要素を変換して元の配列を更新します。', '[1, 2].map! { |x| x + 1 }', '=> [2, 3]'],
+  ['Array#clear', '元の配列を空にして返します。', '[1, 2].clear', '=> []'],
+  ['Array.try_convert(value)', '配列または to_ary による変換結果を返し、変換できなければ nil です。', 'Array.try_convert(42)', '=> nil']
+]);
+
+group('ハッシュ', 'repl', [
+  ['Hash#slice(*keys)', '指定したキーだけを持つ新しいハッシュを返します。', '{ a: 1, b: 2 }.slice(:a).keys', '=> [:a]'],
+  ['Hash#except(*keys)', '指定したキーを除いたハッシュを作ります。', '{ a: 1, b: 2 }.except(:a).keys', '=> [:b]'],
+  ['Hash#compact', '値が nil の組を除きます。', '{ a: nil, b: false }.compact.keys', '=> [:b]'],
+  ['Hash#fetch_values(*keys)', '指定したキー順に値を取得し、未登録キーで例外を発生させます。', '{ a: 1, b: 2 }.fetch_values(:b, :a)', '=> [2, 1]'],
+  ['Hash#value?(value)', '値が存在するかを調べます。', '{ a: 3 }.value?(3)', '=> true'],
+  ['Hash#key(value)', '一致する値を持つ最初のキーを返します。', '{ x: 4 }.key(4)', '=> :x'],
+  ['Hash#default', '未登録のキーに対する既定値を返します。', 'Hash.new(9).default', '=> 9'],
+  ['Hash#transform_keys { ... }', 'キーを変換したハッシュを返します。', '{ a: 3 }.transform_keys { |k| k.to_s }.keys', '=> ["a"]'],
+  ['Hash#transform_values { ... }', '値を変換したハッシュを返します。', '{ x: 4 }.transform_values { |v| v * 2 }[:x]', '=> 8'],
+  ['Hash#compare_by_identity', '同じ内容でも別のオブジェクトなら別のキーとして扱います。', '{}.compare_by_identity.compare_by_identity?', '=> true'],
+  ['Hash.try_convert(value)', 'ハッシュに変換できなければ nil を返します。', 'Hash.try_convert(3)', '=> nil']
+]);
+
+group('文字列・シンボル', 'repl', [
+  ['String#byteslice(start, length)', 'バイト位置とバイト数で切り出します。文字の境界に注意してください。', '"東京".byteslice(0, 3)', '=> "東"'],
+  ['String#getbyte(index)', '指定位置の 1 バイトを整数で返します。', '"ABC".getbyte(1)', '=> 66'],
+  ['String#codepoints', '文字のコードポイントを配列で返します。', '"Aあ".codepoints', '=> [65, 12354]'],
+  ['String#ascii_only?', 'すべての文字が ASCII の範囲かを調べます。', '"あ".ascii_only?', '=> false'],
+  ['String#delete_prefix(prefix)', '一致する接頭辞を一度だけ除きます。', '"lib/main.rb".delete_prefix("lib/")', '=> "main.rb"'],
+  ['String#delete_suffix(suffix)', '一致する接尾辞を一度だけ除きます。', '"main.rb".delete_suffix(".rb")', '=> "main"'],
+  ['String#center(width, pad)', '左右に文字を補い中央に寄せます。', '"abc".center(7, "-")', '=> "--abc--"'],
+  ['String#partition(separator)', '最初の区切りの前、区切り自身、後を返します。', '"x=42".partition("=")', '=> ["x", "=", "42"]'],
+  ['String#lines', '行末の改行を残して行に分けます。', '"a\\nb".lines', '=> ["a\\n", "b"]'],
+  ['String#hex', '16 進数の表記を整数に変換します。', '"2a".hex', '=> 42'],
+  ['String#count(chars)', '指定した文字集合に含まれる文字を数えます。', '"banana".count("an")', '=> 5'],
+  ['String#delete(chars)', '指定した文字集合に含まれる文字を取り除きます。', '"a-b-c".delete("-")', '=> "abc"'],
+  ['String#squeeze', '連続した同一文字を一つにします。', '"aaabbc".squeeze', '=> "abc"'],
+  ['String#tr(from, to)', '対応する文字を一文字ずつ置き換えます。', '"abc".tr("a-c", "A-C")', '=> "ABC"'],
+  ['String#casecmp?(other)', '大文字と小文字を区別せず比較します。', '"Ruby".casecmp?("ruby")', '=> true'],
+  ['String#succ', '文字列の次の値を返します。', '"a9".succ', '=> "b0"'],
+  ['Symbol#start_with?(prefix)', 'シンボルの名前が指定した文字列で始まるかを調べます。', ':move_left.start_with?("move")', '=> true'],
+  ['Symbol#end_with?(suffix)', 'シンボルの名前の末尾を判定します。', ':move_left.end_with?("left")', '=> true'],
+  ['Symbol#slice(start, length)', '名前の一部を文字列として切り出します。', ':hello.slice(1, 3)', '=> "ell"']
+]);
+
+group('列挙・範囲', 'repl', [
+  ['Enumerable#sum', 'すべての要素を加算します。', '(1..5).sum', '=> 15'],
+  ['Enumerable#filter_map { ... }', 'ブロックの戻り値のうち nil と false 以外を集めます。', '(1..4).filter_map { |x| x * 2 if x.even? }', '=> [4, 8]'],
+  ['Enumerable#tally', '値ごとに出現回数を数えます。', '[:x, :y, :x].tally[:x]', '=> 2'],
+  ['Enumerable#one? { ... }', '条件を満たす要素がちょうど一つかを調べます。', '[1, 2, 3].one? { |x| x.even? }', '=> true'],
+  ['Enumerable#each_cons(n)', '隣り合う n 要素を一つずつずらして列挙します。', '(1..4).each_cons(2).to_a', '=> [[1, 2], [2, 3], [3, 4]]'],
+  ['Enumerable#each_with_object(object)', '同じオブジェクトを渡しながら処理し、最後にそれを返します。', '(1..3).each_with_object([]) { |n, a| a << n * 2 }', '=> [2, 4, 6]'],
+  ['Enumerable#take_while { ... }', '先頭から条件を満たし続ける間だけ取り出します。', '[1, 4, 2].take_while { |x| x < 3 }', '=> [1]'],
+  ['Enumerable#drop_while { ... }', '先頭から条件を満たし続ける間だけ読み飛ばします。', '[1, 4, 2].drop_while { |x| x < 3 }', '=> [4, 2]'],
+  ['Enumerable#min_by { ... }', 'ブロックの結果が最小になる要素を返します。', '["ruby", "a"].min_by { |s| s.size }', '=> "a"'],
+  ['Enumerable#max_by { ... }', 'ブロックの結果が最大になる要素を返します。', '["ruby", "a"].max_by { |s| s.size }', '=> "ruby"'],
+  ['Enumerable#grep(pattern)', 'パターンとの === 比較に一致した要素を集めます。', '[1, "x", 3].grep(Integer)', '=> [1, 3]'],
+  ['Enumerable#to_set', '重複を除いて集合に変換します。', '[1, 1, 3].to_set.size', '=> 2']
+]);
+
+group('数値・数学', 'repl', [
+  ['Integer#bit_length', '整数の表現に必要なビット数を返します。', '255.bit_length', '=> 8'],
+  ['Integer#digits(base = 10)', '下位の桁から順に配列で返します。', '123.digits', '=> [3, 2, 1]'],
+  ['Integer#step(limit, step)', '指定した間隔で値を列挙します。', '1.step(7, 2).to_a', '=> [1, 3, 5, 7]'],
+  ['Integer#div(other)', '商を負の無限大方向に丸めて返します。', '(-7).div(3)', '=> -3'],
+  ['Integer#ceildiv(other)', '商を正の無限大方向に丸めて返します。', '7.ceildiv(3)', '=> 3'],
+  ['Integer#fdiv(other)', '商を浮動小数点数で返します。', '5.fdiv(2)', '=> 2.5'],
+  ['Integer#pow(exponent, modulus)', 'べき乗を指定した整数で割った余りを求めます。', '2.pow(10, 7)', '=> 2'],
+  ['Integer#allbits?(mask)', 'マスク中の全ビットが立っているかを調べます。', '7.allbits?(3)', '=> true'],
+  ['Float#finite?', '有限の値なら true を返します。', '1.0.finite?', '=> true'],
+  ['Float#nan?', '非数かを判定します。', 'Float::NAN.nan?', '=> true'],
+  ['Float#truncate', '小数部をゼロ方向に切り捨てます。', '(-2.8).truncate', '=> -2'],
+  ['Math.log2(x)', '底が 2 の対数を求めます。', 'Math.log2(8)', '=> 3.0'],
+  ['Math.log10(x)', '常用対数を求めます。', 'Math.log10(100)', '=> 2.0'],
+  ['Math.cbrt(x)', '実数の立方根を求めます。', 'Math.cbrt(27).round', '=> 3'],
+  ['Math.tan(radians)', '角度の正接を求めます。', 'Math.tan(0)', '=> 0.0'],
+  ['Math.ldexp(x, n)', 'x に 2 の n 乗を掛けます。', 'Math.ldexp(3, 2)', '=> 12.0']
+]);
+
+group('時刻・拡張ライブラリ', 'repl', [
+  ['Set#union(other)', 'どちらかに含まれる値の集合を返します。', 'Set.new([1, 2]).union(Set.new([2, 3])).to_a.sort', '=> [1, 2, 3]'],
+  ['Set#intersection(other)', '両方に含まれる値の集合を返します。', 'Set.new([1, 2]).intersection(Set.new([2, 3])).to_a', '=> [2]'],
+  ['Set#difference(other)', '相手の集合に含まれない値を残します。', 'Set.new([1, 2]).difference(Set.new([2])).to_a', '=> [1]'],
+  ['Set#subset?(other)', '相手の集合に全要素が含まれるかを判定します。', 'Set.new([1]).subset?(Set.new([1, 2]))', '=> true'],
+  ['Data#with(**changes)', '指定メンバーだけを変えた新しい値を作ります。', 'Data.define(:x).new(1).with(x: 2).x', '=> 2'],
+  ['Data#deconstruct', '各メンバーの値を定義順に配列で返します。', 'Data.define(:x, :y).new(3, 4).deconstruct', '=> [3, 4]'],
+  ['Struct#deconstruct', '構造体の各メンバーの値を配列で返します。', 'Struct.new(:x).new(5).deconstruct', '=> [5]'],
+  ['Rational#floor', '有理数以下の最大の整数を返します。', 'Rational(7, 3).floor', '=> 2'],
+  ['Rational#ceil', '有理数以上の最小の整数を返します。', 'Rational(7, 3).ceil', '=> 3']
+]);
+
+group('正規表現', 'repl', [
   ['Regexp.new(pattern)', '文字列から正規表現を作ります。', 'Regexp.new("[0-9]+").match("a42")[0]', '=> "42"'],
-  ['Regexp#match(string)', '一致した部分やキャプチャを取得します。', '/([a-z]+)[0-9]+/.match("abc12")[1]', '=> "abc"']
+  ['Regexp#match(string)', '一致した部分やキャプチャを取得します。', '/([a-z]+)[0-9]+/.match("abc12")[1]', '=> "abc"'],
+  ['Regexp.escape(string)', '正規表現の特殊文字をエスケープします。', 'Regexp.escape("a.b")', '=> "a\\\\.b"'],
+  ['Regexp#match?(string)', '一致するかだけを真偽値で返します。', '/ab/.match?("abc")', '=> true'],
+  ['Regexp#source', '正規表現のパターン文字列を返します。', '/ab+/.source', '=> "ab+"'],
+  ['Regexp#casefold?', '大文字と小文字の区別を無視する設定か調べます。', '/abc/i.casefold?', '=> true'],
+  ['Regexp#names', '名前付きキャプチャの名前を返します。', '/(?<word>abc)/.names', '=> ["word"]'],
+  ['String#scan(regexp)', '一致する部分を順番に集めます。', '"a12b34".scan(/[0-9]+/)', '=> ["12", "34"]'],
+  ['String#match?(regexp)', '正規表現に一致する部分があれば true です。', '"ruby".match?(/^ru/)', '=> true'],
+  ['String#match(regexp)', '一致した位置や文字列を MatchData から取り出せます。', '"abc123".match(/[0-9]+/)[0]', '=> "123"'],
+  ['MatchData#captures', '一致全体を除いたキャプチャの配列を返します。', '/(a)(b)/.match("abc").captures', '=> ["a", "b"]'],
+  ['MatchData#begin(index)', '指定したキャプチャの開始位置を返します。', '/bc/.match("abcd").begin(0)', '=> 1'],
+  ['MatchData#end(index)', '一致範囲の直後の位置を返します。', '/bc/.match("abcd").end(0)', '=> 3'],
+  ['MatchData#pre_match', '一致する部分より前の文字列を返します。', '/bc/.match("abcd").pre_match', '=> "a"'],
+  ['MatchData#post_match', '一致する部分より後の文字列を返します。', '/bc/.match("abcd").post_match', '=> "d"'],
+  ['MatchData#to_a', '一致全体と各キャプチャを配列で返します。', '/(a)b/.match("abc").to_a', '=> ["ab", "a"]'],
+  ['MatchData#length', '一致全体を含めた要素数を返します。', '/(a)(b)/.match("ab").length', '=> 3'],
+  ['MatchData#offset(index)', '一致の開始位置と終了位置を組で返します。', '/bc/.match("abcd").offset(0)', '=> [1, 3]']
 ]);
 
 group('対話モード', 'terminal', [
