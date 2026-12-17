@@ -581,7 +581,16 @@ body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "o
 #learn-dialog summary { cursor: pointer; margin: .7rem 0; color: #acd0ff; }
 #learn-dialog .versions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr)); gap: .7rem; }
 .versions > div { min-width: 0; }
-#api-search { width: 100%; }
+#api-reference .api-filters { display: flex; gap: .5rem; flex-wrap: wrap; }
+#api-search { flex: 1 1 16rem; }
+#api-category { color: inherit; border: 1px solid #485873; border-radius: .4rem; background: #0c111b; padding: .45rem; }
+#api-list small { display: inline-block; margin-right: .6rem; color: #acd0ff; }
+#learn-dialog #api-list pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+#api-list pre span { color: #a1b9d9; }
+@media (max-width: 660px) {
+  #api-search { flex-basis: 100%; }
+  #api-category { flex: 1; min-width: 0; }
+}
 #api-list article { border-top: 1px solid var(--edge); padding: .8rem 0; }
 #api-list code { color: #7de0be; overflow-wrap: anywhere; }
 #api-list button { margin-right: .65rem; }

@@ -1484,6 +1484,95 @@ def check_cached_release(browser):
             check_offline(browser, url, root)
 
 
+def check_reference(browser, url, debug):
+    page = browser.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url)
+    loc = page.locator
+    loc("#learn").click()
+    # Run every published REPL example through the real REPL worker. Keep the
+    # console transcript, including any writes before the returned value.
+    counts = page.evaluate("""async debug => {
+        const base = document.getElementById('app').src;
+        const { reference } = await import(new URL('./reference.js', base));
+        const { createSession } = await import(new URL('./runtime.js', base));
+        const worker = new Worker(new URL('./study-worker.js', base), {type: 'module'});
+        const counts = {};
+        const names = new Set();
+        async function study(data) {
+            return new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(Error('study timeout')), 15000);
+                worker.onerror = e => reject(Error(e.message));
+                worker.onmessage = ({data}) => {
+                    clearTimeout(timer);
+                    if (data.fatal || data.status) reject(Error(data.fatal || data.text));
+                    else resolve(data);
+                };
+                worker.postMessage(data);
+            });
+        }
+        try {
+            for (const {mode, signature, description, source, expected} of reference) {
+                if (names.has(signature) || !description || !source) throw Error(signature);
+                names.add(signature);
+                counts[mode] = (counts[mode] || 0) + 1;
+                if (mode !== 'repl') continue;
+                const {text} = await study({action: 'repl', source});
+                if (text.trimEnd() !== expected) throw Error(signature + ' ' + text);
+            }
+            const examples = mode => reference.filter(r => r.mode === mode).map(r => r.source).join('\\n');
+            const suite = await study({action: 'tests', files: [{path: 'main.rb', source: ''}],
+                stdin: '', tests: examples('tests')});
+            if (suite.failed || suite.results.length !== counts.tests) throw Error(suite.results.join());
+            if (debug) {
+                for (const mode of ['terminal', 'graphics']) {
+                    await new Promise((resolve, reject) => {
+                        const session = createSession(event => {
+                            if (event.type === 'error') reject(Error(event.message));
+                            if (event.type === 'done') resolve();
+                        });
+                        session.start({source: examples(mode), terminal: true, graphics: mode === 'graphics'});
+                    });
+                }
+            }
+            return counts;
+        } finally { worker.terminate(); }
+    }""", debug)
+    assert counts["repl"] >= 171 and counts["terminal"] >= 14 and counts["graphics"] >= 11 and counts["tests"] >= 4
+    expect(loc("#api-list article")).to_have_count(sum(counts.values()))
+    loc("#api-category").select_option("文字列・シンボル")
+    loc("#api-search").fill("ＳＴＲＩＮＧ.size 文字数")
+    expect(loc("#api-list article")).to_have_count(1)
+    expect(loc("#api-list pre span")).to_have_text("=> 3")
+    loc("#api-search").fill("no_such_api")
+    expect(loc("#api-list")).to_contain_text("該当する項目がありません")
+    loc("#api-reset").click()
+    expect(loc("#api-list article")).to_have_count(sum(counts.values()))
+    loc("#api-search").fill("assert_equal(")
+    expect(loc("#api-list article code").first).to_contain_text("assert_equal(")
+    loc("#api-list button").first.click()
+    expect(loc("#test-source")).to_have_value(re.compile("assert_equal"))
+    expect(loc("#test-status")).to_be_empty()
+    page.keyboard.press("Escape")
+    for query, mode in [("Terminal.draw(", "terminal"), ("Screen.circle(", "graphics")]:
+        loc("#learn").click()
+        loc("#api-search").fill(query)
+        expect(loc("#api-list article code").first).to_contain_text(query)
+        button = loc("#api-list button").first
+        if not debug:
+            expect(button).to_be_disabled()
+            page.keyboard.press("Escape")
+            continue
+        button.click()
+        expect(loc("#" + mode)).to_be_checked()
+        expect(loc("body")).to_have_attribute("data-state", "idle")
+        assert query in loc("#source").input_value()
+    assert not errors, errors
+    page.close()
+    print("PASS API reference", counts)
+
+
 def check_learning(browser, url):
     page = browser.new_page()
     errors = []
@@ -1647,6 +1736,7 @@ def main():
             check_graphics(browser, url)
             check_inspector(browser, url)
         check_editing(browser, url)
+        check_reference(browser, url, debug)
         check_learning(browser, url)
         check_publish(browser, url)
         if args.url:
