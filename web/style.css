@@ -583,13 +583,13 @@ body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "o
 .versions > div { min-width: 0; }
 #api-reference .api-filters { display: flex; gap: .5rem; flex-wrap: wrap; }
 #api-search { flex: 1 1 16rem; }
-#api-category { color: inherit; border: 1px solid #485873; border-radius: .4rem; background: #0c111b; padding: .45rem; }
+#api-category, #api-support { color: inherit; border: 1px solid #485873; border-radius: .4rem; background: #0c111b; padding: .45rem; }
 #api-list small { display: inline-block; margin-right: .6rem; color: #acd0ff; }
 #learn-dialog #api-list pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 #api-list pre span { color: #a1b9d9; }
 @media (max-width: 660px) {
   #api-search { flex-basis: 100%; }
-  #api-category { flex: 1; min-width: 0; }
+  #api-category, #api-support { flex: 1; min-width: 0; }
 }
 #api-list article { border-top: 1px solid var(--edge); padding: .8rem 0; }
 #api-list code { color: #7de0be; overflow-wrap: anywhere; }
@@ -603,3 +603,18 @@ body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "o
 #learn-dialog form, #learn-tabs { position: sticky; background: var(--panel); z-index: 1; }
 #learn-dialog form { top: -1rem; padding-top: .5rem; margin-bottom: 0; }
 #learn-tabs { top: 1.8rem; }
+
+#api-hint { font-size: .85rem; color: #acd0ff; }
+#api-scroll { max-height: 46dvh; overflow: auto; border: 1px solid var(--edge); border-radius: .5rem; }
+#api-versions table { width: 100%; table-layout: fixed; border-spacing: 0; font-size: .85rem; }
+#api-versions th, #api-versions td { padding: .55rem .25rem; text-align: center; }
+#api-versions th:first-child { width: 49%; text-align: left; padding-left: .6rem; overflow-wrap: anywhere; }
+#api-versions thead th { position: sticky; top: 0; background: #24324a; }
+#api-versions tbody th { font: .82rem var(--mono); }
+#api-versions tr:nth-child(even) { background: #0d1119; }
+#api-versions button {
+  font: inherit; padding: 0; border: none; background: transparent; color: #acd0ff;
+  text-align: left; text-decoration: underline; white-space: normal; overflow-wrap: anywhere;
+}
+#api-versions [data-status=pass], #api-versions [data-status=gem] { color: #7de0be; }
+#api-versions [data-status=error] { color: #ff99a8; }

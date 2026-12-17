@@ -255,16 +255,37 @@ calc(21)</textarea>
       <button data-tool="compare">バージョン比較</button>
     </nav>
     <div id="api-reference">
-      <p>例は自動実行されません。REPL の表示例は初期状態での結果です。</p>
+      <p><button id="api-matrix" aria-pressed="false" aria-controls="api-versions">バージョン別対応表</button>
+        <span id="api-hint">例は自動実行されません。表示例は 4.1.0 の初期状態です。</span></p>
       <div class="api-filters">
         <input id="api-search" type="search" aria-label="API と gem を検索" placeholder="配列、Array#map、mruby-math など">
         <select id="api-category" aria-label="API の分類"><option value="">すべての分類</option></select>
+        <select id="api-support" hidden aria-label="対応状況">
+          <option value="">すべての API</option>
+          <option value="diff">差分のみ</option>
+          <option value="common">両版で確認</option>
+          <option value="examples">作例あり</option>
+          <option value="gems">組み込み mrbgem</option>
+        </select>
         <button id="api-reset">解除</button>
       </div>
       <p id="api-count" role="status"></p>
+      <div id="api-versions" hidden>
+        <details>
+          <summary>判定の見方</summary>
+          <p>この Playground の Wasm ビルドで比較しています。例成功・例エラーは作例の実行結果で、戻り値の一致や API 自体の有無を保証しません。登録は公開メソッドや定数の名前のみ、組込は gem の同梱を確認しています。</p>
+          <p>「—」は未検出です。対話・Canvas・テストは専用モードで使う作例で、旧版の比較用 VM では対象外です。継承したメソッドのすべては掲載していません。</p>
+        </details>
+        <div id="api-scroll" tabindex="0">
+          <table aria-label="バージョン別対応表">
+            <thead><tr><th scope="col">名前</th><th scope="col"></th><th scope="col"></th></tr></thead>
+            <tbody id="api-rows"></tbody>
+          </table>
+        </div>
+      </div>
       <details id="compatibility" open>
         <summary>CRuby との違い・未対応機能</summary>
-        <p>このビルドには File、Socket、Process、Thread、require、eval はありません。複数ファイルはタブ順に読み込み、最後に main.rb を実行します。Fiber は利用できます。</p>
+        <p>このビルドには File、Socket、Process、Thread.new、require、eval はありません。複数ファイルはタブ順に読み込み、最後に main.rb を実行します。Fiber は利用できます。</p>
         <p>gets は事前入力から読みます。端末操作は対話モードの Terminal、描画は Canvas の Screen を使います。CRuby の標準ライブラリや任意の gem を追加で読み込むことはできません。</p>
       </details>
       <details id="gem-list"><summary>組み込み mrbgem</summary><pre></pre></details>

@@ -1,3 +1,4 @@
+import { table } from './api-table.js';
 import { reference } from './reference.js';
 import { activeGems } from './gems.js';
 import { validateProject } from './runtime.js';
@@ -19,6 +20,70 @@ function setupReference(select, editor) {
   }));
   for (const name of new Set(entries.map(entry => entry.category))) {
     category.add(new Option(name, name));
+  }
+
+  const matrix = get('api-matrix');
+  const support = get('api-support');
+  const versions = get('api-versions');
+  const labels = {
+    pass: '例成功', error: '例エラー', defined: '登録', gem: '組込',
+    tests: 'テスト', terminal: '対話', graphics: 'Canvas', null: '—'
+  };
+  const key = entry => entry.signature.split(/[ (]/)[0];
+  const examples = new Map(entries.map(entry => [key(entry), entry]));
+  const status = new Map(table.rows.map(([name, ...values]) => [name, values]));
+  const packages = [...new Set(table.gems.flat())].sort().map(name =>
+    [name, ...table.gems.map(names => names.includes(name) ? 'gem' : null)]);
+  table.versions.forEach((version, i) => {
+    versions.querySelectorAll('th')[i + 1].textContent = version;
+  });
+
+  function toggleMatrix() {
+    versions.hidden = !versions.hidden;
+    matrix.setAttribute('aria-pressed', String(!versions.hidden));
+    matrix.textContent = versions.hidden ? 'バージョン別対応表' : '作例一覧に戻る';
+    support.hidden = versions.hidden;
+    category.hidden = list.hidden = gems.hidden = get('compatibility').hidden = !versions.hidden;
+    get('api-hint').textContent = versions.hidden ?
+      '例は自動実行されません。表示例は 4.1.0 の初期状態です。' : '下線のある名前から作例を開けます。';
+    show();
+  }
+
+  function showMatrix(terms) {
+    const source = support.value === 'gems' ? packages : table.rows;
+    const rows = get('api-rows');
+    rows.replaceChildren();
+    for (const [name, current, legacy] of source) {
+      const example = examples.get(name);
+      if (support.value === 'examples' && !example) continue;
+      if (support.value === 'diff' && current === legacy) continue;
+      if (support.value === 'common' && !(current && legacy && legacy !== 'error')) continue;
+      const index = example ? example.index : normalize(name);
+      if (!terms.every(term => index.includes(term))) continue;
+      const row = rows.insertRow();
+      const title = document.createElement('th');
+      title.scope = 'row';
+      if (example) {
+        const link = document.createElement('button');
+        link.textContent = name;
+        link.onclick = () => {
+          search.value = example.signature;
+          category.value = example.category;
+          toggleMatrix();
+          search.focus();
+        };
+        title.append(link);
+      } else title.textContent = name;
+      row.append(title);
+      for (const value of [current, legacy]) {
+        const cell = row.insertCell();
+        cell.dataset.status = value;
+        cell.textContent = !value && example ? '対象外' : labels[value];
+      }
+    }
+    get('api-scroll').scrollTop = 0;
+    get('api-count').textContent = (source === packages ? 'mrbgem ' : 'API ') +
+      rows.rows.length + ' / ' + source.length + ' 件';
   }
 
   function transfer({ mode, source, signature }) {
@@ -49,6 +114,8 @@ function setupReference(select, editor) {
 
   function show() {
     const terms = normalize(search.value.trim()).split(/\s+/);
+    dialog.scrollTop = 0;
+    if (!versions.hidden) return showMatrix(terms);
     const matches = activeGems.filter(name => terms.every(term => name.includes(term)));
     gems.querySelector('summary').textContent = '組み込み mrbgem · ' + matches.length + ' / ' + activeGems.length;
     gems.querySelector('pre').textContent = matches.join('\n');
@@ -65,6 +132,10 @@ function setupReference(select, editor) {
       const row = document.createElement('article');
       const label = document.createElement('small');
       label.textContent = entry.category;
+      if (mode === 'repl') {
+        label.textContent += ' · ' + status.get(key(entry)).map((value, i) =>
+          table.versions[i] + ' ' + labels[value]).join(' / ');
+      }
       const name = document.createElement('code');
       name.textContent = signature;
       const info = document.createElement('p');
@@ -88,11 +159,11 @@ function setupReference(select, editor) {
       list.append(row);
     }
     if (!found.length && !matches.length) list.textContent = '該当する項目がありません。';
-    dialog.scrollTop = 0;
   }
-  search.oninput = category.onchange = show;
+  matrix.onclick = toggleMatrix;
+  search.oninput = category.onchange = support.onchange = show;
   get('api-reset').onclick = () => {
-    search.value = category.value = '';
+    search.value = category.value = support.value = '';
     show();
     search.focus();
   };

@@ -10,10 +10,12 @@ web = Path(__file__).resolve().parent
 build = web.parent / 'build/web'
 linked = build / 'linked'
 site = build / 'site'
+# Recheck examples on every package, including documentation-only edits.
+subprocess.run(['node', 'web/api-index.mjs'], cwd=web.parent, check=True)
 html = (web / 'index.html').read_bytes()
 assets = [*web.glob('*.js'), *web.glob('*.css'), web / 'playground.webmanifest', web / 'gem.svg']
 assets.extend(linked / name for name in (
-    'gems.js', 'run.mjs', 'run.wasm', 'debug.mjs', 'debug.wasm', 'legacy.mjs', 'legacy.wasm', 'LICENSES.txt'))
+    'api-table.js', 'gems.js', 'run.mjs', 'run.wasm', 'debug.mjs', 'debug.wasm', 'legacy.mjs', 'legacy.wasm', 'LICENSES.txt'))
 
 # Include generated files so even rebuilding the same commit with a changed
 # toolchain or uncommitted edits cannot reuse a URL for different bytes.
