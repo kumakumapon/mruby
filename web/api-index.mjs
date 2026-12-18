@@ -12,13 +12,16 @@ const names = reference.map(entry => entry.id);
 assert.equal(new Set(names).size, names.length, 'Duplicate API name');
 
 const ids = new Set(names);
-assert(reference.length >= 500, 'Expected at least 500 documented APIs');
+assert(reference.length >= 800, 'Expected at least 800 documented APIs');
 for (const entry of reference) {
   for (const key of ['id', 'owner', 'category', 'signature', 'description', 'source']) {
     assert(entry[key]?.trim(), 'Missing ' + key + ' for ' + entry.signature);
   }
   assert(['repl', 'graphics', 'terminal', 'tests'].includes(entry.mode), entry.id);
-  if (entry.mode === 'repl') assert(entry.expected?.trim(), entry.id);
+  if (entry.mode === 'repl') {
+    assert(entry.expected?.trim() && entry.returns?.trim(), 'Incomplete example: ' + entry.id);
+    assert(entry.related.length, 'Missing related API: ' + entry.id);
+  }
   for (const target of entry.related) {
     assert(ids.has(target) && target !== entry.id, 'Invalid link: ' + entry.id + ' -> ' + target);
   }
@@ -79,6 +82,13 @@ const checked = new Map(examples.map(entry => {
   assert.equal(type.status, 0, entry.id);
   resultTypes[entry.id] = type.output.trimEnd().split('\n').at(-1);
   assert(/^[A-Z]\w*(?:::[A-Z]\w*)*$/.test(resultTypes[entry.id]), entry.id);
+  if (entry.errorSource) {
+    // Only the build runs the intentionally failing call, in a fresh current VM.
+    const failure = consoles[0]('begin\n' + entry.errorSource +
+      '\nrescue Exception => error\nputs error.class\nend');
+    assert.equal(failure.status, 0, entry.id);
+    assert.equal(failure.output.trim(), entry.errorType, 'Unexpected exception: ' + entry.id);
+  }
   return [entry.id, results];
 }));
 const special = new Map(reference.filter(e => e.mode !== 'repl').map(e => [e.id, e.mode]));

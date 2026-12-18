@@ -623,3 +623,4 @@ body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "o
 #api-list dt { color: #acd0ff; }
 #api-list dd { margin: 0; }
 #api-list details button { font: .82rem var(--mono); margin-block: .2rem; }
+#learn-dialog #api-list .api-failure { border-left: .2rem solid #ff99a8; color: #ffcfda; }

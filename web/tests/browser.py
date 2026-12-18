@@ -1544,7 +1544,7 @@ def check_reference(browser, url, debug):
             return counts;
         } finally { worker.terminate(); }
     }""", debug)
-    assert counts["repl"] >= 505 and counts["terminal"] >= 14 and counts["graphics"] >= 11 and counts["tests"] >= 4
+    assert counts["repl"] >= 797 and counts["terminal"] >= 14 and counts["graphics"] >= 11 and counts["tests"] >= 4
     expect(loc("#api-list article")).to_have_count(sum(counts.values()))
     loc("#api-matrix").click()
     expect(loc("#api-versions thead th")).to_have_text(["名前", "4.1.0", "4.0.0"])
@@ -1552,6 +1552,26 @@ def check_reference(browser, url, debug):
     assert len(names) == len(set(names)) and len(names) >= 1200
     loc("#api-support").select_option("examples")
     expect(loc("#api-rows tr")).to_have_count(sum(counts.values()))
+    loc("#api-support").select_option("errors")
+    assert loc("#api-rows tr").count() >= 105
+    loc("#api-search").fill("Math.acos( Math::DomainError")
+    expect(loc("#api-rows button")).to_have_text("Math.acos")
+    loc("#api-rows button").click()
+    loc("#api-list summary").click()
+    expect(loc("#api-list dl")).to_contain_text("Float")
+    expect(loc("#api-list dl")).to_contain_text("Math::DomainError")
+    expect(loc("#api-list .api-failure")).to_have_text("Math.acos(2)")
+    expect(loc("#repl-source")).to_have_value("")
+    expect(loc("#repl-log")).to_be_empty()
+    loc("#api-list details button").filter(has_text="Math.cos").click()
+    expect(loc("#api-list code").first).to_have_text("Math.cos(radians)")
+    loc("#api-list summary").first.click()
+    expect(loc("#api-list details button").filter(has_text="Math.acos")).to_be_visible()
+    loc("#api-reset").click()
+    loc("#api-search").fill("Set#delete_all")
+    expect(loc("#api-list pre span")).to_have_text("=> [2]")
+    loc("#api-reset").click()
+    loc("#api-matrix").click()
     loc("#api-support").select_option("common")
     loc("#api-search").fill("Array#count")
     expect(loc("#api-rows td")).to_have_text(["例成功", "例成功"])

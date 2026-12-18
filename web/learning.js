@@ -18,7 +18,8 @@ function setupReference(select, editor) {
     name: normalize(entry.signature),
     versions: status.get(entry.id),
     resultType: table.resultTypes[entry.id],
-    index: normalize([entry.category, entry.signature, entry.description, entry.source, entry.gem, entry.exceptions,
+    index: normalize([entry.category, entry.signature, entry.description, entry.source, entry.gem,
+      entry.returns, entry.exceptions,
       entry.mode === 'repl' ? 'REPL' : ''].join(' '))
   }));
   for (const name of new Set(entries.map(entry => entry.category))) {
@@ -57,6 +58,7 @@ function setupReference(select, editor) {
     for (const [name, current, legacy] of source) {
       const example = examples.get(name);
       if (support.value === 'examples' && !example) continue;
+      if (support.value === 'errors' && !example?.errorSource) continue;
       if (support.value === 'diff' && current === legacy) continue;
       if (support.value === 'common' && !(current && legacy && legacy !== 'error')) continue;
       const index = example ? example.index : normalize(name);
@@ -111,9 +113,9 @@ function setupReference(select, editor) {
       for (const [label, value] of [
         ['所属', entry.owner + ' · ' + (entry.gem || (entry.mode === 'repl' ? '標準・組み込み' : 'Playground'))],
         ['引数・ブロック', entry.parameters || 'この例では指定なし'],
-        ['戻り値', entry.returns],
+        ['戻り値（掲載形式）', entry.returns],
         ['例の最終値の型', entry.resultType],
-        ['例外の例', entry.exceptions]
+        ['例外の例（4.1.0）', entry.exceptions]
       ]) {
         if (!value) continue;
         const term = document.createElement('dt');
@@ -123,6 +125,13 @@ function setupReference(select, editor) {
         spec.append(term, text);
       }
       details.append(spec);
+      if (entry.errorSource) {
+        const failure = document.createElement('pre');
+        failure.className = 'api-failure';
+        failure.textContent = entry.errorSource;
+        failure.setAttribute('aria-label', '例外を再現するコード');
+        details.append(failure);
+      }
       for (const id of entry.related) {
         const button = document.createElement('button');
         button.textContent = id;
@@ -176,7 +185,9 @@ function setupReference(select, editor) {
     const found = entries.filter(entry => (!category.value || category.value === entry.category) &&
       terms.every(term => entry.index.includes(term)));
     // Prefer method names over incidental mentions inside other examples.
-    const rank = entry => terms.filter(term => entry.name.includes(term)).length;
+    const query = normalize(search.value.trim());
+    const rank = entry => entry.name === query ? terms.length + 1 :
+      terms.filter(term => entry.name.includes(term)).length;
     found.sort((a, b) => rank(b) - rank(a));
     get('api-count').textContent = '作例 ' + found.length + ' / ' + entries.length +
       ' 件 · 対応表 ' + table.rows.length + ' 項目中 ' +
