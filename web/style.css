@@ -618,3 +618,8 @@ body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "o
 }
 #api-versions [data-status=pass], #api-versions [data-status=gem] { color: #7de0be; }
 #api-versions [data-status=error] { color: #ff99a8; }
+#api-list details { font-size: .88rem; overflow-wrap: anywhere; }
+#api-list dl { display: grid; grid-template-columns: minmax(6rem, 26%) 1fr; gap: .45rem; }
+#api-list dt { color: #acd0ff; }
+#api-list dd { margin: 0; }
+#api-list details button { font: .82rem var(--mono); margin-block: .2rem; }

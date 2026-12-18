@@ -6,10 +6,23 @@ import assert from 'node:assert/strict';
 
 const linked = resolve('build/web/linked');
 const { reference } = await import('data:text/javascript;base64,' + readFileSync('web/reference.js').toString('base64'));
-const key = entry => entry.signature.split(/[ (]/)[0];
+
 const examples = reference.filter(entry => entry.mode === 'repl');
-const names = reference.map(key);
+const names = reference.map(entry => entry.id);
 assert.equal(new Set(names).size, names.length, 'Duplicate API name');
+
+const ids = new Set(names);
+assert(reference.length >= 500, 'Expected at least 500 documented APIs');
+for (const entry of reference) {
+  for (const key of ['id', 'owner', 'category', 'signature', 'description', 'source']) {
+    assert(entry[key]?.trim(), 'Missing ' + key + ' for ' + entry.signature);
+  }
+  assert(['repl', 'graphics', 'terminal', 'tests'].includes(entry.mode), entry.id);
+  if (entry.mode === 'repl') assert(entry.expected?.trim(), entry.id);
+  for (const target of entry.related) {
+    assert(ids.has(target) && target !== entry.id, 'Invalid link: ' + entry.id + ' -> ' + target);
+  }
+}
 
 async function inspect(kind, methods = []) {
   const { default: probe } = await import('../build/web/' + kind + '-index.mjs');
@@ -41,23 +54,34 @@ async function consoleVM(kind) {
     writeBytes(bytes) { output += new TextDecoder().decode(bytes); },
     printErr() {}, syntaxError() {}
   });
-  return source => {
+  return (source, repl = false) => {
     output = '';
-    const status = vm.ccall('run_ruby', 'number',
-      ['number', 'string', 'string', 'string', 'string', 'number', 'number', 'number'],
-      [1, 'main.rb', source, '', '', 0, 0, 0]);
+    const status = repl ? vm.ccall('study', 'number', ['string', 'number'], [source, 0])
+      : vm.ccall('run_ruby', 'number',
+        ['number', 'string', 'string', 'string', 'string', 'number', 'number', 'number'],
+        [1, 'main.rb', source, '', '', 0, 0, 0]);
     return { status, output };
   };
 }
 const consoles = await Promise.all(kinds.map(consoleVM));
 const versions = consoles.map(run => run('puts MRUBY_VERSION').output.trim());
 assert.deepEqual(versions, ['4.1.0', '4.0.0']);
+// Validate the transcript in the same persistent REPL used by the browser.
+const resultTypes = {};
 const checked = new Map(examples.map(entry => {
   const results = consoles.map(run => run(entry.source).status === 0);
   assert(results[0], 'Current example failed: ' + entry.signature);
-  return [key(entry), results];
+  const transcript = consoles[0](entry.source, true);
+  assert.equal(transcript.status, 0, entry.id);
+  assert.equal(transcript.output.trimEnd(), entry.expected, entry.id);
+  // A chained expression can have a different type from the documented method.
+  const type = consoles[0]('value = begin\n' + entry.source + '\nend\nputs ""\nputs value.class');
+  assert.equal(type.status, 0, entry.id);
+  resultTypes[entry.id] = type.output.trimEnd().split('\n').at(-1);
+  assert(/^[A-Z]\w*(?:::[A-Z]\w*)*$/.test(resultTypes[entry.id]), entry.id);
+  return [entry.id, results];
 }));
-const special = new Map(reference.filter(e => e.mode !== 'repl').map(e => [key(e), e.mode]));
+const special = new Map(reference.filter(e => e.mode !== 'repl').map(e => [e.id, e.mode]));
 const rows = keys.map(name => {
   if (special.has(name)) return [name, special.get(name), null];
   if (checked.has(name)) return [name, ...checked.get(name).map(ok => ok ? 'pass' : 'error')];
@@ -65,5 +89,8 @@ const rows = keys.map(name => {
 });
 const gems = ['build/web', 'build/compare40/build/web'].map(dir =>
   readFileSync(dir + '/mrbgems/active_gems.txt', 'utf8').trim().split(/\r?\n/).sort());
-writeFileSync(linked + '/api-table.js', 'export const table = ' + JSON.stringify({ versions, rows, gems }) + ';\n');
+for (const entry of reference) {
+  if (entry.gem) assert(gems[0].includes(entry.gem), 'Unknown gem: ' + entry.gem);
+}
+writeFileSync(linked + '/api-table.js', 'export const table = ' + JSON.stringify({ versions, rows, gems, resultTypes }) + ';\n');
 console.log('API index', rows.length, 'entries,', checked.size, 'examples per console');

@@ -1,9 +1,85 @@
-// Signature, description, runnable example, and (for REPL entries) exact transcript.
+// An id identifies a documented API across the reference, completions and VM checks.
+// Record the provider of an extension separately from the receiver class.
+const providers = new Map();
+function provides(gem, owner, methods) {
+  for (const name of methods.split(' ')) {
+    providers.set(owner + (name.startsWith('.') ? '' : '#') + name, 'mruby-' + gem);
+  }
+}
+provides('array-ext', 'Array', 'at include? compact uniq flatten transpose dig fetch fill insert rotate combination permutation product intersection difference assoc bsearch .try_convert append bsearch_index compact! delete_if fetch_values filter! find flatten! intersect? keep_if max member? min prepend rassoc reject! repeated_combination repeated_permutation reverse_each rfind rotate! select! slice! to_h union uniq! values_at & -');
+provides('hash-ext', 'Hash', 'fetch invert dig values_at slice except compact fetch_values key transform_keys transform_values .try_convert < <= > >= compact! delete_if each_pair filter flatten keep_if merge! slice! to_proc transform_keys! transform_values! update');
+provides('string-ext', 'String', 'strip start_with? end_with? chars ord each_char ljust rjust codepoints ascii_only? delete_prefix delete_suffix center partition lines hex count delete squeeze tr casecmp? succ casecmp chr clear concat delete! delete_prefix! delete_suffix! dump each_codepoint insert lstrip lstrip! next oct prepend rpartition rstrip rstrip! slice! squeeze! strip! succ! swapcase swapcase! tr! tr_s upto .try_convert');
+provides('symbol-ext', 'Symbol', 'start_with? end_with? slice capitalize casecmp casecmp? downcase empty? length succ upcase');
+provides('enum-ext', 'Enumerable', 'all? any? none? count sort_by group_by each_slice take drop minmax flat_map sum filter_map tally one? each_cons each_with_object take_while drop_while min_by max_by cycle find_index grep_v minmax_by reverse_each zip');
+provides('enum-ext', 'Array', 'count sort_by sort_by! minmax zip');
+provides('numeric-ext', 'Integer', 'even? odd? gcd lcm bit_length digits ceildiv pow allbits? .sqrt anybits? nobits? modulo remainder');
+provides('numeric-ext', 'Numeric', 'zero? positive? negative? nonzero?');
+provides('range-ext', 'Range', 'cover? first last max min overlap? size');
+provides('proc-ext', 'Proc', 'lambda? curry');
+provides('class-ext', 'Module', 'name');
+provides('compar-ext', 'Comparable', 'clamp');
+provides('pack', 'Array', 'pack');
+provides('pack', 'String', 'unpack unpack1');
+provides('random', 'Array', 'sample');
+provides('random', 'Kernel', 'rand');
+provides('sprintf', 'Kernel', 'sprintf');
+provides('sprintf', 'String', '%');
+provides('catch', 'Kernel', 'catch');
+provides('rational', 'Kernel', 'Rational');
+provides('complex', 'Kernel', 'Complex');
+provides('regexp', 'String', 'scan match match? =~');
+provides('regexp', 'Symbol', 'match?');
+provides('enumerator', 'Enumerable', 'chunk chunk_while');
+provides('enum-lazy', 'Enumerable', 'lazy');
+provides('enum-chain', 'Enumerable', 'chain');
+provides('set', 'Enumerable', 'to_set');
+
+const libraries = {
+  Time: 'time', Set: 'set', Regexp: 'regexp', MatchData: 'regexp', Math: 'math',
+  Data: 'data', Complex: 'complex', Rational: 'rational', Struct: 'struct',
+  Fiber: 'fiber', Enumerator: 'enumerator', 'Enumerator::Lazy': 'enum-lazy'
+};
+
+// Keep general contracts separate from the observed value of a particular example.
+const contracts = {
+  'Array#map': ['Array（ブロック省略時は Enumerator）', '', ['Array#map!', 'Enumerable#map']],
+  'Array#map!': ['変更した Array（ブロック省略時は Enumerator）', 'FrozenError（凍結された配列の変更）', ['Array#map']],
+  'Array#fetch': ['指定位置の要素または既定値', 'IndexError（範囲外で既定値・ブロックなし）', ['Array#at', 'Array#fetch_values']],
+  'Array#first': ['先頭要素または nil。個数指定時は Array', 'ArgumentError（負の個数）', ['Array#last']],
+  'Array#last': ['末尾要素または nil。個数指定時は Array', 'ArgumentError（負の個数）', ['Array#first']],
+  'Array#sample': ['個数指定時は Array。省略時は要素または nil', 'ArgumentError（負の個数）', ['Array#first']],
+  'Hash#fetch': ['キーに対応する値または既定値', 'KeyError（キーがなく既定値・ブロックなし）', ['Hash#[]', 'Hash#fetch_values']],
+  'Hash.new': ['Hash', '', ['Hash#default', 'Hash#default_proc']],
+  'String#size': ['Integer（文字数）', '', ['String#bytesize', 'String#length']],
+  'String#scan': ['Array（ブロック指定時は元の String）', '', ['String#match', 'Regexp#match?']],
+  'String#setbyte': ['Integer（書き込んだ値）', 'IndexError（範囲外）', ['String#getbyte']],
+  'String#*': ['String', 'ArgumentError（負の繰り返し回数）', ['String#concat']],
+  'Regexp.new': ['Regexp', 'RegexpError（不正なパターン）', ['Regexp.escape', 'Regexp#match']],
+  'Regexp#match': ['MatchData または nil（ブロックなし）', '', ['Regexp#match?', 'MatchData#captures']],
+  'Integer#div': ['Integer', 'ZeroDivisionError（除数が 0）', ['Integer#divmod', 'Integer#fdiv']],
+  'Integer.sqrt': ['Integer', 'ArgumentError（負の整数）', ['Math.sqrt']],
+  'Math.sqrt': ['Float', 'Math::DomainError（負数）', ['Integer.sqrt']],
+  'Enumerator#next': ['次の要素', 'StopIteration（列挙終了）', ['Enumerator#peek', 'Enumerator#rewind']],
+  'Time.now': ['Time', '', ['Time.at', 'Time.utc']],
+  'Kernel#rand': ['正の整数を上限にした場合は Integer', '', ['Array#sample']],
+  'Kernel#Rational': ['Rational', 'ZeroDivisionError（分母が 0）', ['Rational#numerator', 'Rational#denominator']],
+  'Kernel#Complex': ['Complex', '', ['Complex#real', 'Complex#imaginary']],
+  'Module#const_get': ['指定した定数の値', 'NameError（未定義）', ['Module#const_defined?']],
+  'Fiber#resume': ['中断時の値または最終結果', 'FiberError（終了後に再開）', ['Fiber.yield', 'Fiber#alive?']]
+};
+
 export const reference = [];
 
 function group(category, mode, entries) {
   for (const [signature, description, source, expected] of entries) {
-    reference.push({ category, mode, signature, description, source, expected });
+    const id = signature.split(/[ (]/)[0];
+    const owner = id === 'Math::PI' ? 'Math' : id.split(/[.#]/)[0];
+    const gem = providers.get(id) || (libraries[owner] && 'mruby-' + libraries[owner]);
+    const [returns, exceptions, related] = contracts[id] || [];
+    reference.push({
+      id, owner, gem, category, mode, signature, description, source, expected,
+      parameters: signature.slice(id.length).trim(), returns, exceptions, related: related || []
+    });
   }
 }
 
@@ -166,7 +242,17 @@ group('オブジェクト・制御', 'repl', [
   ['Fiber.yield(value)', '呼び出し側に値を返して中断します。', 'Fiber.new { Fiber.yield 1; 2 }.resume', '=> 1'],
   ['Fiber#alive?', '再開可能な状態かを調べます。', 'Fiber.new { 1 }.alive?', '=> true'],
   ['Kernel#catch(tag)', '対応する throw の値を受け取ります。', 'catch(:stop) { throw :stop, 9 }', '=> 9'],
-  ['Kernel#raise(message)', '例外を発生させます。例では rescue で処理します。', 'begin; raise "失敗"; rescue RuntimeError; :caught; end', '=> :caught']
+  ['Kernel#raise(message)', '例外を発生させます。例では rescue で処理します。', 'begin; raise "失敗"; rescue RuntimeError; :caught; end', '=> :caught'],
+  ['Module#name', 'モジュール名を取得する。', 'Enumerable.name', '=> "Enumerable"'],
+  ['Module#const_defined?(name)', '指定した定数が定義されているか確認する。', 'Math.const_defined?(:PI)', '=> true'],
+  ['Module#const_get(name)', '名前を指定して定数の値を取り出す。', 'Math.const_get(:PI).round(2)', '=> 3.14'],
+  ['Module#method_defined?(name)', 'インスタンスメソッドが定義済みか調べる。', 'Array.method_defined?(:push)', '=> true'],
+  ['Module#include?(mod)', 'モジュールを取り込んでいるか確認する。', 'Array.include?(Enumerable)', '=> true'],
+  ['Class#superclass', '直接の親クラスを取得する。', 'Integer.superclass', '=> Numeric'],
+  ['Proc#lambda?', 'ラムダとして作られたか調べる。', 'proc { 1 }.lambda?', '=> false'],
+  ['Proc#curry', '引数を分けて渡せるようにする。', '->(x,y) { x+y }.curry.call(2).call(3)', '=> 5'],
+  ['Proc#[](value)', '角括弧を使って処理を呼び出す。', 'proc { |n| n*2 }[3]', '=> 6'],
+  ['Exception#message', '例外の説明を取得する。', 'ArgumentError.new("invalid").message', '=> "invalid"']
 ]);
 
 group('入出力・環境', 'repl', [
@@ -217,7 +303,49 @@ group('配列', 'repl', [
   ['Array#each_index', '添字を順に列挙します。', '[:a, :b].each_index.to_a', '=> [0, 1]'],
   ['Array#map! { ... }', '各要素を変換して元の配列を更新します。', '[1, 2].map! { |x| x + 1 }', '=> [2, 3]'],
   ['Array#clear', '元の配列を空にして返します。', '[1, 2].clear', '=> []'],
-  ['Array.try_convert(value)', '配列または to_ary による変換結果を返し、変換できなければ nil です。', 'Array.try_convert(42)', '=> nil']
+  ['Array.try_convert(value)', '配列または to_ary による変換結果を返し、変換できなければ nil です。', 'Array.try_convert(42)', '=> nil'],
+  ['Array#&(other)', '共通する値を重複なしで返す。', '[1,2,2] & [2,3]', '=> [2]'],
+  ['Array#*(count)', '配列を指定回数繰り返す。', '[1,2] * 2', '=> [1, 2, 1, 2]'],
+  ['Array#+(other)', '二つの配列を連結して新しい配列を返す。', '[1,2] + [3]', '=> [1, 2, 3]'],
+  ['Array#-(other)', '右辺に含まれる値をすべて除く。', '[1,2,1,3] - [1]', '=> [2, 3]'],
+  ['Array#<=>(other)', '先頭から順に比較して大小を判定する。', '[1,3] <=> [1,2]', '=> 1'],
+  ['Array#==(other)', '順序も含めて要素が等しいか調べる。', '[1,2] == [2,1]', '=> false'],
+  ['Array#append(value)', '末尾に要素を追加する。', '[1].append(2)', '=> [1, 2]'],
+  ['Array#bsearch_index { ... }', '整列済み配列で条件を初めて満たす添字を二分探索する。', '[1,3,5,7].bsearch_index { |n| n >= 4 }', '=> 2'],
+  ['Array#compact!', '自身から nil を取り除き、変化がなければ nil を返す。', '[1,nil,2].compact!', '=> [1, 2]'],
+  ['Array#delete_if { ... }', '条件を満たす要素を自身から削除する。', '[1,2,3].delete_if { |n| n.odd? }', '=> [2]'],
+  ['Array#eql?(other)', '要素の型の違いも考慮して比較する。', '[1].eql?([1.0])', '=> false'],
+  ['Array#fetch_values(*indexes)', '複数の位置から値を指定順に取り出す。', '[4,5,6].fetch_values(2,0)', '=> [6, 4]'],
+  ['Array#filter! { ... }', '条件に合う要素だけを自身に残す。', '[1,2,3].filter! { |n| n > 1 }', '=> [2, 3]'],
+  ['Array#find { ... }', '条件を満たす最初の値を取得する。', '[3,4,6].find { |n| n.even? }', '=> 4'],
+  ['Array#flatten!(depth)', '指定した深さまで自身の入れ子を展開する。', '[1,[2,[3]]].flatten!(1)', '=> [1, 2, [3]]'],
+  ['Array#intersect?(other)', '共通要素があるか調べる。', '[1,2].intersect?([2,3])', '=> true'],
+  ['Array#keep_if { ... }', 'ブロックが真になる値だけを自身に残す。', '[2,3,4].keep_if { |n| n.even? }', '=> [2, 4]'],
+  ['Array#max', '最大値を取得する。', '[3,7,1].max', '=> 7'],
+  ['Array#member?(value)', '指定した値を含むか調べる。', '[:red,:blue].member?(:blue)', '=> true'],
+  ['Array#min', '最小値を取得する。', '[3,7,1].min', '=> 1'],
+  ['Array#minmax', '最小値と最大値を同時に取得する。', '[3,7,1].minmax', '=> [1, 7]'],
+  ['Array#prepend(value)', '先頭に要素を追加する。', '[2,3].prepend(1)', '=> [1, 2, 3]'],
+  ['Array#rassoc(value)', '第2要素が一致する最初の組を返す。', '[[:a,1],[:b,2]].rassoc(2)', '=> [:b, 2]'],
+  ['Array#reject! { ... }', '条件に合う要素を削除し、変化がなければ nil を返す。', '[2,4].reject! { |n| n.odd? }', '=> nil'],
+  ['Array#repeated_combination(n)', '重複を許して順序を区別せずに選ぶ。', '[1,2].repeated_combination(2).to_a', '=> [[1, 1], [1, 2], [2, 2]]'],
+  ['Array#repeated_permutation(n)', '重複を許して順序を区別して選ぶ。', '[1,2].repeated_permutation(2).to_a', '=> [[1, 1], [1, 2], [2, 1], [2, 2]]'],
+  ['Array#replace(other)', '配列の中身を別の配列の要素で置き換える。', '[1].replace([2,3])', '=> [2, 3]'],
+  ['Array#reverse!', '自身の並びを逆順にする。', '[1,2,3].reverse!', '=> [3, 2, 1]'],
+  ['Array#reverse_each', '末尾から先頭へ列挙する。', '[1,2,3].reverse_each.to_a', '=> [3, 2, 1]'],
+  ['Array#rfind { ... }', '末尾側から条件を満たす値を探す。', '[1,2,3].rfind { |n| n.odd? }', '=> 3'],
+  ['Array#rindex(value)', '最後に現れる添字を取得する。', '[1,2,1].rindex(1)', '=> 2'],
+  ['Array#rotate!(count = 1)', '指定個数だけ自身の要素を循環移動する。', '[1,2,3].rotate!(-1)', '=> [3, 1, 2]'],
+  ['Array#sample(count)', '重複して選ばずに指定個数を抽出する。', '[1,2,3].sample(2).size', '=> 2'],
+  ['Array#select! { ... }', '条件に合う値だけ残し、変更がなければ nil を返す。', '[1,2].select! { |n| n > 0 }', '=> nil'],
+  ['Array#slice!(start, length)', '指定範囲を取り除いて取り出した要素を返す。', '[3,4,5].slice!(1,2)', '=> [4, 5]'],
+  ['Array#sort!', '自身を昇順に整列する。', '[3,1,2].sort!', '=> [1, 2, 3]'],
+  ['Array#sort_by { ... }', 'ブロックの結果を基準に並べる。', '["abc","a","ab"].sort_by { |s| s.size }', '=> ["a", "ab", "abc"]'],
+  ['Array#sort_by! { ... }', 'ブロックで指定した基準で自身を並べ替える。', '[1,3,2].sort_by! { |n| -n }', '=> [3, 2, 1]'],
+  ['Array#to_h', 'キーと値の組をハッシュに変換する。', '[[:a,1],[:b,2]].to_h', '=> {a: 1, b: 2}'],
+  ['Array#union(other)', '重複を除いて二つの配列をまとめる。', '[1,2].union([2,3])', '=> [1, 2, 3]'],
+  ['Array#uniq!', '自身の重複を取り除く。', '[1,2,1].uniq!', '=> [1, 2]'],
+  ['Array#values_at(*indexes)', '指定した位置の値を集め、範囲外は nil にする。', '[1,2].values_at(1,5)', '=> [2, nil]']
 ]);
 
 group('ハッシュ', 'repl', [
@@ -231,7 +359,42 @@ group('ハッシュ', 'repl', [
   ['Hash#transform_keys { ... }', 'キーを変換したハッシュを返します。', '{ a: 3 }.transform_keys { |k| k.to_s }.keys', '=> ["a"]'],
   ['Hash#transform_values { ... }', '値を変換したハッシュを返します。', '{ x: 4 }.transform_values { |v| v * 2 }[:x]', '=> 8'],
   ['Hash#compare_by_identity', '同じ内容でも別のオブジェクトなら別のキーとして扱います。', '{}.compare_by_identity.compare_by_identity?', '=> true'],
-  ['Hash.try_convert(value)', 'ハッシュに変換できなければ nil を返します。', 'Hash.try_convert(3)', '=> nil']
+  ['Hash.try_convert(value)', 'ハッシュに変換できなければ nil を返します。', 'Hash.try_convert(3)', '=> nil'],
+  ['Hash#<(other)', 'すべての組が相手に含まれ、相手より小さいか調べる。', '{a: 1} < {a: 1,b: 2}', '=> true'],
+  ['Hash#<=(other)', 'すべての組が相手に含まれるか調べる。', '{a: 1} <= {a: 1}', '=> true'],
+  ['Hash#==(other)', '挿入順に関係なくキーと値が等しいか調べる。', '{a: 1,b: 2} == {b: 2,a: 1}', '=> true'],
+  ['Hash#>(other)', '相手の全組を含み、相手より大きいか調べる。', '{a: 1,b: 2} > {b: 2}', '=> true'],
+  ['Hash#>=(other)', '相手の組をすべて含むか調べる。', '{a: 1} >= {a: 1}', '=> true'],
+  ['Hash#assoc(key)', 'キーに対応する組を配列で返す。', '{a: 1}.assoc(:a)', '=> [:a, 1]'],
+  ['Hash#clear', '自身からすべての組を削除する。', '{a: 1}.clear', '=> {}'],
+  ['Hash#compact!', '値が nil の組を自身から削除する。', '{a: nil,b: false}.compact!', '=> {b: false}'],
+  ['Hash#compare_by_identity?', 'キーの同一性で比較する設定を調べる。', '{}.compare_by_identity.compare_by_identity?', '=> true'],
+  ['Hash#default_proc', '未登録キーの値を計算するブロックを取得する。', 'Hash.new { |h,k| k * 2 }.default_proc.call({},3)', '=> 6'],
+  ['Hash#delete_if { ... }', '条件に合う組を自身から削除する。', '{a: 1,b: 2}.delete_if { |k,v| v < 2 }', '=> {b: 2}'],
+  ['Hash#each_key', 'キーを順番に列挙する。', '{a: 1,b: 2}.each_key.to_a', '=> [:a, :b]'],
+  ['Hash#each_pair', 'キーと値の組を列挙する。', '{a: 1}.each_pair.to_a', '=> [[:a, 1]]'],
+  ['Hash#each_value', '値だけを列挙する。', '{a: 1,b: 2}.each_value.to_a', '=> [1, 2]'],
+  ['Hash#filter { ... }', '条件に合う組から新しいハッシュを作る。', '{a: 1,b: 2}.filter { |k,v| v.even? }', '=> {b: 2}'],
+  ['Hash#flatten', 'キーと値を交互に並べた配列を作る。', '{a: 1,b: 2}.flatten', '=> [:a, 1, :b, 2]'],
+  ['Hash#has_key?(key)', '値が nil でもキーが存在するか確認する。', '{a: nil}.has_key?(:a)', '=> true'],
+  ['Hash#has_value?(value)', '指定した値に一致する組があるか確認する。', '{a: 5}.has_value?(5)', '=> true'],
+  ['Hash#include?(key)', 'キーの有無を判定する。', '{x: 2}.include?(:x)', '=> true'],
+  ['Hash#keep_if { ... }', '条件に合う組を自身に残す。', '{a: 1,b: 2}.keep_if { |k,v| k == :a }', '=> {a: 1}'],
+  ['Hash#length', '組の数を数える。', '{a: 1,b: 2}.length', '=> 2'],
+  ['Hash#merge!(other)', '相手の組を自身に上書きする。', '{a: 1}.merge!(a: 2)', '=> {a: 2}'],
+  ['Hash#rassoc(value)', '値に対応する最初の組を返す。', '{x: 2}.rassoc(2)', '=> [:x, 2]'],
+  ['Hash#reject { ... }', '条件に合わない組から新しいハッシュを作る。', '{a: 1,b: 2}.reject { |k,v| v.odd? }', '=> {b: 2}'],
+  ['Hash#reject! { ... }', '一致する組を自身から削除し、変化がなければ nil を返す。', '{a: 1}.reject! { |k,v| v > 1 }', '=> nil'],
+  ['Hash#replace(other)', '自身の内容をまとめて置き換える。', '{a: 1}.replace({b: 2})', '=> {b: 2}'],
+  ['Hash#select { ... }', 'ブロックが真になる組を抽出する。', '{a: 1,b: 2}.select { |k,v| v > 1 }', '=> {b: 2}'],
+  ['Hash#select! { ... }', '条件に合う組だけを自身に残す。', '{a: 1,b: 2}.select! { |k,v| v < 2 }', '=> {a: 1}'],
+  ['Hash#shift', '先頭の組を取り除いて返す。', '{a: 1,b: 2}.shift', '=> [:a, 1]'],
+  ['Hash#slice!(*keys)', '指定キーを残し、取り除いた組を返す。', '{a: 1,b: 2}.slice!(:a)', '=> {b: 2}'],
+  ['Hash#store(key, value)', '指定キーに値を保存する。', '{}.store(:x,4)', '=> 4'],
+  ['Hash#to_proc', 'キーから値を引く処理を Proc にする。', '{a: 1}.to_proc.call(:a)', '=> 1'],
+  ['Hash#transform_keys! { ... }', '自身のキーを変換する。', '{a: 1}.transform_keys! { |k| k.to_s }', '=> {"a" => 1}'],
+  ['Hash#transform_values! { ... }', '自身の値を変換する。', '{x: 3}.transform_values! { |v| v * 2 }', '=> {x: 6}'],
+  ['Hash#update(other)', '相手のキーと値で自身を更新する。', '{x: 1}.update({y: 2})', '=> {x: 1, y: 2}']
 ]);
 
 group('文字列・シンボル', 'repl', [
@@ -253,7 +416,70 @@ group('文字列・シンボル', 'repl', [
   ['String#succ', '文字列の次の値を返します。', '"a9".succ', '=> "b0"'],
   ['Symbol#start_with?(prefix)', 'シンボルの名前が指定した文字列で始まるかを調べます。', ':move_left.start_with?("move")', '=> true'],
   ['Symbol#end_with?(suffix)', 'シンボルの名前の末尾を判定します。', ':move_left.end_with?("left")', '=> true'],
-  ['Symbol#slice(start, length)', '名前の一部を文字列として切り出します。', ':hello.slice(1, 3)', '=> "ell"']
+  ['Symbol#slice(start, length)', '名前の一部を文字列として切り出します。', ':hello.slice(1, 3)', '=> "ell"'],
+  ['String#%(value)', '書式に従って値を文字列に埋め込む。', '"%03d" % 7', '=> "007"'],
+  ['String#*(count)', '文字列を繰り返す。', '"ab" * 3', '=> "ababab"'],
+  ['String#+(other)', '二つの文字列をつなげる。', '"ab" + "cd"', '=> "abcd"'],
+  ['String#<<(other)', '末尾に文字列を追記する。', '"ab" << "c"', '=> "abc"'],
+  ['String#<=>(other)', '辞書順で比較する。', '"a" <=> "b"', '=> -1'],
+  ['String#==(other)', '文字列の内容が等しいか調べる。', '"abc" == "ABC"', '=> false'],
+  ['String#=~(regexp)', '正規表現に一致した先頭位置を返す。', '"abc" =~ /b/', '=> 1'],
+  ['String#byteindex(part)', '指定文字列が現れるバイト位置を返す。', '"あb".byteindex("b")', '=> 3'],
+  ['String#byterindex(part)', '末尾から検索してバイト位置を返す。', '"ababa".byterindex("ba")', '=> 3'],
+  ['String#capitalize!', '先頭を大文字にして残りを小文字に書き換える。', '"rUBY".capitalize!', '=> "Ruby"'],
+  ['String#casecmp(other)', '英字の大文字と小文字を区別せずに比較する。', '"Ruby".casecmp("RUBY")', '=> 0'],
+  ['String#chomp!', '自身の末尾の改行を取り除く。', '"abc\\n".chomp!', '=> "abc"'],
+  ['String#chop', '末尾の文字を取り除いた文字列を返す。', '"ruby".chop', '=> "rub"'],
+  ['String#chop!', '自身の末尾を切り落とす。', '"abc".chop!', '=> "ab"'],
+  ['String#chr', '先頭の1文字を返す。', '"日本語".chr', '=> "日"'],
+  ['String#clear', '自身を空の文字列にする。', '"abc".clear', '=> ""'],
+  ['String#concat(other)', '末尾に別の文字列を連結する。', '"a".concat("bc")', '=> "abc"'],
+  ['String#delete!(pattern)', '指定した文字を自身から取り除く。', '"abc123".delete!("0-9")', '=> "abc"'],
+  ['String#delete_prefix!(prefix)', '先頭が一致したときだけ接頭辞を取り除く。', '"pre_test".delete_prefix!("pre_")', '=> "test"'],
+  ['String#delete_suffix!(suffix)', '末尾が一致したときだけ接尾辞を取り除く。', '"main.rb".delete_suffix!(".rb")', '=> "main"'],
+  ['String#downcase!', '自身の英字を小文字に変換する。', '"Ruby".downcase!', '=> "ruby"'],
+  ['String#dump', '制御文字をエスケープした表現を返す。', '"a\\nb".dump', '=> "\\"a\\\\nb\\""'],
+  ['String#each_byte', '文字列のバイトを順に列挙する。', '"AB".each_byte.to_a', '=> [65, 66]'],
+  ['String#each_codepoint', '文字のコードポイントを列挙する。', '"Aあ".each_codepoint.to_a', '=> [65, 12354]'],
+  ['String#each_line', '改行で区切って行を列挙する。', '"x\\ny".each_line.to_a', '=> ["x\\n", "y"]'],
+  ['String#gsub!(pattern, replacement)', '一致した部分をすべて自身の中で置き換える。', '"ababa".gsub!("a","x")', '=> "xbxbx"'],
+  ['String#insert(index, text)', '指定位置に文字列を挿入する。', '"ac".insert(1,"b")', '=> "abc"'],
+  ['String#intern', '同じ名前のシンボルに変換する。', '"hello".intern', '=> :hello'],
+  ['String#lstrip', '左側の空白を取り除いた文字列を返す。', '"  x  ".lstrip', '=> "x  "'],
+  ['String#lstrip!', '自身の先頭から空白を取り除く。', '"  x".lstrip!', '=> "x"'],
+  ['String#next', '次の文字列を返す。', '"a9".next', '=> "b0"'],
+  ['String#oct', '8進数として整数に変換する。', '"17".oct', '=> 15'],
+  ['String#prepend(text)', '先頭に文字列を追加する。', '"bc".prepend("a")', '=> "abc"'],
+  ['String#replace(text)', '自身の内容を別の文字列に置き換える。', '"abc".replace("xyz")', '=> "xyz"'],
+  ['String#reverse!', '自身の文字の順序を反転する。', '"abc".reverse!', '=> "cba"'],
+  ['String#rindex(part)', '部分文字列の最後の出現位置を返す。', '"abca".rindex("a")', '=> 3'],
+  ['String#rpartition(separator)', '最後の区切り位置で3分割する。', '"a/b/c".rpartition("/")', '=> ["a/b", "/", "c"]'],
+  ['String#rstrip', '右側の空白を取り除いた文字列を返す。', '"  x  ".rstrip', '=> "  x"'],
+  ['String#rstrip!', '自身の末尾から空白を取り除く。', '"x  ".rstrip!', '=> "x"'],
+  ['String#setbyte(index, value)', '指定位置のバイトを書き換える。', 's = "abc"; s.setbyte(0,65); s', '=> "Abc"'],
+  ['String#slice!(start, length)', '取り除いた部分文字列を返す。', '"abcd".slice!(1,2)', '=> "bc"'],
+  ['String#squeeze!', '連続する同じ文字を自身の中で1文字にまとめる。', '"book".squeeze!', '=> "bok"'],
+  ['String#strip!', '自身の両端から空白を取り除く。', '"  x  ".strip!', '=> "x"'],
+  ['String#sub!(pattern, replacement)', '最初に一致した部分だけ自身の中で置き換える。', '"aba".sub!("a","x")', '=> "xba"'],
+  ['String#succ!', '自身を次の文字列に更新する。', '"a8".succ!', '=> "a9"'],
+  ['String#swapcase', '英字の大文字と小文字を入れ替える。', '"Ruby".swapcase', '=> "rUBY"'],
+  ['String#swapcase!', '自身の英字の大小を反転する。', '"Hello".swapcase!', '=> "hELLO"'],
+  ['String#tr!(from, to)', '指定した文字を自身の中で変換する。', '"abca".tr!("a-c","A-C")', '=> "ABCA"'],
+  ['String#tr_s(from, to)', '変換した文字の連続を1文字にまとめる。', '"aaab".tr_s("a","x")', '=> "xb"'],
+  ['String#unpack1(format)', 'バイナリから最初の値だけを復元する。', '"AB".unpack1("C")', '=> 65'],
+  ['String#upcase!', '自身の英字を大文字に変換する。', '"abc".upcase!', '=> "ABC"'],
+  ['String#upto(last)', '終了文字列まで順に列挙する。', '"a".upto("c").to_a', '=> ["a", "b", "c"]'],
+  ['String.try_convert(value)', '文字列に暗黙変換できなければ nil を返す。', 'String.try_convert(42)', '=> nil'],
+  ['Symbol#capitalize', '先頭だけ大文字にしたシンボルを返す。', ':hello.capitalize', '=> :Hello'],
+  ['Symbol#casecmp(other)', '英字の大小を無視して名前を比較する。', ':ruby.casecmp(:RUBY)', '=> 0'],
+  ['Symbol#casecmp?(other)', '英字の大小を無視して等しいか判定する。', ':ruby.casecmp?(:Ruby)', '=> true'],
+  ['Symbol#downcase', '英字を小文字にしたシンボルを返す。', ':RED.downcase', '=> :red'],
+  ['Symbol#empty?', '名前が空か調べる。', ':"".empty?', '=> true'],
+  ['Symbol#length', '名前の長さを返す。', ':hello.length', '=> 5'],
+  ['Symbol#match?(regexp)', '名前が正規表現に一致するか調べる。', ':hello.match?(/ell/)', '=> true'],
+  ['Symbol#name', 'シンボルの名前を取得する。', ':red.name', '=> "red"'],
+  ['Symbol#succ', '次の名前のシンボルを返す。', ':item1.succ', '=> :item2'],
+  ['Symbol#upcase', '英字を大文字にしたシンボルを返す。', ':blue.upcase', '=> :BLUE']
 ]);
 
 group('列挙・範囲', 'repl', [
@@ -268,7 +494,45 @@ group('列挙・範囲', 'repl', [
   ['Enumerable#min_by { ... }', 'ブロックの結果が最小になる要素を返します。', '["ruby", "a"].min_by { |s| s.size }', '=> "a"'],
   ['Enumerable#max_by { ... }', 'ブロックの結果が最大になる要素を返します。', '["ruby", "a"].max_by { |s| s.size }', '=> "ruby"'],
   ['Enumerable#grep(pattern)', 'パターンとの === 比較に一致した要素を集めます。', '[1, "x", 3].grep(Integer)', '=> [1, 3]'],
-  ['Enumerable#to_set', '重複を除いて集合に変換します。', '[1, 1, 3].to_set.size', '=> 2']
+  ['Enumerable#to_set', '重複を除いて集合に変換します。', '[1, 1, 3].to_set.size', '=> 2'],
+  ['Range#===(value)', 'case 式で使う範囲判定を行う。', '(1..5) === 3', '=> true'],
+  ['Range#cover?(value)', '上下限の間に含まれるか調べる。', '(1...5).cover?(5)', '=> false'],
+  ['Range#each', '範囲内の値を順番に列挙する。', '(2..4).each.to_a', '=> [2, 3, 4]'],
+  ['Range#first(count)', '範囲の先頭から指定個数を取得する。', '(3..9).first(3)', '=> [3, 4, 5]'],
+  ['Range#last(count)', '範囲の末尾から指定個数を取得する。', '(3..9).last(2)', '=> [8, 9]'],
+  ['Range#max', '範囲の最大値を調べる。', '(2...7).max', '=> 6'],
+  ['Range#min', '範囲の最小値を調べる。', '(2...7).min', '=> 2'],
+  ['Range#overlap?(other)', '二つの範囲が重なるか調べる。', '(1..3).overlap?(3..5)', '=> true'],
+  ['Range#size', '範囲内の整数の個数を調べる。', '(2...7).size', '=> 5'],
+  ['Enumerable#chunk { ... }', '分類値が同じ連続要素をまとめる。', '[1,3,2,5].chunk { |n| n.odd? }.to_a', '=> [[true, [1, 3]], [false, [2]], [true, [5]]]'],
+  ['Enumerable#chunk_while { ... }', '隣接する値が条件を満たす間グループ化する。', '[1,2,4].chunk_while { |a,b| a+1 == b }.to_a', '=> [[1, 2], [4]]'],
+  ['Enumerable#cycle(count)', '全要素を指定回数繰り返す。', '(1..2).cycle(2).to_a', '=> [1, 2, 1, 2]'],
+  ['Enumerable#find_index { ... }', '条件を満たす最初の位置を返す。', '(3..8).find_index { |n| n > 5 }', '=> 3'],
+  ['Enumerable#grep_v(pattern)', 'パターンに一致しない要素を集める。', '(1..5).grep_v(2..4)', '=> [1, 5]'],
+  ['Enumerable#map { ... }', '各値を変換して配列を返す。', '(1..3).map { |n| n*n }', '=> [1, 4, 9]'],
+  ['Enumerable#minmax_by { ... }', '指定基準で最小と最大の要素を調べる。', '["aa","b","ccc"].minmax_by { |s| s.size }', '=> ["b", "ccc"]'],
+  ['Enumerable#reduce(initial) { ... }', '初期値から順に要素を畳み込む。', '(1..4).reduce(1) { |a,n| a*n }', '=> 24'],
+  ['Enumerable#reverse_each', '逆順に列挙する。', '(1..3).reverse_each.to_a', '=> [3, 2, 1]'],
+  ['Enumerable#select { ... }', '条件に合う値を配列で返す。', '(1..6).select { |n| n.even? }', '=> [2, 4, 6]'],
+  ['Enumerable#sort { ... }', 'ブロックで指定した順序に整列する。', '(1..3).sort { |a,b| b <=> a }', '=> [3, 2, 1]'],
+  ['Enumerable#zip(other)', '同じ位置の値を組にする。', '(1..2).zip([:a,:b])', '=> [[1, :a], [2, :b]]'],
+  ['Enumerator#next_values', '次の値を引数の配列として返す。', '(1..3).each.next_values', '=> [1]'],
+  ['Enumerator#peek', '位置を進めずに次の値を調べる。', 'e = (1..3).each; [e.peek,e.next]', '=> [1, 1]'],
+  ['Enumerator#peek_values', '位置を進めずに次の引数の配列を調べる。', '(1..3).each.peek_values', '=> [1]'],
+  ['Enumerator#rewind', '列挙位置を先頭に戻す。', 'e = (1..3).each; e.next; e.rewind.next', '=> 1'],
+  ['Enumerator#with_index(offset = 0)', '指定した番号から添字を付けて列挙する。', '[:a,:b].each.with_index(1).to_a', '=> [[:a, 1], [:b, 2]]'],
+  ['Enumerator#with_object(object)', '共通のオブジェクトを渡しながら列挙する。', '(1..3).each.with_object([]) { |n,a| a << n*n }', '=> [1, 4, 9]'],
+  ['Enumerator::Lazy#drop(count)', '先頭の指定個数を遅延評価で読み飛ばす。', '(1..5).lazy.drop(3).force', '=> [4, 5]'],
+  ['Enumerator::Lazy#drop_while { ... }', '条件が成立する間だけ先頭を読み飛ばす。', '(1..4).lazy.drop_while { |n| n < 3 }.force', '=> [3, 4]'],
+  ['Enumerator::Lazy#flat_map { ... }', '変換した配列を一段展開して列挙する。', '(1..2).lazy.flat_map { |n| [n,n] }.force', '=> [1, 1, 2, 2]'],
+  ['Enumerator::Lazy#force', '遅延評価の結果を配列にする。', '(1..3).lazy.force', '=> [1, 2, 3]'],
+  ['Enumerator::Lazy#grep(pattern)', 'パターンに合う値を遅延評価で抽出する。', '(1..5).lazy.grep(2..3).force', '=> [2, 3]'],
+  ['Enumerator::Lazy#map { ... }', '必要な要素のみ順次変換する。', '(1..100).lazy.map { |n| n*2 }.take(3).force', '=> [2, 4, 6]'],
+  ['Enumerator::Lazy#reject { ... }', '条件に合う値を読み飛ばす。', '(1..4).lazy.reject { |n| n.even? }.force', '=> [1, 3]'],
+  ['Enumerator::Lazy#select { ... }', '必要な値だけを遅延評価で選ぶ。', '(1..5).lazy.select { |n| n.odd? }.force', '=> [1, 3, 5]'],
+  ['Enumerator::Lazy#take(count)', '先頭の指定個数に列挙を制限する。', '(1..100).lazy.take(3).force', '=> [1, 2, 3]'],
+  ['Enumerator::Lazy#take_while { ... }', '条件が成立する間だけ列挙する。', '(1..9).lazy.take_while { |n| n < 4 }.force', '=> [1, 2, 3]'],
+  ['Enumerator::Lazy#uniq', '重複する要素を遅延評価で除く。', '[1,2,1,3].lazy.uniq.force', '=> [1, 2, 3]']
 ]);
 
 group('数値・数学', 'repl', [
@@ -287,7 +551,35 @@ group('数値・数学', 'repl', [
   ['Math.log10(x)', '常用対数を求めます。', 'Math.log10(100)', '=> 2.0'],
   ['Math.cbrt(x)', '実数の立方根を求めます。', 'Math.cbrt(27).round', '=> 3'],
   ['Math.tan(radians)', '角度の正接を求めます。', 'Math.tan(0)', '=> 0.0'],
-  ['Math.ldexp(x, n)', 'x に 2 の n 乗を掛けます。', 'Math.ldexp(3, 2)', '=> 12.0']
+  ['Math.ldexp(x, n)', 'x に 2 の n 乗を掛けます。', 'Math.ldexp(3, 2)', '=> 12.0'],
+  ['Integer.sqrt(n)', '平方根の整数部分を求める。', 'Integer.sqrt(17)', '=> 4'],
+  ['Integer#%(divisor)', '除算の余りを返す。', '17 % 5', '=> 2'],
+  ['Integer#**(exponent)', '整数のべき乗を求める。', '2 ** 10', '=> 1024'],
+  ['Integer#&(mask)', 'ビットごとの論理積を求める。', '13 & 7', '=> 5'],
+  ['Integer#<<(bits)', '指定ビット数だけ左へシフトする。', '3 << 2', '=> 12'],
+  ['Integer#>>(bits)', '指定ビット数だけ右へシフトする。', '16 >> 2', '=> 4'],
+  ['Integer#^(mask)', 'ビットごとの排他的論理和を求める。', '6 ^ 3', '=> 5'],
+  ['Integer#~', 'ビットを反転する。', '~5', '=> -6'],
+  ['Integer#anybits?(mask)', 'マスク中のいずれかのビットが立っているか調べる。', '10.anybits?(3)', '=> true'],
+  ['Integer#nobits?(mask)', 'マスク中のビットがすべてゼロか調べる。', '10.nobits?(5)', '=> true'],
+  ['Integer#modulo(divisor)', '除数と同じ符号になる剰余を返す。', '(-7).modulo(3)', '=> 2'],
+  ['Integer#remainder(divisor)', '被除数と同じ符号になる余りを返す。', '(-7).remainder(3)', '=> -1'],
+  ['Integer#round(digits)', '指定桁に丸める。', '156.round(-1)', '=> 160'],
+  ['Integer#succ', '次の整数を返す。', '99.succ', '=> 100'],
+  ['Integer#to_f', '浮動小数点数に変換する。', '5.to_f', '=> 5.0'],
+  ['Numeric#positive?', '正の数かどうかを調べる。', '5.positive?', '=> true'],
+  ['Numeric#negative?', '負の数かどうかを調べる。', '(-2).negative?', '=> true'],
+  ['Numeric#nonzero?', 'ゼロのときだけ nil を返す。', '[0.nonzero?,5.nonzero?]', '=> [nil, 5]'],
+  ['Rational#numerator', '約分した分子を取得する。', 'Rational(6,8).numerator', '=> 3'],
+  ['Rational#denominator', '約分した分母を取得する。', 'Rational(6,8).denominator', '=> 4'],
+  ['Rational#to_f', '有理数を浮動小数点数に変換する。', 'Rational(3,4).to_f', '=> 0.75'],
+  ['Rational#to_i', '小数部分を切り捨てて整数にする。', 'Rational(7,3).to_i', '=> 2'],
+  ['Complex#real', '複素数の実部を取り出す。', 'Complex(2,3).real', '=> 2'],
+  ['Complex#imaginary', '複素数の虚部を取り出す。', 'Complex(2,3).imaginary', '=> 3'],
+  ['Complex#abs', '原点からの距離を求める。', 'Complex(3,4).abs', '=> 5.0'],
+  ['Complex#abs2', '絶対値の2乗を求める。', 'Complex(3,4).abs2', '=> 25'],
+  ['Complex#conjugate', '虚部の符号を反転した共役複素数を返す。', 'Complex(2,3).conjugate', '=> (2-3i)'],
+  ['Complex#rect', '実部と虚部を配列で返す。', 'Complex(2,3).rect', '=> [2, 3]']
 ]);
 
 group('時刻・拡張ライブラリ', 'repl', [
@@ -299,7 +591,17 @@ group('時刻・拡張ライブラリ', 'repl', [
   ['Data#deconstruct', '各メンバーの値を定義順に配列で返します。', 'Data.define(:x, :y).new(3, 4).deconstruct', '=> [3, 4]'],
   ['Struct#deconstruct', '構造体の各メンバーの値を配列で返します。', 'Struct.new(:x).new(5).deconstruct', '=> [5]'],
   ['Rational#floor', '有理数以下の最大の整数を返します。', 'Rational(7, 3).floor', '=> 2'],
-  ['Rational#ceil', '有理数以上の最小の整数を返します。', 'Rational(7, 3).ceil', '=> 3']
+  ['Rational#ceil', '有理数以上の最小の整数を返します。', 'Rational(7, 3).ceil', '=> 3'],
+  ['Set#add?(value)', '既に存在する値なら nil を返す。', 'Set.new([1]).add?(1)', '=> nil'],
+  ['Set#delete(value)', '指定した値を集合から削除する。', 'Set.new([1,2]).delete(1).to_a', '=> [2]'],
+  ['Set#disjoint?(other)', '二つの集合が互いに素か調べる。', 'Set.new([1]).disjoint?(Set.new([2]))', '=> true'],
+  ['Set#empty?', '集合が空か判定する。', 'Set.new.empty?', '=> true'],
+  ['Set#intersect?(other)', '共通の要素があるか調べる。', 'Set.new([1]).intersect?(Set.new([1,2]))', '=> true'],
+  ['Set#merge(other)', '他の要素を自身に追加する。', 'Set.new([1]).merge([1,2]).to_a.sort', '=> [1, 2]'],
+  ['Set#proper_subset?(other)', '真部分集合かどうか判定する。', 'Set.new([1]).proper_subset?(Set.new([1,2]))', '=> true'],
+  ['Set#size', '重複を除いた要素数を返す。', 'Set.new([1,1,2]).size', '=> 2'],
+  ['Set#subtract(other)', '他の集合の要素を自身から取り除く。', 'Set.new([1,2]).subtract([2]).to_a', '=> [1]'],
+  ['Set#superset?(other)', '相手の全要素を含むか調べる。', 'Set.new([1,2]).superset?(Set.new([1]))', '=> true']
 ]);
 
 group('正規表現', 'repl', [
@@ -320,7 +622,15 @@ group('正規表現', 'repl', [
   ['MatchData#post_match', '一致する部分より後の文字列を返します。', '/bc/.match("abcd").post_match', '=> "d"'],
   ['MatchData#to_a', '一致全体と各キャプチャを配列で返します。', '/(a)b/.match("abc").to_a', '=> ["ab", "a"]'],
   ['MatchData#length', '一致全体を含めた要素数を返します。', '/(a)(b)/.match("ab").length', '=> 3'],
-  ['MatchData#offset(index)', '一致の開始位置と終了位置を組で返します。', '/bc/.match("abcd").offset(0)', '=> [1, 3]']
+  ['MatchData#offset(index)', '一致の開始位置と終了位置を組で返します。', '/bc/.match("abcd").offset(0)', '=> [1, 3]'],
+  ['MatchData#[](index)', '指定した番号のキャプチャを取り出す。', '/(ab)c/.match("abc")[1]', '=> "ab"'],
+  ['MatchData#named_captures', '名前付きキャプチャをハッシュで返す。', '/(?<id>[0-9]+)/.match("x12").named_captures', '=> {"id" => "12"}'],
+  ['MatchData#names', 'キャプチャ名の一覧を返す。', '/(?<id>[0-9]+)/.match("x12").names', '=> ["id"]'],
+  ['MatchData#regexp', '照合に使った正規表現を取得する。', '/ab/.match("abc").regexp.source', '=> "ab"'],
+  ['MatchData#size', '一致全体とキャプチャの数を返す。', '/(a)b/.match("ab").size', '=> 2'],
+  ['MatchData#string', '照合した元の文字列を返す。', '/b/.match("abc").string', '=> "abc"'],
+  ['MatchData#to_s', '一致した文字列全体を取り出す。', '/b+/.match("abba").to_s', '=> "bb"'],
+  ['MatchData#values_at(*indexes)', '番号を指定して複数のキャプチャを返す。', '/(a)(b)/.match("ab").values_at(2,1)', '=> ["b", "a"]']
 ]);
 
 group('対話モード', 'terminal', [
@@ -360,3 +670,16 @@ group('単体テスト', 'tests', [
   ['assert_equal(expected, actual)', '期待値と実測値を == で比較します。', 'test("長さ") { assert_equal 2, "東京".size }'],
   ['assert_raises(type) { ... }', '指定した StandardError 系の例外を確認し、例外を返します。', 'test("例外") { assert_raises(ArgumentError) { raise ArgumentError, "bad" } }']
 ]);
+
+// Link destructive variants and their counterparts without maintaining two lists.
+const byId = new Map(reference.map(entry => [entry.id, entry]));
+for (const id of [...providers.keys(), ...Object.keys(contracts)]) {
+  if (!byId.has(id)) throw Error('Metadata without an example: ' + id);
+}
+for (const entry of reference) {
+  if (!entry.id.endsWith('!')) continue;
+  const original = byId.get(entry.id.slice(0, -1));
+  if (!original) continue;
+  if (!entry.related.includes(original.id)) entry.related.push(original.id);
+  if (!original.related.includes(entry.id)) original.related.push(entry.id);
+}
