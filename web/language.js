@@ -1,3 +1,5 @@
+import { reference } from './reference.js';
+
 // Lightweight lexical hints only. The Wasm compiler is authoritative for syntax.
 const words = new Set(('def end if else elsif unless while until class module return begin rescue ensure ' +
   'break next nil true false puts print yield do case when for in then and or not super self raise').split(' '));
@@ -70,11 +72,14 @@ export function format(code) {
   return code.split('\n').map((line, i) => line.trim() ? '  '.repeat(levels[i] ?? 0) + line.trim() : '').join('\n');
 }
 
-const api = ('Array Hash String Integer Float Math Math.sqrt Math.sin Math.cos puts print gets ' +
-  'each each_with_index times map select length size attr_reader attr_accessor initialize ' +
-  'Screen.open Screen.clear Screen.loop Screen.circle Screen.rect Screen.line Screen.text Screen.image ' +
-  'Input.down? Input.pressed? Input.released? Terminal.read_key Terminal.wait_frame Terminal.sleep ' +
-  'Terminal.key_down? Terminal.key_pressed? Terminal.key_released? Terminal.millis Terminal.beep').split(' ');
+// Completion uses the same names as the reference. Instance methods follow
+// a receiver, whereas module and class calls retain their qualifier.
+const api = new Set(['attr_reader', 'initialize']);
+for (const { id, owner } of reference) {
+  if (/^[A-Z]/.test(owner)) api.add(owner);
+  const name = id.split('#').at(-1);
+  if (/^[A-Za-z_]\w*(?:\.\w+)?[!?]?$/.test(name)) api.add(name);
+}
 
 export function candidates(files, prefix) {
   const names = new Set([...words, ...api]);

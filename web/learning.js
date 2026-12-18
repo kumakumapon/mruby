@@ -12,10 +12,13 @@ function setupReference(select, editor) {
   const gems = get('gem-list');
   const dialog = get('learn-dialog');
   const normalize = value => value.normalize('NFKC').toLowerCase().replaceAll('#', '.');
+  const status = new Map(table.rows.map(([name, ...values]) => [name, values]));
   const entries = reference.map(entry => ({
     ...entry,
     name: normalize(entry.signature),
-    index: normalize([entry.category, entry.signature, entry.description, entry.source,
+    versions: status.get(entry.id),
+    resultType: table.resultTypes[entry.id],
+    index: normalize([entry.category, entry.signature, entry.description, entry.source, entry.gem, entry.exceptions,
       entry.mode === 'repl' ? 'REPL' : ''].join(' '))
   }));
   for (const name of new Set(entries.map(entry => entry.category))) {
@@ -29,9 +32,7 @@ function setupReference(select, editor) {
     pass: '例成功', error: '例エラー', defined: '登録', gem: '組込',
     tests: 'テスト', terminal: '対話', graphics: 'Canvas', null: '—'
   };
-  const key = entry => entry.signature.split(/[ (]/)[0];
-  const examples = new Map(entries.map(entry => [key(entry), entry]));
-  const status = new Map(table.rows.map(([name, ...values]) => [name, values]));
+  const examples = new Map(entries.map(entry => [entry.id, entry]));
   const packages = [...new Set(table.gems.flat())].sort().map(name =>
     [name, ...table.gems.map(names => names.includes(name) ? 'gem' : null)]);
   table.versions.forEach((version, i) => {
@@ -86,6 +87,58 @@ function setupReference(select, editor) {
       rows.rows.length + ' / ' + source.length + ' 件';
   }
 
+  function insertExample(code) {
+    const input = get('source');
+    if (input.readOnly) return;
+    const { selectionStart: start, selectionEnd: end, value } = input;
+    if (start !== end && !confirm('選択範囲を作例で置き換えますか？')) return;
+    const { files, active } = editor.current();
+    files.find(file => file.path === active).source = value.slice(0, start) + code + value.slice(end);
+    const error = validateProject(files, '');
+    if (error) return alert(error);
+    dialog.close();
+    editor.insert(code);
+  }
+
+  function detailsFor(entry) {
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = '仕様と関連 API';
+    details.append(summary);
+    details.ontoggle = () => {
+      if (!details.open || details.childElementCount > 1) return;
+      const spec = document.createElement('dl');
+      for (const [label, value] of [
+        ['所属', entry.owner + ' · ' + (entry.gem || (entry.mode === 'repl' ? '標準・組み込み' : 'Playground'))],
+        ['引数・ブロック', entry.parameters || 'この例では指定なし'],
+        ['戻り値', entry.returns],
+        ['例の最終値の型', entry.resultType],
+        ['例外の例', entry.exceptions]
+      ]) {
+        if (!value) continue;
+        const term = document.createElement('dt');
+        const text = document.createElement('dd');
+        term.textContent = label;
+        text.textContent = value;
+        spec.append(term, text);
+      }
+      details.append(spec);
+      for (const id of entry.related) {
+        const button = document.createElement('button');
+        button.textContent = id;
+        button.onclick = () => {
+          const target = examples.get(id);
+          category.value = target.category;
+          search.value = target.signature;
+          show();
+          search.focus();
+        };
+        details.append(button);
+      }
+    };
+    return details;
+  }
+
   function transfer({ mode, source, signature }) {
     if (mode === 'tests') {
       const tests = get('test-source');
@@ -125,7 +178,9 @@ function setupReference(select, editor) {
     // Prefer method names over incidental mentions inside other examples.
     const rank = entry => terms.filter(term => entry.name.includes(term)).length;
     found.sort((a, b) => rank(b) - rank(a));
-    get('api-count').textContent = 'API ' + found.length + ' / ' + entries.length + ' 件';
+    get('api-count').textContent = '作例 ' + found.length + ' / ' + entries.length +
+      ' 件 · 対応表 ' + table.rows.length + ' 項目中 ' +
+      (100 * entries.length / table.rows.length).toFixed(1) + '% に作例あり';
     list.replaceChildren();
     for (const entry of found) {
       const { signature, description, source, expected, mode } = entry;
@@ -133,7 +188,7 @@ function setupReference(select, editor) {
       const label = document.createElement('small');
       label.textContent = entry.category;
       if (mode === 'repl') {
-        label.textContent += ' · ' + status.get(key(entry)).map((value, i) =>
+        label.textContent += ' · ' + entry.versions.map((value, i) =>
           table.versions[i] + ' ' + labels[value]).join(' / ');
       }
       const name = document.createElement('code');
@@ -152,6 +207,14 @@ function setupReference(select, editor) {
         mode === 'tests' ? 'テスト欄に追加' : '新しい作業領域で開く';
       button.onclick = () => transfer(entry);
       row.append(label, name, info, sample, button);
+      if (mode === 'repl') {
+        const insert = document.createElement('button');
+        insert.textContent = 'エディターに挿入';
+        insert.disabled = get('source').readOnly;
+        insert.onclick = () => insertExample(source);
+        row.append(insert);
+      }
+      row.append(detailsFor(entry));
       if (['terminal', 'graphics'].includes(mode) && get(mode).disabled) {
         button.disabled = true;
         row.append('このブラウザーでは利用できません。');
