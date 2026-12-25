@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
+import { classifyGaps } from './api-coverage.mjs';
 
 const linked = resolve('build/web/linked');
 const { reference } = await import('data:text/javascript;base64,' + readFileSync('web/reference.js').toString('base64'));
@@ -12,7 +13,7 @@ const names = reference.map(entry => entry.id);
 assert.equal(new Set(names).size, names.length, 'Duplicate API name');
 
 const ids = new Set(names);
-assert(reference.length >= 800, 'Expected at least 800 documented APIs');
+assert(reference.length >= 1000, 'Expected at least 1000 documented APIs');
 for (const entry of reference) {
   for (const key of ['id', 'owner', 'category', 'signature', 'description', 'source']) {
     assert(entry[key]?.trim(), 'Missing ' + key + ' for ' + entry.signature);
@@ -102,5 +103,8 @@ const gems = ['build/web', 'build/compare40/build/web'].map(dir =>
 for (const entry of reference) {
   if (entry.gem) assert(gems[0].includes(entry.gem), 'Unknown gem: ' + entry.gem);
 }
-writeFileSync(linked + '/api-table.js', 'export const table = ' + JSON.stringify({ versions, rows, gems, resultTypes }) + ';\n');
+const gaps = classifyGaps(keys, ids);
+assert.equal(Object.keys(gaps).length + ids.size, rows.length);
+assert(examples.filter(entry => entry.errorSource).length >= 200, 'Expected at least 200 exception cases');
+writeFileSync(linked + '/api-table.js', 'export const table = ' + JSON.stringify({ versions, rows, gems, resultTypes, gaps }) + ';\n');
 console.log('API index', rows.length, 'entries,', checked.size, 'examples per console');

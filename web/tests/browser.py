@@ -1501,6 +1501,15 @@ def check_reference(browser, url, debug):
     counts = page.evaluate("""async debug => {
         const base = document.getElementById('app').src;
         const { reference } = await import(new URL('./reference.js', base));
+        const { table } = await import(new URL('./api-table.js', base));
+        const ids = new Set(reference.map(entry => entry.id));
+        const kinds = new Set(['candidate', 'shared', 'namespace', 'restricted', 'internal']);
+        for (const [id] of table.rows) {
+            const gap = table.gaps[id];
+            if (ids.has(id) === Boolean(gap)) throw Error('Coverage mismatch: ' + id);
+            if (gap && !kinds.has(gap.kind)) throw Error('Unknown policy: ' + id);
+            if (gap?.kind === 'shared' && !ids.has(gap.target)) throw Error('Missing target: ' + id);
+        }
         const { createSession } = await import(new URL('./runtime.js', base));
         const worker = new Worker(new URL('./study-worker.js', base), {type: 'module'});
         const counts = {};
@@ -1544,7 +1553,7 @@ def check_reference(browser, url, debug):
             return counts;
         } finally { worker.terminate(); }
     }""", debug)
-    assert counts["repl"] >= 797 and counts["terminal"] >= 14 and counts["graphics"] >= 11 and counts["tests"] >= 4
+    assert counts["repl"] >= 1041 and counts["terminal"] >= 14 and counts["graphics"] >= 11 and counts["tests"] >= 4
     expect(loc("#api-list article")).to_have_count(sum(counts.values()))
     loc("#api-matrix").click()
     expect(loc("#api-versions thead th")).to_have_text(["名前", "4.1.0", "4.0.0"])
@@ -1553,7 +1562,15 @@ def check_reference(browser, url, debug):
     loc("#api-support").select_option("examples")
     expect(loc("#api-rows tr")).to_have_count(sum(counts.values()))
     loc("#api-support").select_option("errors")
-    assert loc("#api-rows tr").count() >= 105
+    assert loc("#api-rows tr").count() >= 210
+    loc("#api-search").fill("Kernel.Integer ArgumentError")
+    expect(loc("#api-rows button")).to_have_text("Kernel.Integer")
+    loc("#api-rows button").click()
+    loc("#api-list summary").click()
+    expect(loc("#api-list .api-failure")).to_have_text('Kernel.Integer("102", 2)')
+    expect(loc("#api-list dl")).to_contain_text("ArgumentError")
+    expect(loc("#repl-log")).to_be_empty()
+    loc("#api-matrix").click()
     loc("#api-search").fill("Math.acos( Math::DomainError")
     expect(loc("#api-rows button")).to_have_text("Math.acos")
     loc("#api-rows button").click()
@@ -1572,12 +1589,42 @@ def check_reference(browser, url, debug):
     expect(loc("#api-list pre span")).to_have_text("=> [2]")
     loc("#api-reset").click()
     loc("#api-matrix").click()
+    loc("#api-support").select_option("missing")
+    missing = loc("#api-rows tr").count()
+    assert missing == len(names) - sum(counts.values())
+    total = 0
+    for kind in ["internal", "restricted", "candidate", "namespace", "shared"]:
+        loc("#api-support").select_option(kind)
+        expect(loc("#api-gap-guide")).to_be_visible()
+        total += loc("#api-rows tr").count()
+    assert total == missing
+    loc("#api-search").fill("Fixnum#times")
+    expect(loc("#api-rows small")).to_contain_text("Integer#times")
+    expect(loc("#api-rows td")).to_have_text(["登録", "登録"])
+    loc("#api-rows button").click()
+    expect(loc("#api-list code").first).to_contain_text("Integer#times")
+    expect(loc("#repl-log")).to_be_empty()
+    loc("#api-matrix").click()
+    loc("#api-support").select_option("namespace")
+    loc("#api-search").fill("Fixnum")
+    loc("#api-rows button").click()
+    expect(loc("#api-search")).to_have_value("Integer.")
+    expect(loc("#api-list code").first).to_contain_text("Integer")
+    loc("#api-matrix").click()
+    loc("#api-support").select_option("restricted")
+    loc("#api-search").fill("Regexp#encoding")
+    expect(loc("#api-rows small")).to_have_text("環境・状態に依存")
+    expect(loc("#api-rows button")).to_have_count(0)
+    loc("#api-reset").click()
+    expect(loc("#api-gap-guide")).to_be_hidden()
     loc("#api-support").select_option("common")
     loc("#api-search").fill("Array#count")
     expect(loc("#api-rows td")).to_have_text(["例成功", "例成功"])
     loc("#api-support").select_option("diff")
     expect(loc("#api-rows tr")).to_have_count(0)
     loc("#api-search").fill("MRUBY_PLATFORM")
+    expect(loc("#api-rows td")).to_have_text(["例成功", "例エラー"])
+    loc("#api-search").fill("GC.step_limit=")
     expect(loc("#api-rows td")).to_have_text(["登録", "—"])
     loc("#api-search").fill("Terminal.read_key")
     expect(loc("#api-rows td")).to_have_text(["対話", "対象外"])
