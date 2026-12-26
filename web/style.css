@@ -624,5 +624,8 @@ body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "o
 #api-list dd { margin: 0; }
 #api-list details button { font: .82rem var(--mono); margin-block: .2rem; }
 #learn-dialog #api-list .api-failure { border-left: .2rem solid #ff99a8; color: #ffcfda; }
+#api-list .api-legacy { border-left: .2rem solid #7de0be; padding-left: .8rem; margin: 1rem 0; }
+#api-list .api-legacy strong { color: #7de0be; }
+#api-list .api-legacy p { line-height: 1.6; margin: .5rem 0; }
 #api-gap-guide { font-size: .86rem; color: #acd0ff; }
 #api-rows small { display: block; font: .76rem/1.5 system-ui, sans-serif; color: #a1b9d9; }

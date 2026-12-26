@@ -100,6 +100,16 @@ self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exception
   let vm;
   try {
     const { default: createVM } = debug || terminal ? await import('./debug.mjs') : await import('./run.mjs');
+    // A module worker can bypass the service worker when streaming Wasm.
+    // Use this tab's cached bytes if its release has already left the server.
+    // Standalone HTML already supplies its own bytes.
+    if (!wasmBinary && self.caches) {
+      const base = new URL('.', import.meta.url);
+      const cacheName = 'mruby:' + new URL('../../', base).href + ':' + base.pathname.split('/').at(-2);
+      const url = new URL(debug || terminal ? 'debug.wasm' : 'run.wasm', base);
+      const hit = await caches.match(url, { cacheName }).catch(() => null);
+      if (hit) wasmBinary = new Uint8Array(await hit.arrayBuffer());
+    }
     if (canvas) {
       graphics = createGraphics(pixels => postMessage({ id, type: 'canvas', pixels }, [pixels.data.buffer]));
     }
