@@ -1509,6 +1509,11 @@ def check_offline(browser, url, root=None):
         expect(page.locator("#app")).to_have_attribute("src", "./assets/" + new + "/app.js")
     expect(source).to_have_value("puts " + result)
     page.locator("#learn").click()
+    page.locator("#api-search").fill("MRUBY_PLATFORM")
+    page.locator("#api-list summary").first.click()
+    page.locator(".run-legacy").click()
+    expect(page.locator(".legacy-result")).to_contain_text('"unknown"', timeout=15000)
+    expect(source).to_have_value("puts " + result)
     page.locator('[data-tool="compare"]').click()
     page.locator("#run-compare").click()
     expect(page.locator("#legacy-result")).to_contain_text(result, timeout=15000)
@@ -1607,15 +1612,53 @@ def check_reference(browser, url, debug):
         } finally { worker.terminate(); legacy.terminate(); }
     }""", debug)
     assert counts["repl"] >= 1048 and counts["terminal"] >= 14 and counts["graphics"] >= 11 and counts["tests"] >= 4
-    expect(loc("#api-list article")).to_have_count(sum(counts.values()))
+    # Traverse every page. A bounded DOM must not hide or duplicate results.
+    def page_names(matrix=True):
+        return page.evaluate("""matrix => {
+            const names = [];
+            const size = matrix ? 60 : 24;
+            const selector = matrix ? '#api-rows th' : '#api-list article > code';
+            const pager = document.getElementById('api-page');
+            const next = document.getElementById('api-next');
+            const pages = Math.max(1, pager.length);
+            for (let i = 0; i < pages; i++) {
+                const nodes = [...document.querySelectorAll(selector)];
+                if (nodes.length > size || (i < pages - 1 && nodes.length !== size))
+                    throw Error('Incorrect page size: ' + nodes.length);
+                names.push(...nodes.map(el => el.firstChild.textContent));
+                if (i < pages - 1) next.click();
+            }
+            if (pages > 1 && !next.disabled) throw Error('Missing last page boundary');
+            return names;
+        }""", matrix)
+
+    expect(loc("#api-prev")).to_be_disabled()
+    signatures = page_names(False)
+    assert len(signatures) == len(set(signatures)) == sum(counts.values())
+    loc("#api-page").select_option("0")
+    loc("#api-forward").click()
+    expect(loc("#api-page")).to_be_focused()
+    expect(loc("#api-list article > code").first).to_have_text(signatures[24])
+    loc("#api-prev").click()
+    expect(loc("#api-list article > code").first).to_have_text(signatures[0])
     loc("#api-matrix").click()
+    expect(loc("#api-list")).to_be_empty()
     expect(loc("#api-versions thead th")).to_have_text(["名前", "4.1.0", "4.0.0"])
-    names = loc("#api-rows th").all_text_contents()
+    names = page_names()
     assert len(names) == len(set(names)) and len(names) >= 1200
     loc("#api-support").select_option("examples")
-    expect(loc("#api-rows tr")).to_have_count(sum(counts.values()))
+    assert len(page_names()) == sum(counts.values())
     loc("#api-support").select_option("errors")
-    assert loc("#api-rows tr").count() >= 217
+    error_names = page_names()
+    assert len(error_names) == len(set(error_names)) >= 300
+    loc("#api-search").fill("Array#fill RangeError")
+    expect(loc("#api-pages")).to_be_hidden()
+    loc("#api-rows button").click()
+    expect(loc("#api-rows")).to_be_empty()
+    loc("#api-list summary").click()
+    expect(loc(".api-failure")).to_have_text("[1, 2].fill(:x, -4..0)")
+    expect(loc("#repl-log")).to_be_empty()
+    loc("#api-matrix").click()
     loc("#api-search").fill("Kernel.Integer ArgumentError")
     expect(loc("#api-rows button")).to_have_text("Kernel.Integer")
     loc("#api-rows button").click()
@@ -1625,10 +1668,32 @@ def check_reference(browser, url, debug):
     expect(loc("#repl-log")).to_be_empty()
     expect(loc("#api-list .api-legacy")).to_contain_text("NoMethodError")
     expect(loc("#api-list .api-legacy pre")).to_have_text(['p Integer("ff", 16)', '255'])
+    expect(loc(".legacy-result")).to_be_empty()
+    original = loc("#source").input_value()
+    # Stop synchronously before the Worker replies, then run in a fresh VM.
+    page.evaluate("""() => {
+        document.querySelector('.run-legacy').click();
+        document.getElementById('learn-stop').click();
+    }""")
+    expect(loc(".legacy-result")).to_contain_text("停止")
+    # An aborted request must not overwrite progress on an immediate retry.
+    page.evaluate("""async () => {
+        const play = document.querySelector('.run-legacy');
+        play.click();
+        document.getElementById('learn-stop').click();
+        play.click();
+        await Promise.resolve();
+        if (!document.querySelector('.legacy-result').textContent.includes('処理中'))
+            throw Error('Stale status after retry');
+    }""")
+    expect(loc(".legacy-result")).to_have_text("実行結果\n255", timeout=15000)
+    expect(loc("#source")).to_have_value(original)
+    expect(loc("#repl-log")).to_be_empty()
+    expect(loc("#console")).to_be_empty()
     loc("#api-matrix").click()
     loc("#api-search").fill("")
     loc("#api-support").select_option("legacy")
-    expect(loc("#api-rows tr")).to_have_count(126)
+    assert len(page_names()) == 126
     loc("#api-search").fill("Module#deprecate_constant NoMethodError")
     expect(loc("#api-rows td")).to_have_text(["例成功", "例エラー"])
     loc("#api-rows button").click()
@@ -1656,13 +1721,13 @@ def check_reference(browser, url, debug):
     loc("#api-reset").click()
     loc("#api-matrix").click()
     loc("#api-support").select_option("missing")
-    missing = loc("#api-rows tr").count()
+    missing = len(page_names())
     assert missing == len(names) - sum(counts.values())
     total = 0
     for kind in ["internal", "restricted", "candidate", "namespace", "shared"]:
         loc("#api-support").select_option(kind)
         expect(loc("#api-gap-guide")).to_be_visible()
-        total += loc("#api-rows tr").count()
+        total += len(page_names())
     assert total == missing
     loc("#api-search").fill("Fixnum#times")
     expect(loc("#api-rows small")).to_contain_text("Integer#times")
@@ -1719,6 +1784,8 @@ def check_reference(browser, url, debug):
     expect(loc("#api-list dl")).to_contain_text("ArgumentError")
     expect(loc("#api-list pre span")).to_have_text("=> 4")
     page.keyboard.press("Escape")
+    expect(loc("#api-list")).to_be_empty()
+    expect(loc("#api-rows")).to_be_empty()
     loc("#source").fill("puts old")
     loc("#source").evaluate("el => el.setSelectionRange(5, 8)")
     loc("#learn").click()
@@ -1741,7 +1808,7 @@ def check_reference(browser, url, debug):
     loc("#api-reset").click()
     loc("#api-search").fill("Kernel.Integer 非公開")
     loc("#api-list summary").click()
-    loc("#api-list .api-legacy button").click()
+    loc("#api-list .api-legacy button").filter(has_text="代替コードを挿入").click()
     expect(loc("#source")).to_have_value('p Integer("ff", 16)')
     expect(loc("body")).to_have_attribute("data-state", "idle")
     loc("#learn").click()
@@ -1753,7 +1820,8 @@ def check_reference(browser, url, debug):
     loc("#api-search").fill("no_such_api")
     expect(loc("#api-list")).to_contain_text("該当する項目がありません")
     loc("#api-reset").click()
-    expect(loc("#api-list article")).to_have_count(sum(counts.values()))
+    expect(loc("#api-list article")).to_have_count(24)
+    expect(loc("#api-count")).to_contain_text(f"作例 {sum(counts.values())} / {sum(counts.values())}")
     loc("#api-search").fill("assert_equal(")
     expect(loc("#api-list article code").first).to_contain_text("assert_equal(")
     loc("#api-list button").first.click()
@@ -1871,6 +1939,95 @@ test("例外") { assert_raises(RuntimeError) { raise "sample" } }'''
     print("PASS reference, stateful REPL, tests, Prism tree, bytecode and version comparison")
 
 
+def check_touch(browser, url):
+    """Exercise emulated touch and small screens in an isolated context."""
+    page = browser.new_page(viewport={"width": 390, "height": 844}, has_touch=True,
+                            is_mobile=True, device_scale_factor=2)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(url)
+    loc = page.locator
+    source = loc("#source")
+    source.tap()
+    source.fill("puts 6 * 7")
+    loc("#run").tap()
+    expect(loc("#console")).to_have_text("42")
+    expect(loc("#save-status")).to_contain_text("保存済み")
+    page.reload()
+    expect(source).to_have_value("puts 6 * 7")
+    loc("#learn").tap()
+    expect(loc("#api-list article").first).to_be_visible()
+    print("PASS touch run and saved draft")
+
+    # Small portrait and rotated landscape, including just above the 660px layout breakpoint.
+    for w, h in [(320, 568), (360, 640), (390, 844), (412, 915), (568, 320), (667, 375), (844, 390)]:
+        page.set_viewport_size({"width": w, "height": h})
+        wide = page.evaluate("""() => ['html', '.actions', '#learn-dialog', '#examples'].filter(
+            selector => {
+                const el = document.querySelector(selector);
+                return el.scrollWidth > el.clientWidth + 1;
+            })""")
+        assert not wide, (w, h, wide)
+    page.set_viewport_size({"width": 390, "height": 844})
+
+    def touch_target(selector):
+        box = loc(selector).first.bounding_box()
+        assert box and min(box["width"], box["height"]) >= 44, (selector, box)
+
+    def check_page(selector, count):
+        rows = loc(selector)
+        expect(rows).to_have_count(count)
+        first = rows.first.text_content()
+        touch_target("#api-next")
+        touch_target("#api-prev")
+        loc("#api-next").tap()
+        expect(rows.first).not_to_have_text(first)
+        expect(rows).to_have_count(count)
+        loc("#api-prev").tap()
+        expect(rows.first).to_have_text(first)
+
+    touch_target('#learn-dialog button[aria-label="閉じる"]')
+    touch_target('#learn-tabs [data-tool="api-reference"]')
+    check_page("#api-list article > code", 24)
+    loc("#api-search").tap()
+    loc("#api-search").fill("Kernel.Integer ArgumentError")
+    loc("#api-list summary").tap()
+    expect(loc(".api-failure")).to_have_text('Kernel.Integer("102", 2)')
+    expect(loc("#repl-log")).to_be_empty()
+    loc("#api-reset").tap()
+    loc("#api-matrix").tap()
+    check_page("#api-rows tr", 60)
+    loc("#api-support").select_option("legacy")
+    loc("#api-search").tap()
+    loc("#api-search").fill("String#scan")
+    touch_target("#api-rows button")
+    loc("#api-rows button").tap()
+    result = loc(".api-legacy .legacy-result")
+    expect(result).not_to_contain_text('["12", "34"]')
+    touch_target(".api-legacy .run-legacy")
+    loc(".api-legacy .run-legacy").tap()
+    expect(result).to_contain_text('["12", "34"]', timeout=15_000)
+    expect(loc("#repl-log")).to_be_empty()
+    expect(source).to_have_value("puts 6 * 7")
+    loc('#learn-dialog button[aria-label="閉じる"]').tap()
+    expect(loc("#console")).to_be_empty()
+    page.reload()
+    expect(source).to_have_value("puts 6 * 7")
+    print("PASS portrait and landscape, pagination, exceptions and isolated legacy execution")
+
+    if loc("#terminal").is_enabled():
+        loc("#terminal").tap()
+        source.fill('print "key:"; puts Terminal.read_key')
+        loc("#run").tap()
+        expect(loc("#console")).to_contain_text("key:")
+        loc('#terminal-keys [data-key="x"]').tap()
+        expect(loc("#console")).to_contain_text("key:x")
+        expect(loc('#terminal-keys .held')).to_have_count(0)
+        print("PASS terminal touch key")
+    assert not errors, errors
+    page.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser", choices=["chromium", "firefox", "webkit"], default="chromium")
@@ -1944,6 +2101,8 @@ def main():
         check_reference(browser, url, debug)
         check_learning(browser, url)
         check_publish(browser, url)
+        if args.browser in ("chromium", "webkit"):
+            check_touch(browser, url)
         if args.url:
             check_offline(browser, url)
         else:

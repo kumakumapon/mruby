@@ -250,7 +250,7 @@ a:hover { color: white; }
 }
 @media (max-width: 930px) {
   body { padding: 0 .75rem; }
-  .actions { width: 100%; }
+  .actions { width: 100%; flex-wrap: wrap; }
   .actions button { flex: auto; }
   #projects { width: min(14rem, 50vw); }
   main { height: auto; grid-template-columns: 1fr 1fr; grid-template-rows: 50dvh 12rem auto;
@@ -583,7 +583,12 @@ body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "o
 .versions > div { min-width: 0; }
 #api-reference .api-filters { display: flex; gap: .5rem; flex-wrap: wrap; }
 #api-search { flex: 1 1 16rem; }
-#api-category, #api-support { color: inherit; border: 1px solid #485873; border-radius: .4rem; background: #0c111b; padding: .45rem; }
+#api-category, #api-support, #api-page { color: inherit; border: 1px solid #485873; border-radius: .4rem; background: #0c111b; padding: .45rem; }
+.api-results, .api-pager:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; }
+.api-results { justify-content: space-between; margin: .6rem 0; gap: .5rem; }
+#api-count { margin: 0; }
+.api-pager { gap: .45rem; font-size: .85rem; }
+#api-bottom { justify-content: center; margin: .6rem 0; }
 #api-list small { display: inline-block; margin-right: .6rem; color: #acd0ff; }
 #learn-dialog #api-list pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 #api-list pre span { color: #a1b9d9; }
@@ -627,5 +632,27 @@ body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "o
 #api-list .api-legacy { border-left: .2rem solid #7de0be; padding-left: .8rem; margin: 1rem 0; }
 #api-list .api-legacy strong { color: #7de0be; }
 #api-list .api-legacy p { line-height: 1.6; margin: .5rem 0; }
+#api-list .api-legacy button { font: 600 .82rem system-ui, sans-serif; }
+#api-list .run-legacy { background: #7de0be; color: #10221e; }
+#api-list .legacy-result:not(:empty) {
+  display: block; margin-top: .5rem; padding: .7rem; font: .85rem/1.6 var(--mono);
+  white-space: pre-wrap; background: #0c111b; border-radius: .4rem;
+}
 #api-gap-guide { font-size: .86rem; color: #acd0ff; }
 #api-rows small { display: block; font: .76rem/1.5 system-ui, sans-serif; color: #a1b9d9; }
+@media (max-width: 420px) {
+  .actions { grid-template-columns: 1.35fr 1fr 1.1fr; }
+  .actions button, #examples, #learn, #check { grid-column: auto; }
+  .actions button svg { display: none; }
+  #api-pages { width: 100%; justify-content: space-between; }
+}
+@media (pointer: coarse) {
+  .actions button, #learn-dialog button, #api-reference select, #api-search { min-height: 44px; }
+  #learn-dialog button { min-width: 44px; }
+  #api-search { font-size: 1rem; }
+  #api-versions button { width: 100%; justify-content: flex-start; }
+  #learn-tabs { top: 2.25rem; }
+}
+@media (max-height: 480px) {
+  #learn-tabs { position: static; }
+}

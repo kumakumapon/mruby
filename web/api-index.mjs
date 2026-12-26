@@ -127,7 +127,7 @@ const gaps = classifyGaps(keys, ids);
 assert.equal(Object.keys(gaps).length + ids.size, rows.length);
 assert.equal(Object.keys(legacy).length, alternatives.size, 'Obsolete 4.0.0 alternatives');
 const errors = examples.filter(entry => entry.errorSource).length;
-assert(errors >= 217, 'Expected at least 217 exception cases');
+assert(errors >= 300, 'Expected at least 300 exception cases');
 const table = { versions, rows, gems, resultTypes, gaps, legacy };
 writeFileSync(linked + '/api-table.js', 'export const table = ' + JSON.stringify(table) + ';\n');
 console.log('API index', rows.length, 'entries,', checked.size, 'examples per console,',

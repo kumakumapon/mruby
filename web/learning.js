@@ -5,7 +5,7 @@ import { validateProject } from './runtime.js';
 
 const get = id => document.getElementById(id);
 
-function setupReference(select, editor) {
+function setupReference(select, editor, run) {
   const search = get('api-search');
   const category = get('api-category');
   const list = get('api-list');
@@ -32,6 +32,10 @@ function setupReference(select, editor) {
   const matrix = get('api-matrix');
   const support = get('api-support');
   const versions = get('api-versions');
+  const rows = get('api-rows');
+  const pages = get('api-pages');
+  const page = get('api-page');
+  const bottom = get('api-bottom');
   const labels = {
     pass: '例成功', error: '例エラー', defined: '登録', gem: '組込',
     tests: 'テスト', terminal: '対話', graphics: 'Canvas', null: '—'
@@ -56,6 +60,31 @@ function setupReference(select, editor) {
     versions.querySelectorAll('th')[i + 1].textContent = version;
   });
 
+  // Filter the full catalogue, but only create nodes for the current page.
+  // Keep the selector stable while paging, including for keyboard navigation.
+  function visible(items, size, index) {
+    const count = Math.ceil(items.length / size);
+    pages.hidden = bottom.hidden = count < 2;
+    if (count < 2) {
+      page.replaceChildren();
+      return items;
+    }
+    if (page.length !== count) {
+      page.replaceChildren(...Array.from({ length: count }, (_, i) =>
+        new Option((i + 1) + ' / ' + count + ' ページ', i)));
+    }
+    page.selectedIndex = index;
+    get('api-prev').disabled = get('api-back').disabled = index === 0;
+    get('api-next').disabled = get('api-forward').disabled = index === count - 1;
+    bottom.querySelector('span').textContent = page.selectedOptions[0].textContent;
+    return items.slice(index * size, (index + 1) * size);
+  }
+
+  function release() {
+    list.replaceChildren();
+    rows.replaceChildren();
+  }
+
   function toggleMatrix() {
     versions.hidden = !versions.hidden;
     matrix.setAttribute('aria-pressed', String(!versions.hidden));
@@ -67,25 +96,27 @@ function setupReference(select, editor) {
     show();
   }
 
-  function showMatrix(terms) {
+  function showMatrix(terms, index) {
     const source = support.value === 'gems' ? packages : table.rows;
     const policy = policies[support.value];
     const guide = get('api-gap-guide');
     guide.hidden = !policy;
     guide.textContent = policy?.[1] || '';
-    const rows = get('api-rows');
-    rows.replaceChildren();
-    for (const [name, current, legacy] of source) {
+    const found = source.filter(([name, current, legacy]) => {
       const example = examples.get(name);
       const gap = table.gaps[name];
-      if (policy && (!gap || (support.value !== 'missing' && support.value !== gap.kind))) continue;
-      if (support.value === 'examples' && !example) continue;
-      if (support.value === 'errors' && !example?.errorSource) continue;
-      if (support.value === 'legacy' && !example?.legacy) continue;
-      if (support.value === 'diff' && current === legacy) continue;
-      if (support.value === 'common' && !(current && legacy && legacy !== 'error')) continue;
-      const index = example ? example.index : normalize(name);
-      if (!terms.every(term => index.includes(term))) continue;
+      if (policy && (!gap || (support.value !== 'missing' && support.value !== gap.kind))) return false;
+      if (support.value === 'examples' && !example) return false;
+      if (support.value === 'errors' && !example?.errorSource) return false;
+      if (support.value === 'legacy' && !example?.legacy) return false;
+      if (support.value === 'diff' && current === legacy) return false;
+      if (support.value === 'common' && !(current && legacy && legacy !== 'error')) return false;
+      const text = example ? example.index : normalize(name);
+      return terms.every(term => text.includes(term));
+    });
+    for (const [name, current, legacy] of visible(found, 60, index)) {
+      const example = examples.get(name);
+      const gap = table.gaps[name];
       const row = rows.insertRow();
       const title = document.createElement('th');
       title.scope = 'row';
@@ -123,7 +154,7 @@ function setupReference(select, editor) {
     }
     get('api-scroll').scrollTop = 0;
     get('api-count').textContent = (source === packages ? 'mrbgem ' : 'API ') +
-      rows.rows.length + ' / ' + source.length + ' 件';
+      found.length + ' / ' + source.length + ' 件';
   }
 
   function insertExample(code) {
@@ -145,7 +176,7 @@ function setupReference(select, editor) {
     summary.textContent = entry.legacy ? '仕様と関連 API · 4.0.0 代替例' : '仕様と関連 API';
     details.append(summary);
     details.ontoggle = () => {
-      if (!details.open || details.childElementCount > 1) return;
+      if (!details.isConnected || !details.open || details.childElementCount > 1) return;
       const spec = document.createElement('dl');
       for (const [label, value] of [
         ['所属', entry.owner + ' · ' + (entry.gem || (entry.mode === 'repl' ? '標準・組み込み' : 'Playground'))],
@@ -182,13 +213,25 @@ function setupReference(select, editor) {
         code.setAttribute('aria-label', '4.0.0 の代替コード');
         const result = document.createElement('pre');
         result.textContent = output;
+        const play = document.createElement('button');
+        play.className = 'run-legacy';
+        play.textContent = '4.0.0 で実行';
+        const actual = document.createElement('output');
+        actual.className = 'legacy-result';
+        actual.setAttribute('aria-label', '4.0.0 実行結果');
+        play.onclick = () => {
+          const files = [{ path: 'main.rb', source }];
+          run('compare', { files, stdin: '', legacy: true }, ({ text, status }) => {
+            actual.textContent = (status ? 'エラー' : '実行結果') + '\n' + text.trimEnd();
+          }, actual);
+        };
         const insert = document.createElement('button');
         insert.textContent = '代替コードを挿入';
         insert.disabled = get('source').readOnly;
         insert.onclick = () => insertExample(source);
         const hint = document.createElement('p');
-        hint.textContent = '空の作業領域に挿入し、「バージョン比較」で 4.0.0 を選んで実行できます。';
-        note.append(title, cause, code, '4.0.0 での出力', result, insert, hint);
+        hint.textContent = '実行するのはこの代替コードだけです。編集中のファイルや標準入力は使いません。';
+        note.append(title, cause, code, '4.0.0 での出力例', result, play, insert, actual, hint);
         details.append(note);
       }
       for (const id of entry.related) {
@@ -233,10 +276,11 @@ function setupReference(select, editor) {
     }
   }
 
-  function show() {
+  function show(index = 0) {
     const terms = normalize(search.value.trim()).split(/\s+/);
     dialog.scrollTop = 0;
-    if (!versions.hidden) return showMatrix(terms);
+    release();
+    if (!versions.hidden) return showMatrix(terms, index);
     const matches = activeGems.filter(name => terms.every(term => name.includes(term)));
     gems.querySelector('summary').textContent = '組み込み mrbgem · ' + matches.length + ' / ' + activeGems.length;
     gems.querySelector('pre').textContent = matches.join('\n');
@@ -247,12 +291,11 @@ function setupReference(select, editor) {
     const query = normalize(search.value.trim());
     const rank = entry => entry.name === query ? terms.length + 1 :
       terms.filter(term => entry.name.includes(term)).length;
-    found.sort((a, b) => rank(b) - rank(a));
+    if (query) found.sort((a, b) => rank(b) - rank(a));
     get('api-count').textContent = '作例 ' + found.length + ' / ' + entries.length +
       ' 件 · 対応表 ' + table.rows.length + ' 項目中 ' +
       (100 * entries.length / table.rows.length).toFixed(1) + '% に作例あり';
-    list.replaceChildren();
-    for (const entry of found) {
+    for (const entry of visible(found, 24, index)) {
       const { signature, description, source, expected, mode } = entry;
       const row = document.createElement('article');
       const label = document.createElement('small');
@@ -294,13 +337,20 @@ function setupReference(select, editor) {
     if (!found.length && !matches.length) list.textContent = '該当する項目がありません。';
   }
   matrix.onclick = toggleMatrix;
-  search.oninput = category.onchange = support.onchange = show;
+  search.oninput = category.onchange = support.onchange = () => show();
+  page.onchange = () => show(page.selectedIndex);
+  function movePage(offset) {
+    show(page.selectedIndex + offset);
+    page.focus({ preventScroll: true });
+  }
+  get('api-prev').onclick = get('api-back').onclick = () => movePage(-1);
+  get('api-next').onclick = get('api-forward').onclick = () => movePage(1);
   get('api-reset').onclick = () => {
     search.value = category.value = support.value = '';
     show();
     search.focus();
   };
-  return show;
+  return { show, release };
 }
 
 export function setupLearning(editor) {
@@ -313,7 +363,7 @@ export function setupLearning(editor) {
   const log = get('repl-log');
   const tests = get('test-source');
   const jobs = new Map();
-  let repl, busy = false, generation = 0;
+  let repl, activeOutput, generation = 0;
 
   function select(tool) {
     for (const tab of tabs) {
@@ -321,14 +371,18 @@ export function setupLearning(editor) {
       tab.setAttribute('aria-pressed', selected);
       get(tab.dataset.tool).hidden = !selected;
     }
+    if (tool === 'api-reference') catalogue.show();
+    else catalogue.release();
     note.textContent = '';
   }
   tabs.forEach(tab => { tab.onclick = () => select(tab.dataset.tool); });
-  const showReference = setupReference(select, editor);
+  const catalogue = setupReference(select, editor, run);
 
-  function lock(value) {
-    busy = value;
+  function setRunning(output) {
+    activeOutput = output;
+    const value = Boolean(output);
     stop.disabled = !value;
+    get('api-reference').inert = value;
     for (const control of dialog.querySelectorAll('nav button, .lab-actions button, select, textarea')) {
       control.disabled = value;
     }
@@ -337,8 +391,8 @@ export function setupLearning(editor) {
   function cancel() {
     generation++;
     for (const abort of jobs.values()) abort();
-    lock(false);
-    note.textContent = '停止しました。';
+    if (activeOutput) activeOutput.textContent = '停止しました。';
+    setRunning(null);
   }
   stop.onclick = cancel;
   function reset() {
@@ -347,10 +401,14 @@ export function setupLearning(editor) {
     input.value = log.textContent = note.textContent = '';
   }
   get('repl-reset').onclick = reset;
-  dialog.onclose = () => { cancel(); reset(); };
+  dialog.onclose = () => {
+    if (dialog.open) return;
+    cancel();
+    reset();
+    catalogue.release();
+  };
   get('learn').onclick = () => {
     select('api-reference');
-    showReference();
     get('inspect-file').textContent = editor.current().active;
     for (const id of ['inspect-output', 'inspect-guide', 'test-output', 'test-status', 'compare-status',
       'current-result', 'legacy-result']) get(id).textContent = '';
@@ -379,24 +437,24 @@ export function setupLearning(editor) {
     });
   }
 
-  async function run(action, request, display) {
-    if (busy) return;
+  async function run(action, request, display, progress = note) {
+    if (activeOutput) return;
     const error = validateProject(request.files ?? [{ path: 'main.rb', source: request.source }], request.stdin ?? '');
     if (error || request.tests?.includes('\0')) {
-      note.textContent = error || 'テストに NUL 文字は使えません。';
+      progress.textContent = error || 'テストに NUL 文字は使えません。';
       return;
     }
     const id = ++generation;
-    lock(true);
-    note.textContent = '処理中…';
+    setRunning(progress);
+    progress.textContent = '処理中…';
     try {
       const result = await execute({ action, ...request });
       if (generation !== id) return;
       note.textContent = result.status ? 'エラー' : '';
       display(result);
     } catch (e) {
-      if (generation === id) note.textContent = e.message;
-    } finally { if (generation === id) lock(false); }
+      if (generation === id) progress.textContent = e.message;
+    } finally { if (generation === id) setRunning(null); }
   }
 
   function selectedSource() {
@@ -445,12 +503,12 @@ export function setupLearning(editor) {
     };
   }
   get('run-compare').onclick = async () => {
-    if (busy) return;
+    if (activeOutput) return;
     const { files, stdin } = editor.current();
     const error = validateProject(files, stdin);
     if (error) { note.textContent = error; return; }
     const id = ++generation;
-    lock(true);
+    setRunning(note);
     note.textContent = '実行中…';
     get('compare-status').textContent = '';
     const versions = ['current', 'legacy'].filter(key => {
@@ -473,6 +531,6 @@ export function setupLearning(editor) {
         ? '実行状態と出力は同じです。' : '実行状態または出力に違いがあります。';
     }
     note.textContent = '';
-    lock(false);
+    setRunning(null);
   };
 }
