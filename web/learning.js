@@ -33,6 +33,19 @@ function setupReference(select, editor) {
     pass: '例成功', error: '例エラー', defined: '登録', gem: '組込',
     tests: 'テスト', terminal: '対話', graphics: 'Canvas', null: '—'
   };
+  const policies = {
+    missing: ['専用作例なし', '名前の下に掲載方針を表示します。下線のある名前から関連する作例を開けます。'],
+    candidate: ['追加候補', '独立した作例を検討している項目です。'],
+    shared: ['既存作例を参照', '別名や共通する呼び出し方を確認できる作例に移動します。'],
+    namespace: ['クラス・モジュール', '名前を選ぶと、そのクラスやモジュールに関連する作例を検索します。'],
+    restricted: ['環境・状態に依存', '実行環境の制約や、VM 全体への影響を考慮して、専用作例を見送っています。'],
+    internal: ['内部処理用', '内部用の値や初期化処理は、通常の呼び出し例の対象外です。']
+  };
+  const gaps = Object.values(table.gaps);
+  for (const [kind, [label]] of Object.entries(policies)) {
+    const count = kind === 'missing' ? gaps.length : gaps.filter(gap => gap.kind === kind).length;
+    get('api-gap-options').append(new Option(label + '（' + count + '）', kind));
+  }
   const examples = new Map(entries.map(entry => [entry.id, entry]));
   const packages = [...new Set(table.gems.flat())].sort().map(name =>
     [name, ...table.gems.map(names => names.includes(name) ? 'gem' : null)]);
@@ -53,10 +66,16 @@ function setupReference(select, editor) {
 
   function showMatrix(terms) {
     const source = support.value === 'gems' ? packages : table.rows;
+    const policy = policies[support.value];
+    const guide = get('api-gap-guide');
+    guide.hidden = !policy;
+    guide.textContent = policy?.[1] || '';
     const rows = get('api-rows');
     rows.replaceChildren();
     for (const [name, current, legacy] of source) {
       const example = examples.get(name);
+      const gap = table.gaps[name];
+      if (policy && (!gap || (support.value !== 'missing' && support.value !== gap.kind))) continue;
       if (support.value === 'examples' && !example) continue;
       if (support.value === 'errors' && !example?.errorSource) continue;
       if (support.value === 'diff' && current === legacy) continue;
@@ -66,17 +85,24 @@ function setupReference(select, editor) {
       const row = rows.insertRow();
       const title = document.createElement('th');
       title.scope = 'row';
-      if (example) {
+      const target = example || examples.get(gap?.target);
+      if (target || gap?.kind === 'namespace') {
         const link = document.createElement('button');
         link.textContent = name;
         link.onclick = () => {
-          search.value = example.signature;
-          category.value = example.category;
+          const owner = name === 'Fixnum' ? 'Integer' : name;
+          search.value = target ? target.signature : owner + (owner === 'Thread::Backtrace' ? '::' : '.');
+          category.value = target?.category || '';
           toggleMatrix();
           search.focus();
         };
         title.append(link);
       } else title.textContent = name;
+      if (gap) {
+        const note = document.createElement('small');
+        note.textContent = gap.target ? '→ ' + gap.target : policies[gap.kind][0];
+        title.append(note);
+      }
       row.append(title);
       for (const value of [current, legacy]) {
         const cell = row.insertCell();
