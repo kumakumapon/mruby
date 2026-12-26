@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 import { classifyGaps } from './api-coverage.mjs';
+import { alternatives } from './legacy-examples.mjs';
 
 const linked = resolve('build/web/linked');
 const { reference } = await import('data:text/javascript;base64,' + readFileSync('web/reference.js').toString('base64'));
@@ -13,7 +14,7 @@ const names = reference.map(entry => entry.id);
 assert.equal(new Set(names).size, names.length, 'Duplicate API name');
 
 const ids = new Set(names);
-assert(reference.length >= 1000, 'Expected at least 1000 documented APIs');
+assert(reference.length >= 1077, 'Expected at least 1077 documented APIs');
 for (const entry of reference) {
   for (const key of ['id', 'owner', 'category', 'signature', 'description', 'source']) {
     assert(entry[key]?.trim(), 'Missing ' + key + ' for ' + entry.signature);
@@ -70,8 +71,21 @@ async function consoleVM(kind) {
 const consoles = await Promise.all(kinds.map(consoleVM));
 const versions = consoles.map(run => run('puts MRUBY_VERSION').output.trim());
 assert.deepEqual(versions, ['4.1.0', '4.0.0']);
+
+// Query the exception class in a fresh VM instead of parsing a backtrace
+// (which can include changing object addresses and paths).
+function raisedClass(run, source, id) {
+  const failure = run('begin\n' + source +
+    '\nrescue Exception => error\nputs ""\nputs error.class\nelse\nputs "no exception"\nend');
+  assert.equal(failure.status, 0, id);
+  const type = failure.output.trimEnd().split('\n').at(-1);
+  assert(/^[A-Z]\w*(?:::[A-Z]\w*)*$/.test(type), 'Missing exception: ' + id);
+  return type;
+}
+
 // Validate the transcript in the same persistent REPL used by the browser.
 const resultTypes = {};
+const legacy = {};
 const checked = new Map(examples.map(entry => {
   const results = consoles.map(run => run(entry.source).status === 0);
   assert(results[0], 'Current example failed: ' + entry.signature);
@@ -84,11 +98,17 @@ const checked = new Map(examples.map(entry => {
   resultTypes[entry.id] = type.output.trimEnd().split('\n').at(-1);
   assert(/^[A-Z]\w*(?:::[A-Z]\w*)*$/.test(resultTypes[entry.id]), entry.id);
   if (entry.errorSource) {
-    // Only the build runs the intentionally failing call, in a fresh current VM.
-    const failure = consoles[0]('begin\n' + entry.errorSource +
-      '\nrescue Exception => error\nputs error.class\nend');
-    assert.equal(failure.status, 0, entry.id);
-    assert.equal(failure.output.trim(), entry.errorType, 'Unexpected exception: ' + entry.id);
+    assert.equal(raisedClass(consoles[0], entry.errorSource, entry.id), entry.errorType, entry.id);
+  }
+  if (!results[1]) {
+    const note = alternatives.get(entry.id);
+    assert(note?.reason.trim() && note.source.trim(), 'Missing 4.0.0 alternative: ' + entry.id);
+    const error = raisedClass(consoles[1], entry.source, entry.id);
+    const retry = consoles[1](note.source);
+    assert.equal(retry.status, 0, '4.0.0 alternative failed: ' + entry.id);
+    const output = retry.output.trimEnd();
+    assert.equal(output, note.expected ?? entry.expected.replace(/^=> /m, ''), entry.id);
+    legacy[entry.id] = { error, reason: note.reason, source: note.source, output };
   }
   return [entry.id, results];
 }));
@@ -105,6 +125,10 @@ for (const entry of reference) {
 }
 const gaps = classifyGaps(keys, ids);
 assert.equal(Object.keys(gaps).length + ids.size, rows.length);
-assert(examples.filter(entry => entry.errorSource).length >= 200, 'Expected at least 200 exception cases');
-writeFileSync(linked + '/api-table.js', 'export const table = ' + JSON.stringify({ versions, rows, gems, resultTypes, gaps }) + ';\n');
-console.log('API index', rows.length, 'entries,', checked.size, 'examples per console');
+assert.equal(Object.keys(legacy).length, alternatives.size, 'Obsolete 4.0.0 alternatives');
+const errors = examples.filter(entry => entry.errorSource).length;
+assert(errors >= 217, 'Expected at least 217 exception cases');
+const table = { versions, rows, gems, resultTypes, gaps, legacy };
+writeFileSync(linked + '/api-table.js', 'export const table = ' + JSON.stringify(table) + ';\n');
+console.log('API index', rows.length, 'entries,', checked.size, 'examples per console,',
+  errors, 'exception cases,', alternatives.size, 'verified 4.0.0 alternatives');

@@ -266,6 +266,7 @@ calc(21)</textarea>
           <option value="common">両版で確認</option>
           <option value="examples">作例あり</option>
           <option value="errors">例外の再現例あり</option>
+          <option value="legacy">4.0.0 代替例あり</option>
           <option value="gems">組み込み mrbgem</option>
           <optgroup id="api-gap-options" label="専用作例なし"></optgroup>
         </select>
@@ -276,6 +277,7 @@ calc(21)</textarea>
         <p id="api-gap-guide" hidden></p>
         <details>
           <summary>判定の見方</summary>
+          <p>「4.0.0 代替例あり」で名前を選ぶと、旧版でエラーになる原因、代替コード、4.0.0 での出力が開きます。対象の入力や処理を限定した例もあります。</p>
           <p>「専用作例なし」では掲載方針別に絞り込めます。別名などは参考になる作例へ、クラス・モジュール名は関連する作例の一覧へ移動できます。参照先の実行結果は、この行の判定には含めません。</p>
           <p>この Playground の Wasm ビルドで比較しています。例成功・例エラーは作例の実行結果で、戻り値の一致や API 自体の有無を保証しません。登録は公開メソッドや定数の名前のみ、組込は gem の同梱を確認しています。</p>
           <p>「—」は未検出です。対話・Canvas・テストは専用モードで使う作例で、旧版の比較用 VM では対象外です。継承したメソッドのすべては掲載していません。</p>

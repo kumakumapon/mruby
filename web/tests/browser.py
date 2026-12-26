@@ -22,6 +22,15 @@ SITE = Path(__file__).resolve().parents[2] / "build/web/site"
 
 
 class SiteHandler(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        # check_offline takes down the origin by moving its document root.
+        # Close the connection without sending an HTTP response, even to a
+        # service worker that can still reach the network in browser emulation.
+        if not Path(self.directory).is_dir():
+            self.close_connection = True
+            return
+        super().do_GET()
+
     def translate_path(self, path):
         path = urlsplit(path).path
         if not path.startswith("/mruby/"):
@@ -1430,52 +1439,83 @@ def check_publish(browser, url):
 def check_offline(browser, url, root=None):
     context = browser.new_context()
     page = context.new_page()
+    held = root.with_name("held") if root else None
+
+    def reload_offline():
+        if root:
+            root.rename(held)
+        elif browser.browser_type.name != "webkit":
+            context.set_offline(True)
+        page.reload()
+
     page.goto(url)
     page.locator("#project-menu").click()
     page.locator("#publish").click()
     page.locator("#offline").click()
     expect(page.locator("#offline-status")).to_contain_text("利用できます", timeout=30000)
     page.wait_for_function("!!navigator.serviceWorker.controller")
-    if root:
-        root.rename(root.with_name("held"))
-    if browser.browser_type.name != "webkit":
-        context.set_offline(True)
-    page.reload()
-    page.locator("#source").fill("puts 456")
+    reload_offline()
+    source = page.locator("#source")
+    result = "456"
+    source.fill("puts " + result)
     click(page, "run", "done")
-    expect(page.locator("#console")).to_have_text("456")
-    page.locator("#learn").click()
-    page.locator('[data-tool="compare"]').click()
-    page.locator("#run-compare").click()
-    expect(page.locator("#legacy-result")).to_contain_text("456", timeout=15000)
-    expect(page.locator("#compare-status")).to_contain_text("同じ")
-    page.keyboard.press("Escape")
+    expect(page.locator("#console")).to_have_text(result)
+    expect(page.locator("#save-status")).to_contain_text("保存済み")
     if root:
-        root.with_name("held").rename(root)
-        version = json.loads((root / "version.json").read_text())["version"]
-        # Publish a new worker and entry while the previous tab is offline.
+        previous = page.evaluate_handle("navigator.serviceWorker.controller")
+        version = json.loads((held / "version.json").read_text())["version"]
+        # Publish the replacement atomically, without the previous assets. The
+        # open tab must still load its own worker and VM from the older cache.
         new = "111111111111-1111111111111111"
-        shutil.copytree(root / "assets" / version, root / "assets" / new)
-        for path in (root / "offline.js", root / "index.html", root / "version.json",
-                     root / "assets" / new / "entry.html"):
+        (held / "assets" / version).rename(held / "assets" / new)
+        for path in (held / "offline.js", held / "index.html", held / "version.json",
+                     held / "assets" / new / "entry.html"):
             path.write_text(path.read_text(encoding="utf-8").replace(version, new), encoding="utf-8")
-    context.set_offline(False)
-    if root:
+        held.rename(root)
+        # A server outage leaves navigator.onLine unchanged.
         page.evaluate("window.dispatchEvent(new Event('online'))")
         expect(page.locator("#update-notice")).to_be_visible()
-        page.wait_for_function("""async id => {
+        # The worker writes its cache marker before it claims open tabs.
+        page.wait_for_function("""async ([id, previous]) => {
+          const controller = navigator.serviceWorker.controller;
+          if (!controller || controller === previous || controller.state !== 'activated') return false;
           const prefix = 'mruby:' + location.href + ':';
           const meta = await (await caches.open(prefix + 'meta')).match(location.href);
           return meta && await meta.text() === prefix + id;
-        }""", arg=new)
+        }""", arg=[new, previous])
         click(page, "run", "done")
-        page.locator("#apply-update").click()
+        expect(page.locator("#console")).to_have_text(result)
+        # Include a new edit made after the update was offered.
+        result = "789"
+        source.fill("puts " + result)
+        expect(page.locator("#save-status")).to_contain_text("保存済み")
+    elif browser.browser_type.name != "webkit":
+        context.set_offline(False)
+    with page.expect_response("**/version.json?*") as check:
+        if root:
+            page.locator("#apply-update").click()
+        else:
+            page.reload()
+    assert check.value.ok
+    if root:
+        assert check.value.json()["version"] == new
         expect(page.locator("#app")).to_have_attribute("src", "./assets/" + new + "/app.js")
-    else:
-        page.reload()
-    expect(page.locator("#source")).to_have_value("puts 456")
+    expect(source).to_have_value("puts " + result)
+
+    # Run both comparison workers after the handover. This keeps Chromium's
+    # update navigation separate and verifies the new cache without the server.
+    reload_offline()
+    if root:
+        expect(page.locator("#app")).to_have_attribute("src", "./assets/" + new + "/app.js")
+    expect(source).to_have_value("puts " + result)
+    page.locator("#learn").click()
+    page.locator('[data-tool="compare"]').click()
+    page.locator("#run-compare").click()
+    expect(page.locator("#legacy-result")).to_contain_text(result, timeout=15000)
+    expect(page.locator("#compare-status")).to_contain_text("同じ")
+    page.keyboard.press("Escape")
     context.close()
-    print("PASS offline reload, Worker and reconnect")
+    print("PASS offline reload, Worker, reconnect and offline version comparison")
 
 
 def check_cached_release(browser):
@@ -1504,26 +1544,33 @@ def check_reference(browser, url, debug):
         const { table } = await import(new URL('./api-table.js', base));
         const ids = new Set(reference.map(entry => entry.id));
         const kinds = new Set(['candidate', 'shared', 'namespace', 'restricted', 'internal']);
-        for (const [id] of table.rows) {
+        for (const [id, current, old] of table.rows) {
             const gap = table.gaps[id];
             if (ids.has(id) === Boolean(gap)) throw Error('Coverage mismatch: ' + id);
             if (gap && !kinds.has(gap.kind)) throw Error('Unknown policy: ' + id);
             if (gap?.kind === 'shared' && !ids.has(gap.target)) throw Error('Missing target: ' + id);
+            if ((old === 'error') !== Boolean(table.legacy[id])) throw Error('Missing or stale alternative: ' + id);
+        }
+        for (const id of ['Enumerable#hash', 'Fiber#inspect', 'Fiber#to_s', 'Module#const_missing',
+                          'Module#deprecate_constant', 'NameError#name=', 'StopIteration#result=']) {
+            if (!ids.has(id)) throw Error('Missing example: ' + id);
         }
         const { createSession } = await import(new URL('./runtime.js', base));
-        const worker = new Worker(new URL('./study-worker.js', base), {type: 'module'});
+        const studyURL = new URL('./study-worker.js', base);
+        const worker = new Worker(studyURL, {type: 'module'});
+        const legacy = new Worker(studyURL, {type: 'module'});
         const counts = {};
         const names = new Set();
-        async function study(data) {
+        async function study(data, target = worker) {
             return new Promise((resolve, reject) => {
                 const timer = setTimeout(() => reject(Error('study timeout')), 15000);
-                worker.onerror = e => reject(Error(e.message));
-                worker.onmessage = ({data}) => {
+                target.onerror = e => reject(Error(e.message));
+                target.onmessage = ({data}) => {
                     clearTimeout(timer);
                     if (data.fatal || data.status) reject(Error(data.fatal || data.text));
                     else resolve(data);
                 };
-                worker.postMessage(data);
+                target.postMessage(data);
             });
         }
         try {
@@ -1534,6 +1581,12 @@ def check_reference(browser, url, debug):
                 if (mode !== 'repl') continue;
                 const {text} = await study({action: 'repl', source});
                 if (text.trimEnd() !== expected) throw Error(signature + ' ' + text);
+            }
+            for (const [id, {source, error, reason, output}] of Object.entries(table.legacy)) {
+                if (!error || !reason || !output || !source) throw Error('Incomplete alternative: ' + id);
+                const files = [{path: 'main.rb', source}];
+                const {text} = await study({action: 'compare', files, stdin: '', legacy: true}, legacy);
+                if (text.trimEnd() !== output) throw Error(id + ' ' + text);
             }
             const examples = mode => reference.filter(r => r.mode === mode).map(r => r.source).join('\\n');
             const suite = await study({action: 'tests', files: [{path: 'main.rb', source: ''}],
@@ -1551,9 +1604,9 @@ def check_reference(browser, url, debug):
                 }
             }
             return counts;
-        } finally { worker.terminate(); }
+        } finally { worker.terminate(); legacy.terminate(); }
     }""", debug)
-    assert counts["repl"] >= 1041 and counts["terminal"] >= 14 and counts["graphics"] >= 11 and counts["tests"] >= 4
+    assert counts["repl"] >= 1048 and counts["terminal"] >= 14 and counts["graphics"] >= 11 and counts["tests"] >= 4
     expect(loc("#api-list article")).to_have_count(sum(counts.values()))
     loc("#api-matrix").click()
     expect(loc("#api-versions thead th")).to_have_text(["名前", "4.1.0", "4.0.0"])
@@ -1562,7 +1615,7 @@ def check_reference(browser, url, debug):
     loc("#api-support").select_option("examples")
     expect(loc("#api-rows tr")).to_have_count(sum(counts.values()))
     loc("#api-support").select_option("errors")
-    assert loc("#api-rows tr").count() >= 210
+    assert loc("#api-rows tr").count() >= 217
     loc("#api-search").fill("Kernel.Integer ArgumentError")
     expect(loc("#api-rows button")).to_have_text("Kernel.Integer")
     loc("#api-rows button").click()
@@ -1570,7 +1623,20 @@ def check_reference(browser, url, debug):
     expect(loc("#api-list .api-failure")).to_have_text('Kernel.Integer("102", 2)')
     expect(loc("#api-list dl")).to_contain_text("ArgumentError")
     expect(loc("#repl-log")).to_be_empty()
+    expect(loc("#api-list .api-legacy")).to_contain_text("NoMethodError")
+    expect(loc("#api-list .api-legacy pre")).to_have_text(['p Integer("ff", 16)', '255'])
     loc("#api-matrix").click()
+    loc("#api-search").fill("")
+    loc("#api-support").select_option("legacy")
+    expect(loc("#api-rows tr")).to_have_count(126)
+    loc("#api-search").fill("Module#deprecate_constant NoMethodError")
+    expect(loc("#api-rows td")).to_have_text(["例成功", "例エラー"])
+    loc("#api-rows button").click()
+    expect(loc("#api-list .api-legacy")).to_contain_text("respond_to?")
+    expect(loc("#repl-source")).to_have_value("")
+    expect(loc("#repl-log")).to_be_empty()
+    loc("#api-matrix").click()
+    loc("#api-support").select_option("errors")
     loc("#api-search").fill("Math.acos( Math::DomainError")
     expect(loc("#api-rows button")).to_have_text("Math.acos")
     loc("#api-rows button").click()
@@ -1641,6 +1707,8 @@ def check_reference(browser, url, debug):
     loc("#api-list summary").click()
     expect(loc("#api-list dl")).to_contain_text("mruby-regexp")
     expect(loc("#api-list dl")).to_contain_text("Array")
+    expect(loc("#api-list .api-legacy")).to_contain_text("NameError")
+    expect(loc("#api-list .api-legacy pre").last).to_have_text('["12", "34"]')
     loc("#api-list details button").filter(has_text="Regexp#match?").click()
     expect(loc("#api-list code")).to_have_text("Regexp#match?(string)")
     loc("#api-reset").click()
@@ -1668,6 +1736,14 @@ def check_reference(browser, url, debug):
     loc("#learn").click()
     insert.click()
     expect(loc("#source")).to_have_value("puts Integer.sqrt(17)")
+    loc("#source").fill("")
+    loc("#learn").click()
+    loc("#api-reset").click()
+    loc("#api-search").fill("Kernel.Integer 非公開")
+    loc("#api-list summary").click()
+    loc("#api-list .api-legacy button").click()
+    expect(loc("#source")).to_have_value('p Integer("ff", 16)')
+    expect(loc("body")).to_have_attribute("data-state", "idle")
     loc("#learn").click()
     loc("#api-reset").click()
     loc("#api-category").select_option("文字列・シンボル")

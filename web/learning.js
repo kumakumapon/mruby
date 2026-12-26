@@ -13,15 +13,18 @@ function setupReference(select, editor) {
   const dialog = get('learn-dialog');
   const normalize = value => value.normalize('NFKC').toLowerCase().replaceAll('#', '.');
   const status = new Map(table.rows.map(([name, ...values]) => [name, values]));
-  const entries = reference.map(entry => ({
-    ...entry,
-    name: normalize(entry.signature),
-    versions: status.get(entry.id),
-    resultType: table.resultTypes[entry.id],
-    index: normalize([entry.category, entry.signature, entry.description, entry.source, entry.gem,
-      entry.returns, entry.exceptions,
-      entry.mode === 'repl' ? 'REPL' : ''].join(' '))
-  }));
+  const entries = reference.map(entry => {
+    const legacy = table.legacy[entry.id];
+    return {
+      ...entry, legacy,
+      name: normalize(entry.signature),
+      versions: status.get(entry.id),
+      resultType: table.resultTypes[entry.id],
+      index: normalize([entry.category, entry.signature, entry.description, entry.source, entry.gem,
+        entry.returns, entry.exceptions, legacy?.error, legacy?.reason, legacy?.source,
+        entry.mode === 'repl' ? 'REPL' : ''].join(' '))
+    };
+  });
   for (const name of new Set(entries.map(entry => entry.category))) {
     category.add(new Option(name, name));
   }
@@ -78,6 +81,7 @@ function setupReference(select, editor) {
       if (policy && (!gap || (support.value !== 'missing' && support.value !== gap.kind))) continue;
       if (support.value === 'examples' && !example) continue;
       if (support.value === 'errors' && !example?.errorSource) continue;
+      if (support.value === 'legacy' && !example?.legacy) continue;
       if (support.value === 'diff' && current === legacy) continue;
       if (support.value === 'common' && !(current && legacy && legacy !== 'error')) continue;
       const index = example ? example.index : normalize(name);
@@ -94,7 +98,14 @@ function setupReference(select, editor) {
           search.value = target ? target.signature : owner + (owner === 'Thread::Backtrace' ? '::' : '.');
           category.value = target?.category || '';
           toggleMatrix();
-          search.focus();
+          if (support.value === 'legacy') {
+            const details = list.querySelector('details');
+            details.addEventListener('toggle', () => {
+              details.querySelector('.api-legacy')?.scrollIntoView({ block: 'center' });
+            }, { once: true });
+            details.open = true;
+            details.querySelector('summary').focus();
+          } else search.focus();
         };
         title.append(link);
       } else title.textContent = name;
@@ -131,7 +142,7 @@ function setupReference(select, editor) {
   function detailsFor(entry) {
     const details = document.createElement('details');
     const summary = document.createElement('summary');
-    summary.textContent = '仕様と関連 API';
+    summary.textContent = entry.legacy ? '仕様と関連 API · 4.0.0 代替例' : '仕様と関連 API';
     details.append(summary);
     details.ontoggle = () => {
       if (!details.open || details.childElementCount > 1) return;
@@ -157,6 +168,28 @@ function setupReference(select, editor) {
         failure.textContent = entry.errorSource;
         failure.setAttribute('aria-label', '例外を再現するコード');
         details.append(failure);
+      }
+      if (entry.legacy) {
+        const { error, reason, source, output } = entry.legacy;
+        const note = document.createElement('div');
+        note.className = 'api-legacy';
+        const title = document.createElement('strong');
+        title.textContent = '4.0.0 でのエラーと代替例';
+        const cause = document.createElement('p');
+        cause.textContent = error + ' · ' + reason;
+        const code = document.createElement('pre');
+        code.textContent = source;
+        code.setAttribute('aria-label', '4.0.0 の代替コード');
+        const result = document.createElement('pre');
+        result.textContent = output;
+        const insert = document.createElement('button');
+        insert.textContent = '代替コードを挿入';
+        insert.disabled = get('source').readOnly;
+        insert.onclick = () => insertExample(source);
+        const hint = document.createElement('p');
+        hint.textContent = '空の作業領域に挿入し、「バージョン比較」で 4.0.0 を選んで実行できます。';
+        note.append(title, cause, code, '4.0.0 での出力', result, insert, hint);
+        details.append(note);
       }
       for (const id of entry.related) {
         const button = document.createElement('button');
