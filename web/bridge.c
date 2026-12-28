@@ -168,6 +168,10 @@ report_result(mrb_state *mrb, mrb_value result)
   mrb->exc = exception;
 }
 
+#ifdef WEB_STUDY
+#include "coverage.h"
+#endif
+
 /* Fresh contexts isolate top-level locals. The shared VM keeps definitions
  * made by the libraries available to later files. */
 static int
@@ -181,6 +185,8 @@ load_source(mrb_state *mrb, const struct source_file *file, mrb_bool check)
   mrb_ccontext_filename(mrb, ctx, file->path);
 #ifdef WEB_DEBUG
   ctx->no_optimize = TRUE;
+#elif defined(WEB_STUDY)
+  if (coverage_count) ctx->no_optimize = TRUE;
 #endif
   struct mrb_parser_state *parser = mrb_parse_nstring(mrb, file->source, file->length, ctx);
   int failed = !parser || parser->nerr;
@@ -191,6 +197,11 @@ load_source(mrb_state *mrb, const struct source_file *file, mrb_bool check)
   }
   else if (parser) {
     mrb_value result = mrb_load_exec(mrb, parser, ctx); /* consumes parser, even with no_exec */
+#ifdef WEB_STUDY
+    if (check && coverage_count && !mrb->exc && mrb_proc_p(result)) {
+      cover_instructions(mrb, mrb_proc_ptr(result)->body.irep);
+    }
+#endif
     if (!check && comparing() && (mrb->exc || strcmp(file->path, "main.rb") == 0)) {
       mrb_gc_protect(mrb, mrb->exc ? mrb_obj_value(mrb->exc) : result);
       report_result(mrb, result);
@@ -227,6 +238,9 @@ run_ruby(int file_count, const char *paths, const char *sources, const char *std
     if (mrb) mrb_close(mrb);
     return 1;
   }
+#ifdef WEB_STUDY
+  if (test_source) coverage_begin(mrb, files, file_count);
+#endif
   /* Collect a diagnostic for each invalid file before any user code runs. */
   int failed = 0;
   for (int i = 0; i < file_count && !mrb->exc; i++) {
@@ -240,7 +254,10 @@ run_ruby(int file_count, const char *paths, const char *sources, const char *std
     input = stdin_text;
     install_console(mrb);
 #ifdef WEB_STUDY
-    if (test_source) install_tests(mrb);
+    if (test_source) {
+      install_tests(mrb);
+      mrb->code_fetch_hook = coverage_fetch;
+    }
 #endif
 #ifdef WEB_DEBUG
     if (terminal) install_terminal(mrb);
@@ -262,6 +279,9 @@ run_ruby(int file_count, const char *paths, const char *sources, const char *std
     mrb_print_error(mrb);
     failed = 1;
   }
+#ifdef WEB_STUDY
+  if (test_source) coverage_end(mrb, !failed);
+#endif
   mrb_close(mrb);
   return failed;
 }

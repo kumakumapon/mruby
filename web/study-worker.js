@@ -2,7 +2,7 @@
 const encode = new TextEncoder();
 const decode = new TextDecoder();
 const pack = strings => encode.encode(strings.join('\0') + '\0');
-let observed, vm, text, failed, results, size;
+let coverage, observed, vm, text, failed, results, size;
 
 function charge(n) {
   size += n;
@@ -52,12 +52,13 @@ async function create(legacy, source) {
   }
   return createVM({
     printErr: s => write(s + '\n'),
-    comparison(raised, type, value) {
+    coverage(path, lines) { coverage.push({ path, lines }); },
+    comparison: observed ? (raised, type, value) => {
       if (!observed) return;
       if (value) charge(encode.encode(value).length);
       Object.assign(observed, raised ? { state: '例外', exception: type, message: value }
         : { state: '成功', type, value });
-    },
+    } : undefined,
     writeBytes(buffer, err) {
       charge(buffer.length);
       const chunk = decode.decode(buffer);
@@ -91,20 +92,37 @@ self.onmessage = async ({ data: { action, files, source, stdin, tests, legacy } 
   text = '';
   size = failed = 0;
   results = [];
+  coverage = [];
   try {
     vm ??= await create(legacy, action === 'ast' ? source : '');
     let status;
-    if (action === 'compare' || action === 'tests') {
+    const samples = [];
+    if (['compare', 'tests', 'benchmark'].includes(action)) {
       const args = [files.length, pack(files.map(f => f.path)), pack(files.map(f => f.source)), pack([stdin])];
       const types = ['number', 'array', 'array', 'array', 'array'];
-      status = action === 'tests'
-        ? vm.ccall('run_tests', 'number', types, [...args, pack([tests])])
-        : vm.ccall('run_ruby', 'number', [...types, 'number', 'number', 'number'], [...args, pack(['']), 0, 0, 0]);
+      if (action === 'tests') {
+        status = vm.ccall('run_tests', 'number', types, [...args, pack([tests])]);
+      } else {
+        // run_ruby opens a fresh mrb_state for every sample. Exclude module loading.
+        const bench = action === 'benchmark';
+        let baseline;
+        for (let i = 0; i < (bench ? 6 : 1); i++) {
+          size = 0;
+          text = '';
+          const start = performance.now();
+          status = vm.ccall('run_ruby', 'number', [...types, 'number', 'number', 'number'],
+            [...args, pack(['']), 0, 0, 0]);
+          if (!bench || status) break;
+          if (i) samples.push(performance.now() - start);
+          else baseline = text;
+          if (text !== baseline) throw new Error('出力が一定ではありません。入力・時刻・乱数を確認してください。');
+        }
+      }
     } else {
       const mode = { repl: 0, ast: 1, bytecode: 2 }[action];
       status = vm.ccall('study', 'number', ['array', 'number'], [pack([source]), mode]);
     }
-    postMessage({ text, results, failed, status, observed: observed?.state ? observed : undefined });
+    postMessage({ text, results, failed, status, coverage, samples, observed: observed?.state ? observed : undefined });
   } catch (error) {
     postMessage({ fatal: error.message || String(error) });
   }
