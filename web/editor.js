@@ -56,6 +56,7 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
     for (const token of tokens) {
       if (!token.kind && !pairs.has(token.start)) continue;
       const span = element('span', token.value);
+      if (token.kind === 'method') span.dataset.start = token.start;
       if (token.kind) span.className = token.kind;
       if (pairs.has(token.start)) marks.set(token.start, span);
       fragment.append(code.slice(offset, token.start), span);

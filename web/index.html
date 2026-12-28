@@ -98,6 +98,8 @@
       </div>
       <div id="edit-tools" role="group" aria-label="編集支援">
         <button id="complete" title="コード補完（Ctrl + Space）">補完</button>
+        <button id="context-api" title="カーソル位置の API（F1）">API</button>
+        <button id="review-code">診断・構造</button>
         <button id="comment" title="コメント切り替え（Ctrl + /）"># コメント</button>
         <button id="format" title="インデントを 2 文字に整形">整形</button>
         <button id="find" title="全ファイルを検索・置換（Ctrl + F）">検索・置換</button>
@@ -106,10 +108,12 @@
         <button id="live-check" aria-live="polite" hidden></button>
         <div id="completions" hidden></div>
       </div>
+      <button id="argument-tip" hidden></button>
       <div class="panes">
       <div id="buffer" class="buffer" role="tabpanel">
         <div id="gutter" aria-label="ブレークポイント"></div>
         <div class="code">
+          <div id="syntax-line" hidden></div>
           <div id="marker" hidden></div>
           <pre id="colors" aria-hidden="true"></pre>
           <textarea readonly id="source" aria-label="Ruby ソースコード" wrap="off"
@@ -263,6 +267,11 @@ calc(21)</textarea>
         <select id="api-support" hidden aria-label="対応状況">
           <option value="">すべての API</option>
           <option value="diff">差分のみ</option>
+          <option value="successful-diff">両版で成功・挙動差あり</option>
+          <option value="behavior">作例の挙動差</option>
+          <option value="invalid">異常入力の挙動差</option>
+          <option value="same">作例の観測結果が一致</option>
+          <option value="unknown">作例の挙動が未検証</option>
           <option value="common">両版で確認</option>
           <option value="examples">作例あり</option>
           <option value="errors">例外の再現例あり</option>
@@ -284,7 +293,7 @@ calc(21)</textarea>
         <p id="api-gap-guide" hidden></p>
         <details>
           <summary>判定の見方</summary>
-          <p>「4.0.0 代替例あり」で名前を選ぶと、旧版でエラーになる原因、代替コード、出力例が開きます。「4.0.0 で実行」で編集中の作業を変えずに試せます。対象の入力や処理を限定した例もあります。</p>
+          <p>「両版で成功・挙動差あり」では同じ作例の最終値の表示・型や出力が異なる項目を表示します。異常入力では、指定した入力で完了したか、どんな例外が発生したかを比較します。実行結果は作例全体に対するものです。「4.0.0 代替例あり」で名前を選ぶと、旧版でエラーになる原因、代替コード、出力例が開きます。「4.0.0 で実行」で編集中の作業を変えずに試せます。対象の入力や処理を限定した例もあります。</p>
           <p>「専用作例なし」では掲載方針別に絞り込めます。別名などは参考になる作例へ、クラス・モジュール名は関連する作例の一覧へ移動できます。参照先の実行結果は、この行の判定には含めません。</p>
           <p>この Playground の Wasm ビルドで比較しています。例成功・例エラーは作例の実行結果で、戻り値の一致や API 自体の有無を保証しません。登録は公開メソッドや定数の名前のみ、組込は gem の同梱を確認しています。</p>
           <p>「—」は未検出です。対話・Canvas・テストは専用モードで使う作例で、旧版の比較用 VM では対象外です。継承したメソッドのすべては掲載していません。</p>
@@ -337,6 +346,8 @@ calc(21)</textarea>
         </select>
         <button id="run-compare">選択した版で実行</button>
       </div>
+      <p>main.rb の最終値は inspect 表示と型を比較します。時刻・乱数・独自の inspect による差も含みます。</p>
+      <div id="compare-detail"></div>
       <p id="compare-status" role="status"></p>
       <div class="versions">
         <div><h3>mruby 4.1.0</h3><pre id="current-result"></pre></div>
@@ -345,6 +356,26 @@ calc(21)</textarea>
     </div>
     <p id="learn-status" role="status"></p>
   </dialog>
+  <dialog id="review-dialog" class="utility">
+    <form method="dialog"><button>閉じる</button></form>
+    <h2>診断・構造</h2>
+    <label>対象版 <select id="review-version"><option>4.0.0</option><option>4.1.0</option></select></label>
+    <p>全ファイルの静的な候補です。型や実際の引数で結果は変わります。先頭 100 件まで表示します。</p>
+    <div id="review-list"></div>
+    <details id="outline"><summary>現在のファイルを折りたたんで見る</summary>
+      <canvas id="mini" width="600" height="64" aria-label="行のミニマップ"></canvas>
+      <div id="folded"></div>
+    </details>
+    <details><summary>識別子の一括改名</summary>
+      <p>同名の別スコープも含みます。文字列とコメントは除き、置換する箇所を選びます。</p>
+      <label>現在 <input id="rename-from" maxlength="128"></label>
+      <label>変更後 <input id="rename-to" maxlength="128"></label>
+      <button id="preview-name">変更箇所を確認</button>
+      <div id="rename-list"></div>
+      <button id="apply-name" disabled>選択箇所を変更</button>
+    </details>
+  </dialog>
+
   <dialog id="search-dialog" class="utility" aria-labelledby="search-title">
     <form method="dialog"><h2 id="search-title">検索</h2><button aria-label="閉じる">×</button></form>
     <input type="search" id="query" aria-label="検索語" placeholder="検索語を入力" maxlength="256" autocomplete="off">

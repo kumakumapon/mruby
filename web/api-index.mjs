@@ -9,6 +9,8 @@ import { alternatives } from './legacy-examples.mjs';
 const linked = resolve('build/web/linked');
 const { reference } = await import('data:text/javascript;base64,' + readFileSync('web/reference.js').toString('base64'));
 
+const { verdict } = await import('data:text/javascript;base64,' + readFileSync('web/comparison.js').toString('base64'));
+assert.equal(verdict([{ type: 'Integer', stdout: '1' }, { type: 'String', stdout: '1' }]), '差あり');
 const examples = reference.filter(entry => entry.mode === 'repl');
 const names = reference.map(entry => entry.id);
 assert.equal(new Set(names).size, names.length, 'Duplicate API name');
@@ -53,19 +55,28 @@ globalThis.location = { href: import.meta.url };
 async function consoleVM(kind) {
   const path = linked + '/' + kind;
   const { default: createVM } = await import(pathToFileURL(path + '.mjs'));
-  let output = '';
+  let output = '', observed;
   const vm = await createVM({
     wasmBinary: readFileSync(path + '.wasm'),
-    writeBytes(bytes) { output += new TextDecoder().decode(bytes); },
+    writeBytes(bytes, err) {
+      const text = new TextDecoder().decode(bytes);
+      output += text;
+      observed[err ? 'stderr' : 'stdout'] += text;
+    },
+    comparison(raised, type, value) {
+      Object.assign(observed, raised ? { state: '例外', exception: type, message: value }
+        : { state: '成功', type, value });
+    },
     printErr() {}, syntaxError() {}
   });
   return (source, repl = false) => {
     output = '';
+    observed = { stdout: '', stderr: '' };
     const status = repl ? vm.ccall('study', 'number', ['string', 'number'], [source, 0])
       : vm.ccall('run_ruby', 'number',
         ['number', 'string', 'string', 'string', 'string', 'number', 'number', 'number'],
         [1, 'main.rb', source, '', '', 0, 0, 0]);
-    return { status, output };
+    return { status, output, observed };
   };
 }
 const consoles = await Promise.all(kinds.map(consoleVM));
@@ -86,8 +97,29 @@ function raisedClass(run, source, id) {
 // Validate the transcript in the same persistent REPL used by the browser.
 const resultTypes = {};
 const legacy = {};
+const behavior = {};
+function observe(id, source) {
+  let reason;
+  const pair = consoles.map(run => {
+    const first = run(source).observed;
+    const second = run(source).observed;
+    assert(first.state, 'No comparison result: ' + id);
+    if (verdict([first, second]) !== '一致' || /:0x[0-9a-f]+/i.test(first.value || first.message)) {
+      reason = '変動・識別番号・取得不可のため値や詳細の一致は未検証';
+    }
+    return first;
+  });
+  // A changing address in the message cannot hide a success vs exception.
+  const differentOutcome = pair[0].state !== pair[1].state || pair[0].exception !== pair[1].exception;
+  return { pair, reason, verdict: reason && !differentOutcome ? '未検証' : verdict(pair) };
+}
 const checked = new Map(examples.map(entry => {
-  const results = consoles.map(run => run(entry.source).status === 0);
+  const normal = observe(entry.id, entry.source);
+  const invalid = entry.errorSource ? observe(entry.id, entry.errorSource) : undefined;
+  behavior[entry.id] = { normal, invalid };
+  assert(normal.pair[0].type, entry.id);
+  if (invalid) assert.equal(invalid.pair[0].exception, entry.errorType, entry.id);
+  const results = normal.pair.map(item => item.state === '成功');
   assert(results[0], 'Current example failed: ' + entry.signature);
   const transcript = consoles[0](entry.source, true);
   assert.equal(transcript.status, 0, entry.id);
@@ -104,6 +136,7 @@ const checked = new Map(examples.map(entry => {
     const note = alternatives.get(entry.id);
     assert(note?.reason.trim() && note.source.trim(), 'Missing 4.0.0 alternative: ' + entry.id);
     const error = raisedClass(consoles[1], entry.source, entry.id);
+    assert.equal(normal.pair[1].exception, error, entry.id);
     const retry = consoles[1](note.source);
     assert.equal(retry.status, 0, '4.0.0 alternative failed: ' + entry.id);
     const output = retry.output.trimEnd();
@@ -128,7 +161,9 @@ assert.equal(Object.keys(gaps).length + ids.size, rows.length);
 assert.equal(Object.keys(legacy).length, alternatives.size, 'Obsolete 4.0.0 alternatives');
 const errors = examples.filter(entry => entry.errorSource).length;
 assert(errors >= 300, 'Expected at least 300 exception cases');
-const table = { versions, rows, gems, resultTypes, gaps, legacy };
+console.log('Comparison', ...['normal', 'invalid'].map(kind =>
+  ['一致', '差あり', '未検証'].map(label => Object.values(behavior).filter(v => v[kind]?.verdict === label).length)));
+const table = { behavior, versions, rows, gems, resultTypes, gaps, legacy };
 writeFileSync(linked + '/api-table.js', 'export const table = ' + JSON.stringify(table) + ';\n');
 console.log('API index', rows.length, 'entries,', checked.size, 'examples per console,',
   errors, 'exception cases,', alternatives.size, 'verified 4.0.0 alternatives');

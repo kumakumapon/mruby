@@ -1,3 +1,4 @@
+import { errorAPI } from './context.js';
 import { setupLearning } from './learning.js';
 import { setupInspector } from './inspector.js';
 import { setupTerminal } from './terminal.js';
@@ -106,6 +107,16 @@ function showError(event) {
     jump.className = 'diagnostic';
     if (!byId('diagnostic')) jump.id = 'diagnostic';
     jump.onclick = () => editor.reveal(problem, true);
+    const file = editor.current().files.find(f => f.path === problem.file);
+    const api = file && !document.body.classList.contains('player') && errorAPI(file.source, problem.line);
+    if (api) {
+      const link = element('button', 'API 候補 · ' + api);
+      link.onclick = () => {
+        editor.reveal(problem, true);
+        byId('context-api').dispatchEvent(new CustomEvent('lookup', { detail: api }));
+      };
+      output.append(link, ' ');
+    }
     const reason = problem.message.replace('SyntaxError: ' + label + ': ', 'SyntaxError: ');
     output.append(jump, element('span', reason.trimEnd() + '\n'));
   }

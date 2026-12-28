@@ -2,7 +2,7 @@
 const encode = new TextEncoder();
 const decode = new TextDecoder();
 const pack = strings => encode.encode(strings.join('\0') + '\0');
-let vm, text, failed, results, size;
+let observed, vm, text, failed, results, size;
 
 function charge(n) {
   size += n;
@@ -52,9 +52,17 @@ async function create(legacy, source) {
   }
   return createVM({
     printErr: s => write(s + '\n'),
-    writeBytes(buffer) {
+    comparison(raised, type, value) {
+      if (!observed) return;
+      if (value) charge(encode.encode(value).length);
+      Object.assign(observed, raised ? { state: '例外', exception: type, message: value }
+        : { state: '成功', type, value });
+    },
+    writeBytes(buffer, err) {
       charge(buffer.length);
-      text += decode.decode(buffer);
+      const chunk = decode.decode(buffer);
+      text += chunk;
+      if (observed) observed[err ? 'stderr' : 'stdout'] += chunk;
     },
     syntaxError(path, line, column, reason) {
       write(path + ':' + line + ':' + column + ' ' + reason + '\n');
@@ -79,6 +87,7 @@ async function create(legacy, source) {
 }
 
 self.onmessage = async ({ data: { action, files, source, stdin, tests, legacy } }) => {
+  observed = action === 'compare' ? { stdout: '', stderr: '' } : undefined;
   text = '';
   size = failed = 0;
   results = [];
@@ -95,7 +104,7 @@ self.onmessage = async ({ data: { action, files, source, stdin, tests, legacy } 
       const mode = { repl: 0, ast: 1, bytecode: 2 }[action];
       status = vm.ccall('study', 'number', ['array', 'number'], [pack([source]), mode]);
     }
-    postMessage({ text, results, failed, status });
+    postMessage({ text, results, failed, status, observed: observed?.state ? observed : undefined });
   } catch (error) {
     postMessage({ fatal: error.message || String(error) });
   }

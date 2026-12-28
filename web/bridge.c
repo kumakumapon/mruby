@@ -3,6 +3,7 @@
 #include <mruby.h>
 #include <mruby/compile.h>
 #include <mruby/string.h>
+#include <mruby/error.h>
 #include <string.h>
 
 enum { MAX_FILES = 32 };
@@ -134,6 +135,39 @@ EM_JS(void, syntax_error, (const char *path, int line, int column, const char *m
   Module.syntaxError(UTF8ToString(path), line, column, UTF8ToString(message));
 });
 
+/* Only comparison workers request a rendering of the last expression.
+ * Never call user-defined inspect while running or debugging normally. */
+EM_JS(int, comparing, (), { return typeof Module.comparison === 'function'; });
+EM_JS(void, comparison, (int raised, const char *type, const char *data, int size), {
+  Module.comparison(!!raised, UTF8ToString(type),
+    data ? new TextDecoder().decode(HEAPU8.subarray(data, data + size)) : null);
+});
+
+static mrb_value
+describe_result(mrb_state *mrb, void *data)
+{
+  mrb_value value = *(mrb_value*)data;
+  return mrb_inspect(mrb, value);
+}
+
+static void
+report_result(mrb_state *mrb, mrb_value result)
+{
+  struct RObject *exception = mrb->exc;
+  if (exception) result = mrb_obj_value(exception);
+  mrb->exc = NULL;
+  mrb_bool failed;
+  mrb_value text = mrb_protect_error(mrb, describe_result, &result, &failed);
+  const char *type = mrb_obj_classname(mrb, result);
+  if (failed || !mrb_string_p(text) || RSTRING_LEN(text) > 65536) {
+    comparison(exception != NULL, type, NULL, 0);
+  }
+  else {
+    comparison(exception != NULL, type, RSTRING_PTR(text), RSTRING_LEN(text));
+  }
+  mrb->exc = exception;
+}
+
 /* Fresh contexts isolate top-level locals. The shared VM keeps definitions
  * made by the libraries available to later files. */
 static int
@@ -156,7 +190,11 @@ load_source(mrb_state *mrb, const struct source_file *file, mrb_bool check)
     mrb_parser_free(parser);
   }
   else if (parser) {
-    mrb_load_exec(mrb, parser, ctx); /* consumes parser, even with no_exec */
+    mrb_value result = mrb_load_exec(mrb, parser, ctx); /* consumes parser, even with no_exec */
+    if (!check && comparing() && (mrb->exc || strcmp(file->path, "main.rb") == 0)) {
+      mrb_gc_protect(mrb, mrb->exc ? mrb_obj_value(mrb->exc) : result);
+      report_result(mrb, result);
+    }
   }
   mrb_ccontext_free(mrb, ctx);
   mrb_gc_arena_restore(mrb, arena);

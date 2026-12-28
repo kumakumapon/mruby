@@ -1548,6 +1548,15 @@ def check_reference(browser, url, debug):
         const { reference } = await import(new URL('./reference.js', base));
         const { table } = await import(new URL('./api-table.js', base));
         const ids = new Set(reference.map(entry => entry.id));
+        const { verdict } = await import(new URL('./comparison.js', base));
+        for (const entry of reference.filter(e => e.mode === 'repl')) {
+            const { normal, invalid } = table.behavior[entry.id];
+            if (Boolean(invalid) !== Boolean(entry.errorSource)) throw Error(entry.id);
+            for (const sample of [normal, invalid].filter(Boolean)) {
+                if (sample.pair.length !== 2 || (!sample.reason && verdict(sample.pair) !== sample.verdict))
+                    throw Error('Comparison mismatch: ' + entry.id);
+            }
+        }
         const kinds = new Set(['candidate', 'shared', 'namespace', 'restricted', 'internal']);
         for (const [id, current, old] of table.rows) {
             const gap = table.gaps[id];
@@ -1939,6 +1948,88 @@ test("例外") { assert_raises(RuntimeError) { raise "sample" } }'''
     print("PASS reference, stateful REPL, tests, Prism tree, bytecode and version comparison")
 
 
+def check_context(browser, url):
+    page = browser.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(url)
+    loc = page.locator
+    source = loc("#source")
+    code = 'name = "12"\nname.scan(/\\d/)\n# name.scan'
+    source.fill(code)
+    pos = code.index('scan') + 2
+    source.evaluate('(el, pos) => el.setSelectionRange(pos, pos)', pos)
+    source.press('F1')
+    expect(loc("#api-list article > code")).to_have_text("String#scan(regexp)")
+    expect(loc(".normal-case")).to_contain_text("差あり")
+    expect(loc(".normal-case")).to_contain_text("NameError")
+    expect(loc(".invalid-case")).to_contain_text("NoMethodError")
+    expect(loc(".legacy-result")).to_be_empty()
+    loc(".normal-case button").click()
+    expect(loc(".normal-case .comparison")).to_have_count(2, timeout=15000)
+    page.keyboard.press("Escape")
+    expect(source).to_have_value(code)
+    page.wait_for_function("pos => document.querySelector('#source').selectionStart === pos", arg=pos)
+    loc("#review-code").click()
+    expect(loc("#review-list")).to_contain_text("String#scan")
+    expect(loc("#review-list button").filter(has_text="API・代替例")).to_have_count(1)
+    loc("#review-version").select_option("4.1.0")
+    expect(loc("#review-list")).not_to_contain_text("String#scan")
+    loc("#review-dialog summary").last.click()
+    loc("#rename-from").fill("name")
+    loc("#rename-to").fill("digits")
+    loc("#preview-name").click()
+    expect(loc("#rename-list input")).to_have_count(2)
+    page.once("dialog", lambda dialog: dialog.accept())
+    loc("#apply-name").click()
+    expect(source).to_have_value(code.replace("name", "digits", 2))
+    source.fill('def run\n  unused = 7\nend')
+    loc("#review-code").click()
+    expect(loc("#review-list")).to_contain_text("未使用")
+    loc("#outline summary").first.click()
+    expect(loc("#folded summary")).to_contain_text("def run")
+    page.keyboard.press("Escape")
+    source.fill('"abc".sca')
+    source.press("End")
+    loc("#complete").click()
+    option = loc("#completions button").filter(has_text="String#scan(")
+    expect(option).to_contain_text("4.0.0")
+    option.click()
+    expect(source).to_have_value('"abc".scan')
+    source.fill('Integer.sqrt(')
+    source.press("End")
+    expect(loc("#argument-tip")).to_contain_text("第 1 引数")
+    expect(loc("#syntax-line")).to_be_visible()
+    source.fill('"abc".scan(1)')
+    click(page, "run", "error")
+    loc("#console button").filter(has_text="API 候補").click()
+    expect(loc("#api-list article > code")).to_have_text("String#scan(regexp)")
+    page.keyboard.press("Escape")
+    source.fill('puts "same"\nwarn "err"\nMRUBY_VERSION == "4.1.0" ? 42 : "42"')
+    loc("#learn").click()
+    loc('[data-tool="compare"]').click()
+    loc("#run-compare").click()
+    expect(loc("#compare-status")).to_contain_text("違い", timeout=15000)
+    expect(loc("#compare-detail .different").first).to_contain_text("最終値の型")
+    expect(loc("#compare-detail")).to_contain_text("Integer")
+    expect(loc("#compare-detail")).to_contain_text("String")
+    expect(loc("#compare-detail tr").filter(has_text="標準エラー")).to_contain_text("err")
+    loc('[data-tool="api-reference"]').click()
+    loc("#api-matrix").click()
+    loc("#api-search").fill("")
+    loc("#api-support").select_option("successful-diff")
+    loc("#api-search").fill("Complex#real")
+    expect(loc("#api-rows small")).to_contain_text("差あり")
+    loc("#api-support").select_option("invalid")
+    loc("#api-search").fill("Array#fill")
+    loc("#api-rows button").click()
+    expect(loc(".invalid-case")).to_contain_text("RangeError")
+    expect(loc(".invalid-case")).to_contain_text("差あり")
+    assert not errors, errors
+    page.close()
+    print("PASS context help, hints, diagnostics, outline, rename and value/type/exception comparison")
+
+
 def check_touch(browser, url):
     """Exercise emulated touch and small screens in an isolated context."""
     page = browser.new_page(viewport={"width": 390, "height": 844}, has_touch=True,
@@ -1955,7 +2046,14 @@ def check_touch(browser, url):
     expect(loc("#save-status")).to_contain_text("保存済み")
     page.reload()
     expect(source).to_have_value("puts 6 * 7")
+    source.fill('"123".scan(/1/)')
+    source.evaluate("el => el.setSelectionRange(8, 8)")
+    loc("#context-api").tap()
+    expect(loc(".normal-case")).to_contain_text("NameError")
+    loc('#learn-dialog button[aria-label="閉じる"]').tap()
+    source.fill("puts 6 * 7")
     loc("#learn").tap()
+    loc("#api-reset").tap()
     expect(loc("#api-list article").first).to_be_visible()
     print("PASS touch run and saved draft")
 
@@ -2100,6 +2198,7 @@ def main():
         check_editing(browser, url)
         check_reference(browser, url, debug)
         check_learning(browser, url)
+        check_context(browser, url)
         check_publish(browser, url)
         if args.browser in ("chromium", "webkit"):
             check_touch(browser, url)
