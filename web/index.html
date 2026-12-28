@@ -257,6 +257,7 @@ calc(21)</textarea>
       <button data-tool="api-reference">API</button><button data-tool="repl">REPL</button>
       <button data-tool="tests">単体テスト</button><button data-tool="inspect">構文木・命令</button>
       <button data-tool="compare">バージョン比較</button>
+      <button data-tool="library">ライブラリ</button>
     </nav>
     <div id="api-reference">
       <p><button id="api-matrix" aria-pressed="false" aria-controls="api-versions">バージョン別対応表</button>
@@ -332,6 +333,36 @@ calc(21)</textarea>
       <textarea id="test-source" aria-label="テストコード" maxlength="32768" spellcheck="false"></textarea>
       <div class="lab-actions"><button id="run-tests">テスト実行</button><button id="test-example">例を追加</button></div>
       <p id="test-status" role="status"></p><pre id="test-output"></pre>
+      <div id="test-coverage"></div>
+    </div>
+    <div id="library" hidden>
+      <p>全ファイルを読み込み順に表示します。定義や使用箇所、依存関係は字句解析による候補です。コードは自動実行されません。</p>
+      <div class="lab-actions">
+        <button id="library-doc">API 仕様書を保存</button>
+        <button id="library-stubs">テストひな型を追加</button>
+        <button id="library-bench">ベンチマーク</button>
+      </div>
+      <p id="library-status" role="status"></p>
+      <p>ベンチマークは全ファイルと標準入力を使い、予備 1 回と計測 5 回を実行します。ひな型は期待値を記入するまで失敗します。</p>
+      <div id="bench-result"></div>
+      <details id="library-package">
+        <summary>ライブラリの入出力</summary>
+        <p>選択した Ruby ファイルだけを ZIP に保存します。main.rb、標準入力、テストは含みません。読込時は現在の作業を複製して main.rb の前に追加します。</p>
+        <div id="library-files"></div>
+        <div class="lab-actions">
+          <button id="library-export">選択を ZIP 保存</button>
+          <button id="library-import">ZIP を読み込む</button>
+          <input id="library-zip" type="file" accept=".zip" hidden>
+        </div>
+        <p id="library-io" role="status"></p>
+      </details>
+      <details open><summary>継承・ファイル依存図</summary>
+        <p>子クラス → 親クラス ／ 参照元 → 定義ファイル。定数名・トップレベルのメソッド名から推定します。</p>
+        <div id="library-graph"></div>
+      </details>
+      <h3>定義と使用箇所</h3>
+      <input type="search" id="library-search" placeholder="ファイル名・クラス名・メソッド名" aria-label="定義を絞り込む">
+      <div id="library-tree"></div>
     </div>
     <div id="inspect" hidden>
       <p>選択ファイル <code id="inspect-file"></code> を実行せずに解析します。</p>

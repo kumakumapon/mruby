@@ -1,3 +1,4 @@
+import { setupLibrary, displayCoverage } from './library.js';
 import { table } from './api-table.js';
 import { fields, verdict } from './comparison.js';
 import { reference } from './reference.js';
@@ -455,15 +456,18 @@ export function setupLearning(editor) {
     if (tool === 'api-reference') catalogue.show();
     else catalogue.release();
     note.textContent = '';
+    if (tool === 'library') library.show();
   }
   tabs.forEach(tab => { tab.onclick = () => select(tab.dataset.tool); });
   const catalogue = setupReference(select, editor, run);
+  const library = setupLibrary(editor, select, run);
 
   function setRunning(output) {
     activeOutput = output;
     const value = Boolean(output);
     stop.disabled = !value;
     get('api-reference').inert = value;
+    get('library').inert = value;
     for (const control of dialog.querySelectorAll('nav button, .lab-actions button, select, textarea')) {
       control.disabled = value;
     }
@@ -488,13 +492,14 @@ export function setupLearning(editor) {
     cancel();
     reset();
     catalogue.release();
+    library.clear();
     restoreSelection?.();
     restoreSelection = null;
   };
   get('learn').onclick = () => {
     select('api-reference');
     get('inspect-file').textContent = editor.current().active;
-    for (const id of ['inspect-output', 'inspect-guide', 'test-output', 'test-status', 'compare-status',
+    for (const id of ['inspect-output', 'inspect-guide', 'test-output', 'test-status', 'test-coverage', 'compare-status',
       'compare-detail', 'current-result', 'legacy-result']) get(id).textContent = '';
     dialog.showModal();
   };
@@ -588,10 +593,12 @@ export function setupLearning(editor) {
     tests.dispatchEvent(new Event('input'));
     tests.focus();
   };
+  tests.addEventListener('input', () => get('test-coverage').replaceChildren());
   get('run-tests').onclick = () => {
     const { files, stdin } = editor.current();
-    get('test-status').textContent = get('test-output').textContent = '';
-    run('tests', { files, stdin, tests: tests.value }, ({ results, failed, status, text }) => {
+    get('test-status').textContent = get('test-output').textContent = get('test-coverage').textContent = '';
+    run('tests', { files, stdin, tests: tests.value }, ({ results, failed, status, text, coverage }) => {
+      if (!status && results.length) displayCoverage(coverage, files, editor);
       get('test-status').textContent = (status ? '中断 · ' : '') + (results.length
         ? '成功 ' + (results.length - failed) + ' 件 · 失敗 ' + failed + ' 件' : 'テストが実行されませんでした。');
       get('test-output').textContent = results.join('\n') + '\n' + text;

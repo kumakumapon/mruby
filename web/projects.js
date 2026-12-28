@@ -69,7 +69,7 @@ async function readProject(items) {
   return projectData({ files, active: main < 0 ? files[0].path : 'main.rb' });
 }
 
-function download(name, blob) {
+export function download(name, blob) {
   const link = document.createElement('a');
   link.href = URL.createObjectURL(blob);
   link.download = name;

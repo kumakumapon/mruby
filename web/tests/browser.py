@@ -1948,6 +1948,123 @@ test("例外") { assert_raises(RuntimeError) { raise "sample" } }'''
     print("PASS reference, stateful REPL, tests, Prism tree, bytecode and version comparison")
 
 
+def check_library(browser, url):
+    page = browser.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url)
+    loc = page.locator
+    tools = loc('[data-tool="library"]')
+    source = loc("#source")
+    main = 'puts gets\nputs Demo::Scale.new.twice(6)\n# twice\n"twice"'
+    source.fill(main)
+    loc("#stdin").fill("同じ入力")
+    loc("#learn").click()
+    tools.click()
+    loc("#library-package summary").click()
+
+    def upload(files):
+        data = BytesIO()
+        with ZipFile(data, "w", compression=ZIP_DEFLATED) as archive:
+            for path, code in files:
+                archive.writestr(path, code)
+        loc("#library-zip").set_input_files({"name": "library.zip", "mimeType": "application/zip",
+                                              "buffer": data.getvalue()})
+
+    upload([("main.rb", "raise")])
+    expect(loc("#library-io")).to_contain_text("main.rb")
+    upload([("../bad.rb", "raise")])
+    expect(loc("#library-io")).to_contain_text("パス")
+    expect(loc("#projects option")).to_have_count(1)
+    base = "# 基底クラス\nclass Base\nend"
+    child = ("module Demo\n  class Scale < Base\n    def twice(x)\n      x * 2\n    end\n"
+             "    def self.unused(x)\n      x\n    end\n  end\nend")
+    upload([("lib/base.rb", base), ("lib/scale.rb", child)])
+    expect(loc("#projects option")).to_have_count(2)
+    expect(source).to_have_value(base)
+    expect(loc("#console")).to_be_empty()
+    loc("#learn").click()
+    tools.click()
+    expect(loc("#library-tree")).to_contain_text("Demo::Scale#twice(x)")
+    expect(loc("#library-tree")).to_contain_text("Demo::Scale.unused")
+    expect(loc("#library-graph")).to_contain_text("継承")
+    expect(loc("#library-graph")).to_contain_text("lib/base.rb")
+    expect(loc("#library-graph")).to_contain_text("main.rb")
+    loc("#library-tree button").filter(has_text="定義へ").first.click()
+    expect(source).to_have_value(base)
+    loc("#learn").click()
+    tools.click()
+    loc("#library-search").fill("twice")
+    expect(loc("#library-tree")).not_to_contain_text("unused")
+    expect(loc(".symbol-row summary")).to_have_text("使用候補 1 件")
+    loc(".symbol-row summary").click()
+    loc(".symbol-row details button").click()
+    expect(source).to_have_value(main)
+    assert source.evaluate("el => el.selectionStart") == main.index("twice")
+    loc("#learn").click()
+    tools.click()
+    with page.expect_download() as doc:
+        loc("#library-doc").click()
+    markdown = doc.value.path().read_text(encoding="utf-8")
+    assert "Demo::Scale#twice(x)" in markdown and "基底クラス" in markdown
+    if not loc("#library-export").is_visible():
+        loc("#library-package summary").click()
+    loc("#library-files input").first.uncheck()
+    with page.expect_download() as download:
+        loc("#library-export").click()
+    with ZipFile(download.value.path()) as archive:
+        assert archive.namelist() == ["lib/scale.rb"]
+        assert archive.read("lib/scale.rb").decode() == child
+    upload([("lib/base.rb", "raise")])
+    expect(loc("#library-io")).to_contain_text("重複")
+    expect(loc("#projects option")).to_have_count(2)
+    loc("#library-bench").click()
+    expect(loc("#library-status")).to_contain_text("中央値", timeout=15000)
+    expect(loc("#bench-result pre")).to_contain_text("同じ入力\n12")
+    assert loc("#bench-result pre").inner_text().count(" / ") == 4
+    loc('[data-tool="tests"]').click()
+    tests = loc("#test-source")
+    suite = 'test("倍") { assert_equal 8, Demo::Scale.new.twice(4) }'
+    tests.fill(suite)
+    tools.click()
+    loc("#library-stubs").click()
+    assert tests.input_value().startswith(suite + "\n")
+    assert "Demo::Scale#twice" in tests.input_value()
+    loc("#run-tests").click()
+    expect(loc("#test-status")).to_contain_text("失敗 2 件", timeout=15000)
+    tests.fill(suite)
+    loc("#run-tests").click()
+    expect(loc("#test-status")).to_contain_text("成功 1 件", timeout=15000)
+    cov = loc("#test-coverage details").filter(has_text="lib/scale.rb")
+    expect(cov).to_contain_text("未実行 1")
+    cov.locator("summary").click()
+    expect(cov.locator("button")).to_contain_text("7 行")
+    cov.locator("button").click()
+    expect(source).to_have_value(child)
+    expect(loc('#gutter [aria-current="line"]')).to_have_attribute("data-line", "7")
+    loc("#learn").click()
+    loc('[data-tool="tests"]').click()
+    tests.fill(suite + '\ntest("追加") { assert_equal 99, Demo::Scale.unused(99) }')
+    loc("#run-tests").click()
+    expect(loc("#test-status")).to_contain_text("成功 2 件", timeout=15000)
+    expect(cov).to_contain_text("未実行 0")
+    page.keyboard.press("Escape")
+    loc("#projects").select_option("0")
+    expect(source).to_have_value(main)
+    expect(loc("#stdin")).to_have_value("同じ入力")
+    expect(loc("#test-source")).to_have_value("")
+    source.fill("loop { }")
+    loc("#learn").click()
+    tools.click()
+    loc("#library-bench").click()
+    loc("#learn-stop").click()
+    expect(loc("#library-status")).to_contain_text("停止")
+    expect(loc("#bench-result")).to_be_empty()
+    assert not errors, errors
+    page.close()
+    print("PASS library tree, graph, references, docs, ZIP isolation, benchmarks and coverage")
+
+
 def check_context(browser, url):
     page = browser.new_page()
     errors = []
@@ -2199,6 +2316,7 @@ def main():
         check_reference(browser, url, debug)
         check_learning(browser, url)
         check_context(browser, url)
+        check_library(browser, url)
         check_publish(browser, url)
         if args.browser in ("chromium", "webkit"):
             check_touch(browser, url)

@@ -682,3 +682,26 @@ body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "o
   border: 1px solid #344962; overflow-wrap: anywhere; white-space: pre-wrap; }
 .comparison td { font-family: var(--mono); }
 .comparison .different, .comparison [data-verdict="差あり"] { color: #ffcf93; background: #372b24; }
+
+#library, #test-coverage { overflow-wrap: anywhere; }
+#library h3, #test-coverage h3 { padding: .8rem 0 .4rem; }
+#library-search { width: 100%; font-size: 1rem; }
+#library-files label { display: flex; align-items: center; gap: .55rem; padding: .35rem; }
+#library-files input { flex: none; }
+#library-graph, #library-tree, #test-coverage { margin: .6rem 0; }
+#library-tree details { padding-left: .75rem; border-left: 1px solid #344963; }
+#library-tree > details { padding: .2rem .75rem; border-left: .2rem solid #729aca; margin: .5rem 0; background: #101724; }
+#library-tree .symbol-row, .dependency {
+  display: flex; align-items: center; flex-wrap: wrap; gap: .45rem;
+  border-top: 1px solid #304055; padding: .4rem 0;
+}
+#library-tree code, .dependency code { color: #82e0bf; white-space: pre-wrap; }
+.symbol-row code { flex: 1 1 12rem; }
+.symbol-row details { flex-basis: 100%; }
+#learn-dialog .symbol-row summary { margin: 0; font-size: .82rem; }
+.dependency small { color: #a1bada; margin-left: auto; }
+#test-coverage button, .symbol-row details button { margin: .3rem; text-align: left; white-space: pre-wrap; }
+@media (max-width: 480px) {
+  #library-tree details { padding-left: .3rem; }
+  #library-tree > details { padding-inline: .4rem; }
+}
