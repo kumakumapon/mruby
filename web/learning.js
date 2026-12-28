@@ -1,9 +1,38 @@
 import { table } from './api-table.js';
+import { fields, verdict } from './comparison.js';
 import { reference } from './reference.js';
 import { activeGems } from './gems.js';
 import { validateProject } from './runtime.js';
 
 const get = id => document.getElementById(id);
+
+function comparisonView(pair, status = verdict(pair), reason = '') {
+  const view = document.createElement('div');
+  view.className = 'comparison';
+  const title = document.createElement('strong');
+  title.dataset.verdict = status;
+  title.textContent = status + (reason ? ' · ' + reason : '');
+  view.append(title);
+  if (!pair.every(Boolean)) return view;
+  const grid = document.createElement('table');
+  function line(values, header) {
+    const row = grid.insertRow();
+    if (!header && values[1] !== values[2]) row.className = 'different';
+    values.forEach((value, i) => {
+      const cell = document.createElement(header || !i ? 'th' : 'td');
+      cell.textContent = value == null ? '—' : value === '' ? '（空）' : value;
+      row.append(cell);
+    });
+  }
+  line(['観測項目', ...table.versions], true);
+  for (const [key, label] of Object.entries(fields)) {
+    const values = pair.map(item => item[key]);
+    if (values.every(value => value === undefined)) continue;
+    line([label + (values[0] !== values[1] ? ' · 差' : ''), ...values]);
+  }
+  view.append(grid);
+  return view;
+}
 
 function setupReference(select, editor, run) {
   const search = get('api-search');
@@ -109,6 +138,13 @@ function setupReference(select, editor, run) {
       if (support.value === 'examples' && !example) return false;
       if (support.value === 'errors' && !example?.errorSource) return false;
       if (support.value === 'legacy' && !example?.legacy) return false;
+      const observed = table.behavior[name];
+      if (support.value === 'successful-diff' && (legacy !== 'pass' || observed?.normal.verdict !== '差あり')) return false;
+      if (support.value === 'behavior' && observed?.normal.verdict !== '差あり') return false;
+      if (support.value === 'invalid' && observed?.invalid?.verdict !== '差あり') return false;
+      if (support.value === 'same' && observed?.normal.verdict !== '一致') return false;
+      if (support.value === 'unknown' && observed?.normal.verdict !== '未検証' &&
+          observed?.invalid?.verdict !== '未検証') return false;
       if (support.value === 'diff' && current === legacy) return false;
       if (support.value === 'common' && !(current && legacy && legacy !== 'error')) return false;
       const text = example ? example.index : normalize(name);
@@ -117,6 +153,8 @@ function setupReference(select, editor, run) {
     for (const [name, current, legacy] of visible(found, 60, index)) {
       const example = examples.get(name);
       const gap = table.gaps[name];
+      const abnormal = support.value === 'invalid' ||
+        (support.value === 'unknown' && table.behavior[name]?.invalid?.verdict === '未検証');
       const row = rows.insertRow();
       const title = document.createElement('th');
       title.scope = 'row';
@@ -129,10 +167,12 @@ function setupReference(select, editor, run) {
           search.value = target ? target.signature : owner + (owner === 'Thread::Backtrace' ? '::' : '.');
           category.value = target?.category || '';
           toggleMatrix();
-          if (support.value === 'legacy') {
+          if (['legacy', 'successful-diff', 'behavior', 'invalid', 'same', 'unknown'].includes(support.value)) {
             const details = list.querySelector('details');
             details.addEventListener('toggle', () => {
-              details.querySelector('.api-legacy')?.scrollIntoView({ block: 'center' });
+              const target = support.value === 'legacy' ? '.api-legacy' :
+                abnormal ? '.invalid-case' : '.normal-case';
+              details.querySelector(target)?.scrollIntoView({ block: 'center' });
             }, { once: true });
             details.open = true;
             details.querySelector('summary').focus();
@@ -144,6 +184,12 @@ function setupReference(select, editor, run) {
         const note = document.createElement('small');
         note.textContent = gap.target ? '→ ' + gap.target : policies[gap.kind][0];
         title.append(note);
+      }
+      if (table.behavior[name]) {
+        const badge = document.createElement('small');
+        const key = abnormal ? 'invalid' : 'normal';
+        badge.textContent = (key === 'invalid' ? '異常入力 ' : '作例 ') + table.behavior[name][key].verdict;
+        title.append(badge);
       }
       row.append(title);
       for (const value of [current, legacy]) {
@@ -199,6 +245,32 @@ function setupReference(select, editor, run) {
         failure.textContent = entry.errorSource;
         failure.setAttribute('aria-label', '例外を再現するコード');
         details.append(failure);
+      }
+      const observed = table.behavior[entry.id];
+      if (observed) {
+        for (const key of ['normal', 'invalid']) {
+          const sample = observed[key];
+          if (!sample) continue;
+          const block = document.createElement('section');
+          block.className = key + '-case';
+          const title = key === 'normal' ? '通常入力' : '異常入力';
+          const source = key === 'normal' ? entry.source : entry.errorSource;
+          const button = document.createElement('button');
+          button.textContent = title + 'を両版で再実行';
+          const result = document.createElement('div');
+          result.ariaLive = 'polite';
+          const example = { files: [{ path: 'main.rb', source }], stdin: '' };
+          button.onclick = () => run('compare', example, pair => {
+            const values = pair.map(item => item.observed);
+            result.replaceChildren(comparisonView(values, sample.verdict === '未検証' ? '未検証' : verdict(values),
+              sample.reason));
+            for (const item of pair) if (!item.observed) result.append(item.text);
+          }, result, true);
+          const code = document.createElement('samp');
+          code.textContent = source;
+          block.append(title + ' · ', code, comparisonView(sample.pair, sample.verdict, sample.reason), button, result);
+          details.append(block);
+        }
       }
       if (entry.legacy) {
         const { error, reason, source, output } = entry.legacy;
@@ -350,7 +422,16 @@ function setupReference(select, editor, run) {
     show();
     search.focus();
   };
-  return { show, release };
+  function help(query) {
+    const entry = examples.get(query);
+    category.value = support.value = '';
+    search.value = entry?.signature || query;
+    if (!versions.hidden) toggleMatrix();
+    else show();
+    if (entry) list.querySelector('details').open = true;
+    else search.focus();
+  }
+  return { show, release, help };
 }
 
 export function setupLearning(editor) {
@@ -401,19 +482,39 @@ export function setupLearning(editor) {
     input.value = log.textContent = note.textContent = '';
   }
   get('repl-reset').onclick = reset;
+  let restoreSelection;
   dialog.onclose = () => {
     if (dialog.open) return;
     cancel();
     reset();
     catalogue.release();
+    restoreSelection?.();
+    restoreSelection = null;
   };
   get('learn').onclick = () => {
     select('api-reference');
     get('inspect-file').textContent = editor.current().active;
     for (const id of ['inspect-output', 'inspect-guide', 'test-output', 'test-status', 'compare-status',
-      'current-result', 'legacy-result']) get(id).textContent = '';
+      'compare-detail', 'current-result', 'legacy-result']) get(id).textContent = '';
     dialog.showModal();
   };
+
+  get('context-api').addEventListener('lookup', event => {
+    if (!dialog.open) {
+      const input = get('source');
+      const { selectionStart, selectionEnd, selectionDirection, value, scrollTop, scrollLeft } = input;
+      const active = editor.current().active;
+      // Chromium may reset the caret when focus returns from an inert dialog.
+      restoreSelection = () => {
+        if (input.value !== value || editor.current().active !== active) return;
+        input.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+        input.scrollTop = scrollTop;
+        input.scrollLeft = scrollLeft;
+      };
+      get('learn').click();
+    } else select('api-reference');
+    catalogue.help(event.detail);
+  });
 
   function execute(request) {
     const keep = request.action === 'repl';
@@ -437,7 +538,7 @@ export function setupLearning(editor) {
     });
   }
 
-  async function run(action, request, display, progress = note) {
+  async function run(action, request, display, progress = note, both = false) {
     if (activeOutput) return;
     const error = validateProject(request.files ?? [{ path: 'main.rb', source: request.source }], request.stdin ?? '');
     if (error || request.tests?.includes('\0')) {
@@ -448,7 +549,9 @@ export function setupLearning(editor) {
     setRunning(progress);
     progress.textContent = '処理中…';
     try {
-      const result = await execute({ action, ...request });
+      const result = both ? await Promise.all([false, true].map(legacy =>
+        execute({ action, ...request, legacy }).catch(e => ({ status: 1, text: e.message })))) :
+        await execute({ action, ...request });
       if (generation !== id) return;
       note.textContent = result.status ? 'エラー' : '';
       display(result);
@@ -511,6 +614,7 @@ export function setupLearning(editor) {
     setRunning(note);
     note.textContent = '実行中…';
     get('compare-status').textContent = '';
+    get('compare-detail').replaceChildren();
     const versions = ['current', 'legacy'].filter(key => {
       const result = get(key + '-result');
       result.textContent = '';
@@ -526,9 +630,11 @@ export function setupLearning(editor) {
     }));
     if (generation !== id) return;
     if (values.length === 2) {
-      const [a, b] = values;
-      get('compare-status').textContent = a.status === b.status && a.text === b.text
-        ? '実行状態と出力は同じです。' : '実行状態または出力に違いがあります。';
+      const pair = values.map(item => item.observed);
+      const status = verdict(pair);
+      get('compare-detail').append(comparisonView(pair));
+      get('compare-status').textContent = status === '一致' ? '今回の観測結果は同じです。' :
+        status === '差あり' ? '観測結果に違いがあります。' : '未検証 · 実行結果を確認してください。';
     }
     note.textContent = '';
     setRunning(null);

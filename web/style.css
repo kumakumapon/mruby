@@ -656,3 +656,29 @@ body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "o
 @media (max-height: 480px) {
   #learn-tabs { position: static; }
 }
+
+#syntax-line { position: absolute; width: 100%; height: var(--line); background: #ff567224; border-bottom: 1px dashed #ff8faa; }
+#argument-tip { display: block; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: .25rem .8rem; font: .8rem var(--mono); color: #dce9fa; background: #203149; }
+#argument-tip[hidden] { display: none; }
+#argument-tip strong, .comparison [data-verdict="一致"] { color: #7de0be; }
+#completions small { display: block; white-space: normal; color: #acbfd7; margin-top: .25rem; }
+#review-dialog { overflow-wrap: anywhere; max-height: 85dvh; }
+#review-dialog details { border-top: 1px solid var(--edge); margin-top: .7rem; padding: .7rem 0; }
+#review-dialog summary { cursor: pointer; color: #aaccff; }
+#review-dialog label { display: flex; align-items: center; gap: .6rem; margin-block: .5rem; }
+#rename-list input { flex: none; }
+#review-version { color: inherit; background: #171f30; padding: .4rem; }
+#mini { display: block; background: #101825; width: 100%; cursor: crosshair; margin-top: .8rem; }
+#folded button, #folded summary { display: block; text-align: left; white-space: pre-wrap; font: .8rem/1.5 var(--mono); }
+#folded button { border: 0; background: transparent; padding: .15rem; }
+#folded button:hover { background: #23334b; }
+#folded details summary::before { content: '▸ '; }
+#folded details[open] > summary::before { content: '▾ '; }
+#api-list section { margin: 1rem 0; overflow-wrap: anywhere; }
+#learn-dialog .comparison { margin: .65rem 0; font-size: .82rem; color: #bdd1ec; }
+.comparison table { width: 100%; table-layout: fixed; border-collapse: collapse; margin-top: .3rem; }
+.comparison th, .comparison td { vertical-align: top; padding: .36rem; text-align: left;
+  border: 1px solid #344962; overflow-wrap: anywhere; white-space: pre-wrap; }
+.comparison td { font-family: var(--mono); }
+.comparison .different, .comparison [data-verdict="差あり"] { color: #ffcf93; background: #372b24; }

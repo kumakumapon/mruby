@@ -1,3 +1,5 @@
+import { hint, qualified, describe, lookup } from './context.js';
+import { setupReview } from './review.js';
 import { analyze, candidates, format, indentation } from './language.js';
 import { createSession, limit, validateProject } from './runtime.js';
 
@@ -21,6 +23,7 @@ export function setupAssist({ source, current, select, snapshot }) {
     checking = null;
     job?.stop();
     syntax.hidden = true;
+    get('syntax-line').hidden = true;
     diagnostic = null;
   }
 
@@ -37,6 +40,7 @@ export function setupAssist({ source, current, select, snapshot }) {
         syntax.title = diagnostic?.message || '全ファイルの構文を確認しました';
         syntax.classList.toggle('stderr', !!diagnostic);
         syntax.disabled = !event.file;
+        markError();
       });
       checking = job;
       job.start({ files: snapshot(), checkOnly: true });
@@ -53,7 +57,7 @@ export function setupAssist({ source, current, select, snapshot }) {
   }
   syntax.onclick = () => {
     const file = current().files.find(f => f.path === diagnostic?.file);
-    if (file) jump(file, diagnostic.offset ?? 0);
+    if (file) jump(file, diagnostic.offset ?? 0, 1);
   };
 
   function edit(start, end, text, mode = 'end') {
@@ -82,11 +86,18 @@ export function setupAssist({ source, current, select, snapshot }) {
   function complete() {
     const end = source.selectionStart;
     const prefix = /[@$\p{L}\p{N}_.!?]*$/u.exec(source.value.slice(Math.max(0, end - 256), end))[0];
-    const names = candidates(current().files, prefix);
+    const choices = qualified(source.value.slice(0, end), prefix);
+    const names = choices.length ? choices.map(([name]) => name) : candidates(current().files, prefix);
     popup.replaceChildren();
     for (const name of names) {
       const button = document.createElement('button');
       button.textContent = name;
+      const entry = choices.find(([n]) => n === name)?.[1] || lookup([{ value: name }], 0)[0];
+      if (entry) {
+        const info = document.createElement('small');
+        info.textContent = entry.signature + ' · ' + describe(entry);
+        button.append(info);
+      }
       button.onclick = () => edit(end - prefix.length, end, name);
       popup.append(button);
     }
@@ -117,6 +128,68 @@ export function setupAssist({ source, current, select, snapshot }) {
     return source.value.slice(Math.max(0, a - 256), a).match(/[\p{L}\p{N}_!?]*$/u)[0] +
       source.value.slice(b, b + 256).match(/^[\p{L}\p{N}_!?]*/u)[0];
   }
+
+  const api = get('context-api');
+  const tip = get('argument-tip');
+  const line = get('syntax-line');
+  function markError() {
+    line.hidden = !diagnostic?.line || diagnostic.file !== current().active?.path;
+    if (!line.hidden) {
+      const style = getComputedStyle(source);
+      line.style.top = (parseFloat(style.paddingTop) + (diagnostic.line - 1) *
+        parseFloat(style.lineHeight) - source.scrollTop) + 'px';
+    }
+  }
+  source.addEventListener('scroll', markError);
+
+  function help(query) {
+    api.dispatchEvent(new CustomEvent('lookup', { detail: query }));
+  }
+  function openHelp() {
+    const { direct, call } = hint(source.value, source.selectionStart);
+    const found = direct.length ? direct : call;
+    if (source.selectionEnd > source.selectionStart) return help(selection().trim());
+    help(found.length === 1 ? found[0].id : selection() || found[0]?.id.split('#').at(-1) || '');
+  }
+  api.onclick = openHelp;
+  setupReview({ source, current, snapshot, selection, jump, help });
+
+  let pending;
+  function updateHint() {
+    clearTimeout(pending);
+    tip.hidden = true;
+    if (source.readOnly || source.value.length >= 32000 || document.activeElement !== source) return;
+    pending = setTimeout(() => {
+      const { call, arg } = hint(source.value, source.selectionStart);
+      if (!call.length) return;
+      const entry = call[0];
+      const mark = document.createElement('strong');
+      const parts = entry.signature.match(/^[^(]*\(([^)]*)\)/)?.[1].split(',');
+      mark.textContent = '第 ' + (arg + 1) + ' 引数 ' + (parts?.[arg]?.trim() || '');
+      tip.replaceChildren(mark, ' · ' + entry.signature + (call.length > 1 ? ' ほかの候補あり' : ''));
+      tip.onclick = () => help(call.length === 1 ? entry.id : entry.id.split('#').at(-1));
+      tip.hidden = false;
+    }, 100);
+  }
+  source.addEventListener('input', updateHint);
+  source.addEventListener('keyup', updateHint);
+  source.addEventListener('click', updateHint);
+  // The textarea overlays the highlighted source. Hit-test its mirror without
+  // moving the caret, even with mixed-width Japanese text.
+  let hover;
+  source.addEventListener('mousemove', event => {
+    clearTimeout(hover);
+    hover = setTimeout(() => {
+      const span = [...get('colors').querySelectorAll('.method')].find(el => {
+        const rect = el.getBoundingClientRect();
+        return rect.left <= event.clientX && event.clientX <= rect.right &&
+          rect.top <= event.clientY && event.clientY <= rect.bottom;
+      });
+      const token = span && hint(source.value, Number(span.dataset.start)).direct[0];
+      source.title = token ? token.signature + ' · ' + describe(token) + '（候補・F1 で詳細）' : '';
+    }, 120);
+  });
+  source.addEventListener('mouseleave', () => { clearTimeout(hover); source.title = ''; });
 
   function search() {
     results.replaceChildren();
@@ -230,7 +303,8 @@ export function setupAssist({ source, current, select, snapshot }) {
   source.addEventListener('keydown', e => {
     if (source.readOnly || e.isComposing || e.altKey) return;
     const mod = e.ctrlKey || e.metaKey;
-    if (mod && e.key === '/') comment();
+    if (e.key === 'F1') openHelp();
+    else if (mod && e.key === '/') comment();
     else if (mod && e.code === 'Space') complete();
     else if (mod && e.key.toLowerCase() === 'f') find(false);
     else if (e.key === 'F12') find(true);
@@ -247,6 +321,8 @@ export function setupAssist({ source, current, select, snapshot }) {
   return function update(locked, modified) {
     popup.hidden = true;
     for (const button of get('edit-tools').querySelectorAll('button:not(#split, #live-check)')) button.disabled = locked;
+    markError();
+    updateHint();
     if (locked) stopCheck();
     else if (modified) schedule();
     refreshSplit();
