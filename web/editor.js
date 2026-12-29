@@ -1,8 +1,18 @@
 import { analyze } from './language.js';
 import { setupAssist } from './assist.js';
 import { maxFiles, validatePath } from './runtime.js';
+import { validateAssets } from './assets.js';
 
 const byId = id => document.getElementById(id);
+
+export function validateGameState(value = '') {
+  // Reject unpaired surrogates from JSON before the UTF-8 conversion can replace them.
+  if (typeof value !== 'string' || value.length > 16384 || /[\0\uD800-\uDFFF]/u.test(value) ||
+      new TextEncoder().encode(value).length > 16384) {
+    throw new Error('ゲームのセーブデータは NUL 文字を含まない 16 KiB 以内の文字列にしてください。');
+  }
+  return value;
+}
 
 function element(tag, text) {
   const item = document.createElement(tag);
@@ -299,18 +309,30 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
   }
   projects.onchange = () => switchProject(projects.selectedIndex);
 
-  function addProject({ files, label, stdin = '', active, terminal, tests = '', watch = '' }) {
+  function addProject({ files, label, stdin = '', active, terminal, tests = '', watch = '', assets = [], gameState = '' }) {
     const entries = files.map(makeFile);
     const index = workspaces.length;
-    workspaces.push({ files: entries, stdin, label, terminal, tests, watch, active: entries.find(f => f.path === active) });
+    workspaces.push({ files: entries, stdin, label, terminal, tests, watch, assets, gameState,
+      active: entries.find(f => f.path === active) });
     projects.add(new Option(label, index));
   }
 
-  function openProject(files, title, terminal) {
+  function openProject(files, title, terminal, assets = []) {
     const index = workspaces.length;
     const label = index ? '作例 ' + index + (title ? ' · ' + title : '') : '自分のコード';
-    addProject({ files, label, terminal });
+    addProject({ files, label, terminal, assets: validateAssets(assets) });
     switchProject(index);
+  }
+
+  function setAssets(assets) {
+    project.assets = validateAssets(assets);
+    onEdit();
+  }
+
+  function setGameState(value) {
+    if (value === project.gameState) return;
+    project.gameState = validateGameState(value);
+    onEdit();
   }
 
   function importProject(data) {
@@ -443,6 +465,8 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
   function serialize(entry) {
     return {
       label: entry.label,
+      assets: entry.assets.map(asset => ({ ...asset })),
+      gameState: entry.gameState,
       tests: entry === project ? tests.value : entry.tests,
       watch: entry === project ? watch.value : entry.watch,
       terminal: entry === project ? screen.settings() : entry.terminal,
@@ -458,6 +482,6 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
 
   openProject([{ path: 'main.rb', source: source.value }]);
   initialized = true;
-  return { insert, openProject, reveal, resetLocation, snapshot, restore, state,
+  return { insert, openProject, reveal, resetLocation, snapshot, restore, state, setAssets, setGameState,
     current: () => serialize(project), importProject, closeProject, rename, copy };
 }

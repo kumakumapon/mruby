@@ -745,3 +745,35 @@ body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "o
   #course select, #course input, #course textarea { font-size: 1rem; }
   #course button, #course select { min-height: 44px; }
 }
+#assets-dialog { overflow-wrap: anywhere; }
+#assets-dialog .asset-row {
+  display: flex; align-items: center; flex-wrap: wrap; gap: .55rem; margin: .6rem 0;
+}
+#assets-dialog label {
+  display: flex; align-items: center; gap: .3rem; font-size: .85rem; max-width: 100%;
+}
+#assets-dialog input[type=number] { width: 5rem; }
+#assets-dialog input[type=color] { width: 3rem; height: 2.4rem; padding: .15rem; }
+#assets-dialog select { border: 1px solid #485873; border-radius: .4rem; padding: .54rem; }
+#asset-import, #pixel-save, #sound-save, #pixel-erase[aria-pressed=true] {
+  background: #ff8799; color: #180c10;
+}
+#asset-status:not(:empty) { color: #ffda92; }
+#pixel-editor, #sound-editor { background: #10141d; padding: .5rem; border-radius: .7rem; }
+#asset-list .asset-row { border-top: 1px solid var(--edge); padding-top: .6rem; }
+#asset-list code { flex: 1 1 8rem; color: #9ae1bb; }
+#asset-list small { color: #b5c3d7; }
+#asset-list img, #pixel-canvas {
+  background: repeating-conic-gradient(#34415a 0 25%, #242d3e 0 50%) 0 0 / 20px 20px;
+  image-rendering: pixelated;
+}
+#asset-list img { width: 3rem; height: 3rem; object-fit: contain; }
+#pixel-canvas {
+  display: block; margin: 1rem auto; max-width: 100%; touch-action: none;
+  cursor: crosshair; outline: 1px solid #677995;
+}
+#asset-audio { max-width: 100%; }
+@media (max-width: 660px) {
+  #assets-dialog button, #assets-dialog input, #assets-dialog select { min-height: 44px; }
+  #assets-dialog input { font-size: 1rem; }
+}

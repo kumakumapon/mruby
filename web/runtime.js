@@ -62,6 +62,22 @@ export function supportsDebug() {
     typeof WebAssembly.promising === 'function';
 }
 
+// WebKit cannot decode a PNG Blob inside an opaque file:// worker. Decode only
+// the already size-checked PNG and return its pixels, never a user-supplied URL.
+async function decodeFile(encoded) {
+  try {
+    const image = new Image();
+    image.src = 'data:image/png;base64,' + encoded;
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const context = canvas.getContext('2d');
+    context.drawImage(image, 0, 0);
+    return context.getImageData(0, 0, canvas.width, canvas.height);
+  } catch { return null; }
+}
+
 // The page owns the deadline. Even a worker stuck inside Wasm can be killed.
 export function createSession(report) {
   let worker, run = 0, paused = false;
@@ -82,7 +98,7 @@ export function createSession(report) {
     }), remaining);
   }
 
-  function start({ source, stdin = '', debug = false, exceptions = false, terminal = false, graphics = false, inputLog, breakpoints = [], checkOnly = false,
+  function start({ source, stdin = '', debug = false, exceptions = false, terminal = false, graphics = false, inputLog, assets, gameState, breakpoints = [], checkOnly = false,
                    files = [{ path: 'main.rb', source, breakpoints }] }) {
     if (worker) finish({ type: 'stopped' });
     const error = validateProject(files, stdin);
@@ -94,6 +110,7 @@ export function createSession(report) {
     }
 
     const id = ++run;
+    const localFile = graphics && location.protocol === 'file:';
     remaining = timeout;
     try {
       worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
@@ -110,6 +127,13 @@ export function createSession(report) {
           clearTimeout(timer);
           remaining = timeout;
           if (data.type === 'awake') arm();
+          return;
+        }
+        if (graphics && (data.type === 'save' || data.type === 'audio')) return report(data);
+        if (localFile && data.type === 'decode') {
+          decodeFile(data.encoded).then(pixels => {
+            if (id === run) worker?.postMessage({ id, decoded: true, pixels }, pixels ? [pixels.data.buffer] : []);
+          });
           return;
         }
         if (graphics && data.type === 'canvas') {
@@ -130,7 +154,7 @@ export function createSession(report) {
       arm();
       // Structured cloning freezes this run's source order and breakpoints.
       const wasmBinary = globalThis.embeddedWasm?.(debug || terminal);
-      worker.postMessage({ id, wasmBinary, files, stdin, debug, exceptions, terminal, graphics, inputLog, checkOnly });
+      worker.postMessage({ id, wasmBinary, files, stdin, debug, exceptions, terminal, graphics, inputLog, checkOnly, assets, gameState, localFile });
     } catch (error) {
       finish({ type: 'error', message: error.message });
     }

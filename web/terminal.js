@@ -171,7 +171,7 @@ export function setupTerminal(output, send, changed) {
   }
   clear();
   return {
-    clear, restore, settings: () => ({ ...settings }), begin: controls.begin, playback: controls.playback, tone: controls.tone,
+    clear, restore, settings: () => ({ ...settings }), begin: controls.begin, playback: controls.playback, tone: controls.tone, audio: controls.audio,
     paint(pixels) {
       if (canvas.width !== pixels.width) canvas.width = pixels.width;
       if (canvas.height !== pixels.height) canvas.height = pixels.height;

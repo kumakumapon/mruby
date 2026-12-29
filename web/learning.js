@@ -1,3 +1,5 @@
+import { routeAssets } from './star-route.js';
+import { toneWav } from './assets.js';
 import { setupLessons } from './lessons.js';
 import { setupLibrary, displayCoverage } from './library.js';
 import { table } from './api-table.js';
@@ -324,7 +326,7 @@ function setupReference(select, editor, run) {
     return details;
   }
 
-  function transfer({ mode, source, signature }) {
+  function transfer({ mode, source, signature, media }) {
     if (mode === 'tests') {
       const tests = get('test-source');
       const next = tests.value + (tests.value ? '\n' : '') + source + '\n';
@@ -345,8 +347,10 @@ function setupReference(select, editor, run) {
       input.focus();
     } else {
       dialog.close();
+      const assets = media === 'images' ? routeAssets() :
+        media === 'audio' ? [{ name: 'chime.wav', data: toneWav(550, 160) }] : [];
       editor.openProject([{ path: 'main.rb', source }], signature.split('(')[0],
-        mode === 'terminal' ? { enabled: true } : { graphics: true });
+        mode === 'terminal' ? { enabled: true } : { graphics: true }, assets);
     }
   }
 

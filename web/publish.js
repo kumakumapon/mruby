@@ -1,24 +1,23 @@
 import { validateProject, limit } from './runtime.js';
 import { terminalSettings } from './terminal.js';
 import { rubyZip } from './zip.js';
+import { encode, validateAssets } from './assets.js';
 
 const get = id => document.getElementById(id);
 const maxLink = 16000;
 const base = document.getElementById('embedded') ? null : new URL('.', import.meta.url);
 
 // Allow-list the portable fields in both directions, including on untrusted links.
-function portable({ files, terminal }) {
+function portable({ files, terminal, assets }) {
   if (!Array.isArray(files)) throw new Error('ファイルがありません。');
   const sources = files.map(({ path, source }) => ({ path, source }));
   const reason = validateProject(sources, '');
   if (reason) throw new Error(reason);
-  return { files: sources, terminal: terminalSettings(terminal) };
-}
-
-function encode(bytes) {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  return btoa(binary);
+  // Keep existing links compact and never include the player's save data.
+  const project = { files: sources, terminal: terminalSettings(terminal) };
+  const media = validateAssets(assets);
+  if (media.length) project.assets = media;
+  return project;
 }
 
 export function incoming() {

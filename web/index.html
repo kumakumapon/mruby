@@ -99,6 +99,7 @@
       <div id="edit-tools" role="group" aria-label="編集支援">
         <button id="complete" title="コード補完（Ctrl + Space）">補完</button>
         <button id="context-api" title="カーソル位置の API（F1）">API</button>
+        <button id="assets-open" aria-haspopup="dialog" disabled>素材</button>
         <button id="review-code">診断・構造</button>
         <button id="comment" title="コメント切り替え（Ctrl + /）"># コメント</button>
         <button id="format" title="インデントを 2 文字に整形">整形</button>
@@ -155,6 +156,7 @@ calc(21)</textarea>
         <button id="term-history">履歴</button>
         <button id="term-full" aria-pressed="false">全画面</button>
         <button id="term-stop">停止</button>
+        <span id="audio-status" role="status"></span>
         <span id="tape-status" role="status"></span>
       </div>
       <dialog id="term-dialog" aria-label="ターミナル設定">
@@ -170,7 +172,7 @@ calc(21)</textarea>
           <label><input type="checkbox" id="fit"> 画面に合わせる</label>
           <label>配色 <select id="theme"><option value="night">ナイト</option><option value="paper">ペーパー</option><option value="green">グリーン</option></select></label>
           </div>
-          <label><input type="checkbox" id="sound"> 効果音</label>
+          <label><input type="checkbox" id="sound"> 効果音・BGM</label>
           <label><input type="checkbox" id="gamepad"> 外部ゲームパッド</label>
           <fieldset><legend>次の対話実行</legend>
             <label><input type="checkbox" id="record-input"> キー操作を記録</label>
@@ -247,6 +249,63 @@ calc(21)</textarea>
       </details>
     </aside>
   </main>
+  <dialog id="assets-dialog" class="utility" aria-labelledby="assets-title">
+    <form method="dialog">
+      <h2 id="assets-title">ゲーム素材</h2>
+      <button aria-label="閉じる">×</button>
+    </form>
+    <p>この作業領域の Canvas でファイル名を指定して使えます。PNG は縦横 512 px まで、音声は WAV・MP3・Ogg に対応します。</p>
+    <div class="asset-row">
+      <button id="asset-import">ファイルを追加</button>
+      <input id="asset-files" type="file" multiple accept=".png,.wav,.mp3,.ogg" hidden>
+      <button id="pixel-new">ドット絵を作成</button>
+      <button id="sound-new">効果音を作成</button>
+    </div>
+    <p id="asset-status" role="status"></p>
+    <div id="pixel-editor" hidden>
+      <div class="asset-row">
+        <label>名前 <input id="pixel-name" maxlength="68" value="player.png"></label>
+        <label>幅 <input id="pixel-width" type="number" min="1" max="512" value="16"></label>
+        <label>高さ <input id="pixel-height" type="number" min="1" max="512" value="16"></label>
+        <button id="pixel-resize">サイズを反映</button>
+      </div>
+      <canvas id="pixel-canvas" width="16" height="16" aria-label="ドット絵の編集領域"></canvas>
+      <div class="asset-row">
+        <label>色 <input id="pixel-color" type="color" value="#ff657b"></label>
+        <button id="pixel-erase" aria-pressed="false">消しゴム</button>
+        <button id="pixel-undo" disabled>元に戻す</button>
+        <button id="pixel-save">PNG を登録</button>
+        <button id="pixel-cancel">取消</button>
+      </div>
+      <p>タップやドラッグで描きます。消しゴムで透明に戻せます。サイズを変えると左上を基準に切り取るか余白を足します。</p>
+    </div>
+    <div id="sound-editor" hidden>
+      <div class="asset-row">
+        <label>名前 <input id="sound-name" maxlength="68" value="coin.wav"></label>
+        <label>波形
+          <select id="sound-wave">
+            <option value="sine">正弦波</option>
+            <option value="square">矩形波</option>
+            <option value="triangle">三角波</option>
+          </select>
+        </label>
+      </div>
+      <div class="asset-row">
+        <label>周波数 <input id="sound-hz" type="number" min="40" max="4000" value="880"> Hz</label>
+        <label>長さ <input id="sound-ms" type="number" min="20" max="1200" value="160"> ms</label>
+      </div>
+      <div class="asset-row">
+        <button id="sound-preview">試聴</button>
+        <button id="sound-save">WAV を登録</button>
+        <button id="sound-cancel">取消</button>
+      </div>
+    </div>
+    <audio id="asset-audio" controls hidden></audio>
+    <h3>素材一覧</h3>
+    <p id="asset-budget"></p>
+    <div id="asset-list"></div>
+  </dialog>
+
   <dialog id="learn-dialog" class="utility" aria-labelledby="learn-title">
     <form method="dialog">
       <h2 id="learn-title">開発・学習</h2>
@@ -516,10 +575,10 @@ end</pre>
     </div>
     <p>公開 .rb ファイルを main.rb として新しい作業領域に読み込みます。</p>
     <h3>エクスポート</h3>
-    <p>JSON は全ファイルと順序、標準入力、ブレークポイントを保存します。ZIP はソースのみです。</p>
+    <p>JSON は全ファイルと順序、標準入力、ブレークポイントを保存します。JSON は素材とゲームのセーブデータも含みます。ZIP にはソースと素材を保存します。</p>
     <div class="save-actions">
       <button id="export-project" type="button">作業一式（JSON）</button>
-      <button id="export-zip" type="button">全ソース（ZIP）</button>
+      <button id="export-zip" type="button">ソースと素材（ZIP）</button>
     </div>
     <details>
       <summary>Ruby ファイルを個別にダウンロード</summary>
@@ -537,7 +596,7 @@ end</pre>
   </dialog>
   <dialog id="publish-dialog" class="utility" aria-labelledby="publish-title">
     <form method="dialog"><h2 id="publish-title">共有・配布</h2><button aria-label="閉じる">×</button></form>
-    <p>現在の作業領域の全ソースと画面設定を含みます。標準入力や操作履歴は含みません。実行専用でもソースは閲覧可能です。秘密情報を除いてください。</p>
+    <p>現在の作業領域の全ソース、素材と画面設定を含みます。標準入力、操作履歴、ゲームのセーブデータは含みません。実行専用でもソースは閲覧可能です。秘密情報を除いてください。</p>
     <h3>リンクを作成</h3>
     <div class="save-actions"><button id="make-share">共有リンク</button><button id="make-run">実行専用 URL</button></div>
     <div class="save-actions"><input id="share-url" aria-label="共有 URL" readonly><button id="copy-share">コピー</button></div>

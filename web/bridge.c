@@ -72,6 +72,7 @@ EM_ASYNC_JS(int, snapshot_pause, (void), {
 #include "debugger.h"
 #include "terminal.h"
 #include "graphics.h"
+#include "game_io.h"
 #endif
 
 EM_JS(void, write_bytes, (const char *bytes, size_t length, int err), {
@@ -261,7 +262,10 @@ run_ruby(int file_count, const char *paths, const char *sources, const char *std
 #endif
 #ifdef WEB_DEBUG
     if (terminal) install_terminal(mrb);
-    if (terminal == 2) install_graphics(mrb);
+    if (terminal == 2) {
+      install_graphics(mrb);
+      install_game_io(mrb);
+    }
     if (debug) debug_setup(mrb, files, file_count, breakpoints);
 #endif
     for (int i = 0; i < file_count && !mrb->exc && !failed; i++) {
