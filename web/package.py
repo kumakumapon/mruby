@@ -12,6 +12,7 @@ linked = build / 'linked'
 site = build / 'site'
 # Recheck examples on every package, including documentation-only edits.
 subprocess.run(['node', 'web/api-index.mjs'], cwd=web.parent, check=True)
+subprocess.run(['node', 'web/check-course.mjs'], cwd=web.parent, check=True)
 html = (web / 'index.html').read_bytes()
 assets = [*web.glob('*.js'), *web.glob('*.css'), web / 'playground.webmanifest', web / 'gem.svg']
 assets.extend(linked / name for name in (

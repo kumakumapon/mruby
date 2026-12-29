@@ -1,3 +1,4 @@
+import { setupLessons } from './lessons.js';
 import { setupLibrary, displayCoverage } from './library.js';
 import { table } from './api-table.js';
 import { fields, verdict } from './comparison.js';
@@ -445,6 +446,7 @@ export function setupLearning(editor) {
   const log = get('repl-log');
   const tests = get('test-source');
   const jobs = new Map();
+  let lessonsReady = false;
   let repl, activeOutput, generation = 0;
 
   function select(tool) {
@@ -457,6 +459,10 @@ export function setupLearning(editor) {
     else catalogue.release();
     note.textContent = '';
     if (tool === 'library') library.show();
+    if (tool === 'course' && !lessonsReady) {
+      setupLessons(run);
+      lessonsReady = true;
+    }
   }
   tabs.forEach(tab => { tab.onclick = () => select(tab.dataset.tool); });
   const catalogue = setupReference(select, editor, run);
@@ -468,8 +474,9 @@ export function setupLearning(editor) {
     stop.disabled = !value;
     get('api-reference').inert = value;
     get('library').inert = value;
+    get('course').inert = value;
     for (const control of dialog.querySelectorAll('nav button, .lab-actions button, select, textarea')) {
-      control.disabled = value;
+      if (!get('course').contains(control)) control.disabled = value;
     }
   }
 

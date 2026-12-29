@@ -705,3 +705,43 @@ body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "o
   #library-tree details { padding-left: .3rem; }
   #library-tree > details { padding-inline: .4rem; }
 }
+
+.error-help { white-space: normal; font: .88rem/1.65 system-ui; margin: .5rem 0; }
+.error-help summary { color: #a9d3ff; cursor: pointer; }
+.error-help button { margin-left: .6rem; padding: .25rem .5rem; }
+.error-help code, #course-cases code {
+  display: block; background: #0d1119; color: #9ae1bb; padding: .35rem .7rem;
+  white-space: pre-wrap; overflow-wrap: anywhere; font: .88rem/1.6 var(--mono);
+}
+#course { padding-top: .8rem; overflow-wrap: anywhere; }
+.course-bar { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin: .6rem 0; }
+.course-bar select {
+  color: inherit; background: #0c111b; border: 1px solid #485873; border-radius: .5rem;
+  padding: .55rem; max-width: 100%; min-width: 0; font: .9rem system-ui;
+}
+#course-item { flex: 1 1 15rem; }
+#course-meter { flex: 1; min-width: 4rem; accent-color: #86dec2; }
+#course-progress, #course .passed { color: #86dec2; }
+#course .failed, #course-warning, #course-storage { color: #ffb2be; }
+#course #course-problem, #course-score { font-size: 1rem; color: #f2f5fc; }
+#course p, #course-results code { white-space: pre-wrap; }
+#course #course-record { margin: 1.3rem 0 .2rem; color: #a5c8ff; }
+#course h3 { margin: 0; padding: 0; color: inherit; font: 600 1.15rem system-ui; }
+#course hr { border: 0; border-top: 1px solid var(--edge); margin: 1rem 0; }
+#tutorial ol { padding-left: 1.5rem; font-size: .9rem; line-height: 1.75; }
+#course label { display: block; margin-top: .8rem; font-size: .88rem; }
+#course label input { width: 100%; display: block; margin: .4rem 0; }
+#course-results > div { padding: .4rem .6rem; border-left: .2rem solid; margin: .5rem 0; }
+#course-results pre { white-space: pre-wrap; }
+#course button, #course select, #course input { min-height: 2.5rem; }
+#course section { display: block; border: 0; overflow: visible; }
+#course section[hidden] { display: none; }
+#course h3 { border: 0; }
+#course #author-tests textarea { flex: 1 1 9rem; min-height: 3rem; min-width: 0; }
+#course #author-tests > div { border-bottom: 1px solid var(--edge); padding-bottom: .5rem; }
+@media (max-width: 42rem) {
+  #course-unit { width: 100%; }
+  #course-item { flex-basis: 10rem; }
+  #course select, #course input, #course textarea { font-size: 1rem; }
+  #course button, #course select { min-height: 44px; }
+}
