@@ -1,3 +1,5 @@
+import { createGrader } from './grading.js';
+
 // Each run owns a Worker. Only the REPL reuses its VM across requests.
 const encode = new TextEncoder();
 const decode = new TextDecoder();
@@ -87,13 +89,18 @@ async function create(legacy, source) {
   });
 }
 
-self.onmessage = async ({ data: { action, files, source, stdin, tests, legacy } }) => {
+self.onmessage = async ({ data: { action, files, source, stdin, tests, legacy, cases } }) => {
   observed = action === 'compare' ? { stdout: '', stderr: '' } : undefined;
   text = '';
   size = failed = 0;
   results = [];
   coverage = [];
   try {
+    if (action === 'grade') {
+      const grade = await createGrader(await runtime(false));
+      postMessage({ rows: grade(source, cases) });
+      return;
+    }
     vm ??= await create(legacy, action === 'ast' ? source : '');
     let status;
     const samples = [];

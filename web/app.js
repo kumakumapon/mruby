@@ -1,3 +1,4 @@
+import { errorHelp } from './error-help.js';
 import { errorAPI } from './context.js';
 import { setupLearning } from './learning.js';
 import { setupInspector } from './inspector.js';
@@ -119,6 +120,11 @@ function showError(event) {
     }
     const reason = problem.message.replace('SyntaxError: ' + label + ': ', 'SyntaxError: ');
     output.append(jump, element('span', reason.trimEnd() + '\n'));
+    if (!document.body.classList.contains('player')) {
+      const kind = reason.startsWith('SyntaxError:') ? 'SyntaxError' :
+        reason.trimEnd().match(/\(([\w:]+)\)$/)?.[1];
+      if (kind) output.append(errorHelp(kind, jump.onclick));
+    }
   }
   byId('diagnostic').scrollIntoView({ block: 'nearest' });
 }

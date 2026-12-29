@@ -258,7 +258,90 @@ calc(21)</textarea>
       <button data-tool="tests">単体テスト</button><button data-tool="inspect">構文木・命令</button>
       <button data-tool="compare">バージョン比較</button>
       <button data-tool="library">ライブラリ</button>
+      <button data-tool="course">演習</button>
     </nav>
+    <div id="course" hidden>
+      <div class="course-bar">
+        <strong>学習・演習</strong>
+        <progress id="course-meter" value="0" max="200" aria-label="標準教材の進捗"></progress>
+        <span id="course-progress"></span>
+      </div>
+      <p id="course-storage" role="alert"></p>
+      <details id="tutorial">
+        <summary>はじめての方へ · 解き方を練習する</summary>
+        <ol>
+          <li>問題文とテストを読みます。たとえば twice(3) → 6 は「3 を渡すと 6 を返す」という意味です。</li>
+          <li>def から end までがメソッドです。引数 n を 2 倍するなら、次のように書きます。最後の式の値が戻り値です。</li>
+        </ol>
+        <pre>def twice(n)
+  n * 2
+end</pre>
+        <ol start="3">
+          <li>「採点する」を押し、実際の値と期待値を比べます。puts は表示用です。値を返すには式をそのまま書きます。</li>
+          <li>迷ったらヒントを順番に開きます。誤答は「要復習」に残り、正解すると外れます。解答と進捗はこのブラウザーに保存します。</li>
+        </ol>
+      </details>
+      <div class="course-bar">
+        <select id="course-unit" aria-label="分野"></select>
+        <select id="course-item" aria-label="問題"></select>
+        <button id="course-next">次へ →</button>
+      </div>
+      <p id="course-empty" hidden></p>
+      <section id="exercise">
+        <p id="course-record"></p>
+        <h3 id="course-title"></h3>
+        <p id="course-problem"></p>
+        <div id="course-cases"></div>
+        <p id="course-warning" hidden>追加教材です。テストも Ruby コードとして実行されます。内容を確認してから採点してください。</p>
+        <label for="course-source">あなたの解答 · answer.rb</label>
+        <textarea id="course-source" maxlength="8192" rows="6" autocapitalize="off" spellcheck="false"></textarea>
+        <div class="lab-actions">
+          <button id="course-grade">採点する</button>
+          <button id="course-hint">ヒント 1</button>
+          <button id="course-reset">初期コードに戻す</button>
+        </div>
+        <div id="course-hints"></div>
+        <p id="course-score" role="status"></p>
+        <div id="course-results"></div>
+        <details id="course-answer">
+          <summary>模範解答と解説</summary>
+          <pre id="course-solution"></pre>
+          <p id="course-explanation"></p>
+        </details>
+        <div class="course-bar">
+          <button id="course-export">教材を JSON 保存</button>
+          <button id="course-copy">この教材を元に作成</button>
+          <button id="course-remove" hidden>追加教材を削除</button>
+        </div>
+      </section>
+      <hr>
+      <div class="course-bar">
+        <button id="course-import">教材を読み込む</button>
+        <input type="file" id="course-file" accept=".json" hidden>
+        <button id="course-create">教材を作成</button>
+      </div>
+      <p id="course-io" role="status"></p>
+      <section id="author" hidden>
+        <h3>教材を作成</h3>
+        <p>各欄は必須です。テストには Ruby の式を入力します。保存後は「追加教材」から選んで JSON 形式で配布できます。</p>
+        <label>題名<input id="author-title" maxlength="80"></label>
+        <label>問題文<textarea id="author-problem" maxlength="2048"></textarea></label>
+        <label>初期コード<textarea id="author-starter" maxlength="8192" spellcheck="false"></textarea></label>
+        <h3>テスト</h3>
+        <div id="author-tests"></div>
+        <button id="author-add">テストを追加</button>
+        <label>ヒント 1<input id="author-first" maxlength="512"></label>
+        <label>ヒント 2<input id="author-second" maxlength="512"></label>
+        <label>模範解答<textarea id="author-solution" maxlength="8192" spellcheck="false"></textarea></label>
+        <label>解説<textarea id="author-explanation" maxlength="2048"></textarea></label>
+        <div class="lab-actions">
+          <button id="author-save">追加教材として保存</button>
+          <button id="author-check">模範解答を採点</button>
+          <button id="author-close">閉じる</button>
+        </div>
+        <p id="author-result" role="status"></p>
+      </section>
+    </div>
     <div id="api-reference">
       <p><button id="api-matrix" aria-pressed="false" aria-controls="api-versions">バージョン別対応表</button>
         <span id="api-hint">例は自動実行されません。表示例は 4.1.0 の初期状態です。</span></p>
