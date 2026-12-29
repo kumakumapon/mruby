@@ -1,3 +1,4 @@
+import { route } from './star-route.js';
 // Only list APIs used by the examples, not every gem linked into the build.
 import { activeGems } from './gems.js';
 
@@ -108,6 +109,7 @@ end`,
 ];
 
 const libraries = [
+  route,
   {
     id: 'orbit', title: 'Canvas · 図形を動かす', graphics: true,
     keywords: 'グラフィックス キー 移動 円 効果音',

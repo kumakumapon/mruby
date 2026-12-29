@@ -1,3 +1,4 @@
+import { setupAssets } from './assets.js';
 import { errorHelp } from './error-help.js';
 import { errorAPI } from './context.js';
 import { setupLearning } from './learning.js';
@@ -56,7 +57,7 @@ function setState(state, event = {}) {
   byId('status').textContent = checked ? '構文 OK' : labels[state];
   output.dataset.empty = checked ? 'すべてのファイルの構文を確認しました。' : '実行結果がここに表示されます';
   byId('location').textContent = paused ? formatLocation(event) : '';
-  for (const name of ['run', 'check', 'examples', 'learn', 'project-menu', 'apply-update']) byId(name).disabled = busy;
+  for (const name of ['run', 'check', 'examples', 'learn', 'assets-open', 'project-menu', 'apply-update']) byId(name).disabled = busy;
   byId('adopt').disabled = busy;
   if (document.body.classList.contains('invalid-share')) byId('run').disabled = true;
   mode.disabled = busy || !canDebug;
@@ -132,6 +133,8 @@ function showError(event) {
 function onEvent(event) {
   if (event.type === 'canvas') return screen.paint(event.pixels);
   if (event.type === 'playback') return screen.playback(event);
+  if (event.type === 'audio') return screen.audio(event);
+  if (event.type === 'save') return editor.setGameState(event.value);
   if (event.type === 'tone') return screen.tone(event);
   if (interactive && event.type === 'output') return screen.write(event.text, event.stream);
   if (event.type === 'output') return writeOutput(event.text, event.stream);
@@ -144,9 +147,10 @@ function start(debug, checkOnly = false) {
   debugging = debug;
   screen.clear();
   interactive = (mode.checked || graphics.checked) && !checkOnly;
-  const inputLog = interactive ? screen.begin() : undefined;
+  const { assets, gameState } = interactive && graphics.checked ? editor.current() : {};
+  const inputLog = interactive ? screen.begin(assets) : undefined;
   setState('running');
-  session.start({ files: editor.snapshot(), exceptions: byId('exceptions').checked, stdin: interactive ? '' : byId('stdin').value, debug, checkOnly, terminal: interactive, graphics: graphics.checked, inputLog });
+  session.start({ assets, gameState, files: editor.snapshot(), exceptions: byId('exceptions').checked, stdin: interactive ? '' : byId('stdin').value, debug, checkOnly, terminal: interactive, graphics: graphics.checked, inputLog });
 }
 
 byId('check').onclick = () => start(false, true);
@@ -168,6 +172,7 @@ byId('unsupported').hidden = canDebug;
 byId('hint').hidden = !canDebug;
 projects = setupProjects(editor);
 setupLearning(editor);
+setupAssets(editor);
 const checkAfterLoadFailure = byId('embedded') ? () => {} : setupUpdates(projects.saveForUpdate);
 setupExamples({ insert: editor.insert, openProject: editor.openProject });
 setState('idle');

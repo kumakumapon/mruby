@@ -16,13 +16,13 @@ function sourcePosition(source, line, byteColumn) {
 }
 
 // One worker and one VM per invocation.
-self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exceptions, terminal, graphics: canvas, inputLog, checkOnly } }) => {
+self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exceptions, terminal, graphics: canvas, inputLog, checkOnly, assets = [], gameState = '', localFile } }) => {
   const send = event => postMessage({ id, ...event });
   const profiler = createProfiler(files);
   let interrupted = false, lastPoll = 0, drew = false;
   let diagnostics = '';
   const errors = [];
-  let bytes = 0;
+  let bytes = 0, audioCommands = 0, saves = 0;
   let pending = '';
   let stream;
   let lastFlush = -Infinity;
@@ -56,12 +56,19 @@ self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exception
     diagnostics += text + '\n';
   }
 
-  let graphics, resume, hidden = false;
+  let graphics, resume, resolveImage, hidden = false;
+  // The VM suspends on each load, so there is at most one pending PNG.
+  function decodeFile(encoded) {
+    return new Promise(resolve => {
+      resolveImage = resolve;
+      send({ type: 'decode', encoded });
+    });
+  }
   let frame = performance.now();
   const controller = frameController(send, inputLog, flush, () => {
     const now = performance.now();
     if (now - frame >= 16) {
-      bytes = 0;
+      bytes = audioCommands = saves = 0;
       frame = now;
     }
   });
@@ -73,6 +80,11 @@ self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exception
       return;
     }
     if (data.displayed) return graphics?.displayed();
+    if (data.decoded) {
+      resolveImage(data.pixels);
+      resolveImage = null;
+      return;
+    }
     if (data.hidden != null) hidden = data.hidden;
     if (resume) {
       const mode = { continue: 0, step: 1, next: 2, out: 3, frame: 4 }[data.command];
@@ -110,8 +122,12 @@ self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exception
       const hit = await caches.match(url, { cacheName }).catch(() => null);
       if (hit) wasmBinary = new Uint8Array(await hit.arrayBuffer());
     }
+    const audio = new Set();
+    const saveDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
     if (canvas) {
-      graphics = createGraphics(pixels => postMessage({ id, type: 'canvas', pixels }, [pixels.data.buffer]));
+      for (const { name } of assets) if (/\.(wav|mp3|ogg)$/i.test(name)) audio.add(name);
+      graphics = createGraphics(pixels => postMessage({ id, type: 'canvas', pixels }, [pixels.data.buffer]),
+        assets, localFile ? decodeFile : undefined);
     }
     if (canvas || debug) {
       const wait = controller.api.waitKey;
@@ -128,6 +144,25 @@ self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exception
     }
     vm = await createVM({
       ...(wasmBinary && { wasmBinary, locateFile: file => file }),
+      gameAudio(command, name, volume, loop, fade) {
+        if (command === 4) return Number(audio.has(name));
+        if (command < 2 && !audio.has(name)) return 0;
+        if (++audioCommands > 16) throw new Error('音声命令の上限を超えました。');
+        send({ type: 'audio', command, name, volume, loop, fade });
+        return 1;
+      },
+      loadGame: () => gameState,
+      saveGame(data) {
+        let value;
+        try { value = saveDecoder.decode(data); } catch { return 0; }
+        if (value !== gameState) {
+          if (++saves > 16) throw new Error('セーブ回数の上限を超えました。');
+          account(data.length + 1);
+          gameState = value;
+          send({ type: 'save', value });
+        }
+        return 1;
+      },
       graphics, profiler, stopOnException: Boolean(exceptions),
       frameReady: () => drew || graphics?.painted(),
       accept: snapshot => accept(snapshot, files),

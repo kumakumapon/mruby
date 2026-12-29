@@ -1,3 +1,5 @@
+#include "game.h"
+
 /* The VM can submit drawing primitives, never JS or host object handles. */
 EM_JS(int, screen_command, (int op, double x, double y, double a, double b, const char *color, const char *text), {
   return Module.graphics.draw(op, x, y, a, b, UTF8ToString(color), UTF8ToString(text));
@@ -41,7 +43,13 @@ install_graphics(mrb_state *mrb)
   mrb_define_module_function(mrb, screen, "image", screen_image, MRB_ARGS_ARG(3, 1));
   mrb_load_string(mrb,
     "module Screen\n"
-    "  def self.open(w=640,h=480); __draw(0,w,h,0,0,'black',''); end\n"
+    "  def self.width; @width || 640; end\n"
+    "  def self.height; @height || 480; end\n"
+    "  def self.open(w=640,h=480)\n"
+    "    __draw(0,w,h,0,0,'black','')\n"
+    "    @width, @height = w, h\n"
+    "    nil\n"
+    "  end\n"
     "  def self.clear(c=:black); __draw(1,0,0,0,0,c.to_s,''); end\n"
     "  def self.rect(x,y,w,h,c); __draw(2,x,y,w,h,c.to_s,''); end\n"
     "  def self.circle(x,y,r,c); __draw(3,x,y,r,0,c.to_s,''); end\n"
@@ -59,4 +67,5 @@ install_graphics(mrb_state *mrb)
     "  def self.pressed?(k); Terminal.key_pressed?(k); end\n"
     "  def self.released?(k); Terminal.key_released?(k); end\n"
     "end\n");
+  install_game(mrb, screen);
 }

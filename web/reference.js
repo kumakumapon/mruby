@@ -377,7 +377,7 @@ const failures = {
 // contract for the illustrated call and optional links to other API ids.
 export const reference = [];
 
-function group(category, mode, entries) {
+function group(category, mode, entries, media) {
   for (const [signature, description, source, expected, returns, ...related] of entries) {
     const id = signature.split(/[ (]/)[0];
     // Keep nested receivers (Enumerator::Chain#each), but group a constant
@@ -386,7 +386,7 @@ function group(category, mode, entries) {
     const gem = providers.get(id) || (libraries[owner] && 'mruby-' + libraries[owner]);
     const [errorType, reason, errorSource] = failures[id] || [];
     reference.push({
-      id, owner, gem, category, mode, signature, description, source, expected,
+      id, owner, gem, category, mode, media, signature, description, source, expected,
       parameters: signature.slice(id.length).trim(), returns, related, errorType, errorSource,
       exceptions: errorType && errorType + '（' + reason + '）'
     });
@@ -1519,6 +1519,35 @@ group('Canvas', 'graphics', [
   ['Input.pressed?(key)', 'キーを押したフレームを判定します。', 'Screen.loop do\n  Screen.text(10, 20, Input.pressed?(:space).to_s)\n  break\nend'],
   ['Input.released?(key)', 'キーを離したフレームを判定します。', 'Screen.loop do\n  Screen.text(10, 20, Input.released?(:space).to_s)\n  break\nend']
 ]);
+
+group('Canvas', 'graphics', [
+  ['Sprite.new(name, width = nil, height = nil)', '素材名から画像を読み込みます。作例には飛行船の PNG が付属します。', 's = Sprite.new("airship.png", 16, 16)\ns.scale = 4\ns.draw'],
+  ['Sprite#draw', '左上の位置に描きます。中心を軸に回転し、同じ画面では layer が大きいほど手前です。', 's = Sprite.new("spark.png")\ns.x = 32\ns.y = 24\ns.angle = 30\ns.scale = 3\ns.alpha = 0.8\ns.layer = 2\ns.draw'],
+  ['Sprite#animate(frames, ticks = 6)', '左上が 0 のコマ番号の配列を指定し、update のたびにアニメーションを進めます。', 's = Sprite.new("airship.png", 16, 16)\ns.animate([0, 1], 2)\n4.times { s.update }\ns.draw'],
+  ['Sprite#update', '速度 vx、vy を座標に加え、コマを進めます。', 's = Sprite.new("spark.png")\ns.vx = 4\n10.times { s.update }\ns.draw'],
+  ['Sprite#hit?(other)', '拡大縮小後の矩形が重なるかを調べます。回転は判定に反映しません。', 'a = Sprite.new("spark.png")\nb = Sprite.new("spark.png")\nb.x = a.width - 1\nScreen.text(12, 12, a.hit?(b).to_s)'],
+  ['Tilemap.new(name, width, height, cells)', '画像を分割し、行ごとにコマ番号を並べます。nil は空きマスです。', 'map = Tilemap.new("skyline.png", 32, 32, [[0, 1, nil, 2]])\nmap.draw'],
+  ['Tilemap#tile_at(x, y)', 'ワールド座標にあるタイル番号を取得します。範囲外は nil です。', 'map = Tilemap.new("skyline.png", 32, 32, [[0, 1, 2]])\nScreen.text(12, 12, map.tile_at(50, 0).to_s)'],
+  ['Camera.move(x, y)', '表示領域の左上を移動します。Screen で描く文字や図形は動きません。', 'Camera.move(40, 20)\ns = Sprite.new("spark.png")\ns.x = 60\ns.y = 30\ns.draw'],
+  ['Camera.scroll(dx, dy)', '表示位置に移動量を加えます。', 'Camera.move(0, 0)\nCamera.scroll(12, 0)\nTilemap.new("skyline.png", 32, 32, [[1, 2, 0]]).draw'],
+  ['Screen.debug=(flag)', 'FPS、座標、速度、当たり判定の枠を重ねます。', 'Screen.debug = true\ns = Sprite.new("spark.png")\ns.y = 52\ns.vx = 3\ns.update.draw']
+], 'images');
+
+group('Canvas', 'graphics', [
+  ['Screen.fps', '直近の描画速度を返します。約 0.5 秒の初回計測が終わるまでは 0 です。', 'Screen.text(10, 40, Screen.fps.to_s + " FPS")'],
+  ['Particles#emit(x, y, count = 12, color = :gold, speed = 2, life = 30)', '指定位置から粒を放射します。update で寿命を 1 減らし、draw で描きます。', 'puffs = Particles.new\npuffs.emit(80, 60, 16, :gold)\n12.times { puffs.update }\npuffs.draw'],
+  ['GameSave.write(text)', '作業領域のゲーム状態を UTF-8 の文字列で保存します。上限は 16 KiB です。', 'GameSave.write("level 3")\nputs GameSave.read'],
+  ['GameSave.read', '保存した文字列を返します。未保存なら nil です。', 'puts GameSave.read || "未保存"'],
+  ['GameSave.clear', '現在の作業領域のゲーム状態を消します。', 'GameSave.clear\np GameSave.read']
+]);
+
+group('Canvas', 'graphics', [
+  ['Sound.available?(name)', '指定した名前の音声素材が登録されているかを返します。', 'puts Sound.available?("chime.wav")'],
+  ['Sound.play(name, volume = 1)', '登録した音を一度鳴らします。画面設定で音声を有効にしてください。', 'Sound.play("chime.wav", 0.5)\nTerminal.sleep(300)'],
+  ['Music.play(name, volume = 1, loop = true, fade_ms = 0)', '登録音声を BGM として再生します。例では短い効果音で試せます。', 'Music.play("chime.wav", 0.3, true, 100)\nTerminal.sleep(400)\nMusic.stop'],
+  ['Music.volume(level, fade_ms = 0)', 'BGM の音量を 0〜1 の範囲で変更します。', 'Music.play("chime.wav", 0.1)\nMusic.volume(0.4, 300)\nTerminal.sleep(500)\nMusic.stop'],
+  ['Music.stop(fade_ms = 0)', 'BGM を停止します。時間をミリ秒で指定すると徐々に音量を下げます。', 'Music.play("chime.wav", 0.3)\nTerminal.sleep(200)\nMusic.stop(300)\nTerminal.sleep(350)']
+], 'audio');
 
 group('単体テスト', 'tests', [
   ['test(name) { ... }', '名前を付けたテストを定義します。StandardError は失敗として記録します。', 'test("足し算") { assert_equal 3, 1 + 2 }'],

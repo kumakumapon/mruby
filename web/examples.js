@@ -1,3 +1,4 @@
+import { routeAssets } from './star-route.js';
 import { examples } from './catalog.js';
 
 export { examples };
@@ -187,7 +188,8 @@ export function setupExamples({ insert, openProject }) {
   };
   get('open').onclick = () => {
     dialog.close();
-    openProject(structuredClone(files), entry.title, entry.graphics ? { graphics: true } : undefined);
+    const assets = entry.id === 'star-route' ? routeAssets() : [];
+    openProject(structuredClone(files), entry.title, entry.graphics ? { graphics: true } : undefined, assets);
   };
   get('close').onclick = () => dialog.close();
   document.getElementById('examples').onclick = () => {

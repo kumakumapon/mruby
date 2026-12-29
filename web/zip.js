@@ -1,4 +1,5 @@
 import { limit, maxFiles, validatePath } from './runtime.js';
+import { assetLimit, maxAssets, validAssetName, encode, decode } from './assets.js';
 
 // ZIP with UTF-8 names and stored entries. Project validation bounds both
 // the entry count and total byte size well below the ZIP64 thresholds.
@@ -11,15 +12,16 @@ function crc32(bytes) {
   return ~crc;
 }
 
-export function rubyZip(files) {
+export function rubyZip(files, assets = []) {
   const encoder = new TextEncoder();
   const entries = [];
   const directory = [];
   let offset = 0;
   let size = 0;
-  for (const file of files) {
+  const items = files.concat(assets.map(asset => ({ path: 'assets/' + asset.name, bytes: decode(asset.data) })));
+  for (const file of items) {
     const name = encoder.encode(file.path);
-    const data = encoder.encode(file.source);
+    const data = file.bytes ?? encoder.encode(file.source);
     const header = new DataView(new ArrayBuffer(30));
     header.setUint32(0, 0x04034b50, true);
     header.setUint16(4, 20, true);
@@ -42,8 +44,8 @@ export function rubyZip(files) {
   }
   const end = new DataView(new ArrayBuffer(22));
   end.setUint32(0, 0x06054b50, true);
-  end.setUint16(8, files.length, true);
-  end.setUint16(10, files.length, true);
+  end.setUint16(8, items.length, true);
+  end.setUint16(10, items.length, true);
   end.setUint32(12, size, true);
   end.setUint32(16, offset, true);
   return new Blob([...entries, ...directory, end], { type: 'application/zip' });
@@ -68,7 +70,17 @@ async function inflate(input, size) {
   return output;
 }
 
+// Library import remains Ruby-only. Project import passes raw media through
+// projectData for the same content checks as JSON and localStorage.
 export async function readZip(file) {
+  return (await readArchive(file, false)).files;
+}
+
+export function readProjectZip(file) {
+  return readArchive(file, true);
+}
+
+async function readArchive(file, withAssets) {
   if (file.size > 3 * 1024 * 1024) throw new Error('ZIP の上限は 3 MiB です。');
   const data = await file.arrayBuffer();
   const view = new DataView(data);
@@ -87,7 +99,7 @@ export async function readZip(file) {
   const directory = pos;
   check(count <= 288 && count === u16(end + 8) && pos + u32(end + 12) === end);
   const entries = [], ranges = [], names = new Set();
-  let total = 0;
+  let total = 0, sourceCount = 0, assetBytes = 0, assetCount = 0;
   for (let i = 0; i < count; i++) {
     check(pos + 46 <= end && u32(pos) === 0x02014b50);
     const flags = u16(pos + 8), method = u16(pos + 10);
@@ -121,17 +133,25 @@ export async function readZip(file) {
       continue;
     }
     check(!type || type === 8);
-    if (path !== 'main.rb' && validatePath(path)) throw new Error('ZIP 内のパスが不正です。Ruby ファイルだけを指定してください。');
-    if (entries.length >= maxFiles || (total += size) > limit) throw new Error('ZIP 展開後の上限は 32 件、合計 128 KiB です。');
-    entries.push({ path, start, packed, size, method, crc });
+    const asset = withAssets && path.startsWith('assets/') && validAssetName(path.slice(7));
+    if (asset) {
+      if (++assetCount > maxAssets || (assetBytes += size) > assetLimit) {
+        throw new Error('ZIP 内の素材の上限は 16 件、合計 1 MiB です。');
+      }
+    } else {
+      if (path !== 'main.rb' && validatePath(path)) throw new Error('ZIP 内のパスが不正です。');
+      if (++sourceCount > maxFiles || (total += size) > limit) throw new Error('ZIP 展開後の上限は 32 件、合計 128 KiB です。');
+    }
+    entries.push({ path, asset, start, packed, size, method, crc });
   }
-  check(pos === end && entries.length > 0);
-  const files = [];
-  for (const { path, start, packed, size, method, crc } of entries) {
+  check(pos === end && sourceCount > 0);
+  const files = [], assets = [];
+  for (const { path, asset, start, packed, size, method, crc } of entries) {
     const bytes = new Uint8Array(data, start, packed);
     const output = method ? await inflate(bytes, size) : bytes;
     check(output.length === size && (crc32(output) >>> 0) === crc);
-    files.push({ path, source: decoder.decode(output).replace(/^\uFEFF/, '') });
+    if (asset) assets.push({ name: path.slice(7), data: encode(output) });
+    else files.push({ path, source: decoder.decode(output).replace(/^\uFEFF/, '') });
   }
-  return files;
+  return { files, assets };
 }

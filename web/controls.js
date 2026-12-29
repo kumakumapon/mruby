@@ -1,3 +1,5 @@
+import { createMixer } from './game-audio.js';
+
 const mapping = { ArrowUp: '\x1b[A', ArrowDown: '\x1b[B', ArrowRight: '\x1b[C', ArrowLeft: '\x1b[D',
   Enter: '\n', Escape: '\x1b', Backspace: '\x7f' };
 
@@ -9,7 +11,7 @@ export function setupControls(output, send) {
   const replay = get('play-input');
   const gamepad = get('gamepad');
   let active = false, playing = false, recordingNow = false, hidden = false;
-  let audio, tape = [], request;
+  let audio, mixer, paused = false, tape = [], request;
 
   function playback({ item }) {
     if (item && recordingNow) {
@@ -111,11 +113,14 @@ export function setupControls(output, send) {
   }
   document.addEventListener('visibilitychange', () => {
     if (!active) return;
-    freeze(document.hidden);
+    freeze(paused || document.hidden);
     send({ hidden: document.hidden });
   });
 
-  function begin() {
+  function begin(assets = []) {
+    const status = get('audio-status');
+    status.textContent = '';
+    paused = false;
     playing = replay.checked && tape.length > 0;
     recordingNow = recording.checked && !playing;
     if (recordingNow) tape = [];
@@ -124,6 +129,7 @@ export function setupControls(output, send) {
       try {
         audio ??= new AudioContext();
         audio.resume().catch(() => { get('sound').checked = false; });
+        mixer = createMixer(audio, assets, status);
       } catch { get('sound').checked = false; }
     }
     active = true;
@@ -135,10 +141,13 @@ export function setupControls(output, send) {
   function state(value) {
     if (!active) return;
     if (value === 'paused' || value === 'running') {
-      freeze(value === 'paused' || document.hidden);
+      paused = value === 'paused';
+      freeze(paused || document.hidden);
       return;
     }
     cancelAnimationFrame(request);
+    mixer?.close();
+    mixer = null;
     sources.clear();
     active = playing = recordingNow = false;
     recording.checked = replay.checked = false;
@@ -167,5 +176,5 @@ export function setupControls(output, send) {
     oscillator.start();
     oscillator.stop(audio.currentTime + ms / 1000);
   }
-  return { begin, state, tone, forget, playback };
+  return { begin, state, tone, forget, playback, audio: event => mixer?.command(event) };
 }

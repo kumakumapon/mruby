@@ -730,6 +730,218 @@ def check_graphics(browser, url):
     print("PASS Canvas examples, PNG, controls, debug, limits, recovery and isolation")
 
 
+def check_game_tools(browser, url):
+    context = browser.new_context()
+    page = context.new_page()
+    loc = page.locator
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url)
+    source = loc("#source")
+    out = loc("#console")
+    # A real PNG from the editor. Painting, erasing and undo must all survive export.
+    loc("#assets-open").click()
+    loc("#pixel-new").click()
+    loc("#pixel-width").fill("2")
+    loc("#pixel-height").fill("1")
+    loc("#pixel-resize").click()
+    canvas = loc("#pixel-canvas")
+    canvas.click(position={"x": 10, "y": 10})
+    loc("#pixel-erase").click()
+    canvas.click(position={"x": 10, "y": 10})
+    loc("#pixel-undo").click()
+    loc("#pixel-save").click()
+    loc("#sound-new").click()
+    loc("#sound-ms").fill("40")
+    loc("#sound-save").click()
+    expect(loc("#asset-list code")).to_have_text(["player.png", "coin.wav"])
+    with page.expect_download() as wav:
+        loc("#asset-list button").filter(has_text="保存").last.click()
+    clip = Path(wav.value.path()).read_bytes()
+    assert clip[:4] == b"RIFF" and clip[8:12] == b"WAVE" and len(clip) > 44
+
+    def upload(name, data):
+        return {"name": name, "mimeType": "application/octet-stream", "buffer": data}
+
+    picker = loc("#asset-files")
+    picker.set_input_files([upload("audio.wav", clip), upload("COIN.WAV", clip)])
+    expect(loc("#asset-status")).to_contain_text("重複")
+    expect(loc("#asset-list code")).to_have_count(2)
+    picker.set_input_files(upload("bad.png", b"bad"))
+    expect(loc("#asset-status")).to_contain_text("形式")
+    picker.set_input_files(upload("large.wav", bytes(1024 * 1024 + 1)))
+    expect(loc("#asset-status")).to_contain_text("1 MiB")
+    picker.set_input_files(upload("audio.wav", clip))
+    expect(loc("#asset-list code")).to_have_count(3)
+    page.keyboard.press("Escape")
+    loc("#graphics").check()
+    source.fill('''Screen.open(160, 96)
+Screen.clear(:black)
+a = Sprite.new("player.png", 1, 1)
+a.scale = 8
+a.x = 14
+a.y = 20
+a.layer = 2
+a.animate([0,1], 1)
+a.vx = 2
+a.update
+raise unless a.frame == 1
+a.update
+raise unless a.frame == 0 && a.x == 18
+b = Sprite.new("player.png")
+b.x, b.y = 26, 20
+raise if a.hit?(b)
+b.x -= 1
+raise unless a.hit?(b)
+Camera.move(4, 0)
+Camera.scroll(2, 0)
+a.draw
+Screen.rect(12, 20, 8, 8, :green)
+a.x = 50
+a.alpha = 0.5
+a.draw
+b.x, b.y, b.angle, b.scale = 86, 20, 180, 8
+b.draw
+tiles = Tilemap.new("player.png", 1, 1, [[0, nil, 1]])
+tiles.x, tiles.y = 30, 40
+tiles.draw
+raise unless tiles.tile_at(30, 40) == 0 && tiles.tile_at(29, 40).nil?
+dust = Particles.new.emit(70, 70, 2, :cyan, 0, 2)
+dust.update.draw
+dust.update
+raise unless dust.size == 0
+GameSave.write("星 42")
+puts GameSave.read''')
+    click(page, "run", "done")
+    expect(out).to_contain_text("星 42")
+    actual = loc("#canvas").evaluate("""c => [[14,21],[46,22],[82,21],[92,21],[24,40],[64,70]].map(
+        ([x,y]) => [...c.getContext('2d').getImageData(x,y,1,1).data].slice(0,3))""")
+    pink = [255, 101, 123]
+    assert actual[0] == pink and 126 <= actual[1][0] <= 129, actual
+    assert actual[2:] == [[0, 0, 0], pink, pink, [0, 255, 255]], actual
+    expect(loc("#save-status")).to_contain_text("保存済み")
+    page.reload()
+    expect(loc("#graphics")).to_be_checked()
+    source.fill('''Screen.open(160, 96)
+Screen.clear
+Screen.debug = true
+s = Sprite.new("player.png")
+s.y = 40
+s.scale = 8
+s.draw
+puts GameSave.read''')
+    click(page, "run", "done")
+    expect(out).to_contain_text("星 42")
+    assert loc("#canvas").evaluate("""c => {
+        const ctx = c.getContext('2d');
+        return ctx.getImageData(0,0,80,16).data.some((v,i)=> i%4!==3 && v>100)
+            && ctx.getImageData(12,40,1,1).data[0]>200;
+    }""")
+
+    # Fake only the audio device. Exercise the actual worker and mixer, including fades.
+    page.evaluate("""() => {
+      window.sounds = [];
+      window.AudioContext = class {
+        state = 'running';
+        currentTime = 1;
+        async resume() {}
+        async suspend() {}
+        async decodeAudioData(bytes) { sounds.push(['decode',bytes.byteLength]); return {}; }
+        createGain() { return {connect(){}, disconnect(){}, gain: {
+          cancelScheduledValues(){}, setValueAtTime(){},
+          linearRampToValueAtTime(v,t){ sounds.push(['fade', v, t]); }
+        }}; }
+        createBufferSource() { return {connect(v){return v;}, disconnect(){},
+          start(){sounds.push(['start', this.loop]);}, stop(t){sounds.push(['stop', t]);}
+        }; }
+      };
+    }""")
+    loc("#term-settings").click()
+    loc("#sound").check()
+    loc('#term-dialog button[value="save"]').click()
+    source.fill('''raise unless Sound.available?("audio.wav")
+Music.play("audio.wav", 0.5, true, 100)
+Sound.play("coin.wav")
+Terminal.sleep(100)
+Music.volume(0.25, 200)
+Music.stop(300)
+Terminal.sleep(50)''')
+    click(page, "run", "done")
+    notes = page.evaluate("sounds")
+    assert ["decode", len(clip)] in notes and ["start", True] in notes and ["start", False] in notes, notes
+    assert ["fade", 0.5, 1.1] in notes and ["fade", 0.25, 1.2] in notes and ["stop", 1.3] in notes, notes
+    loc("#term-settings").click()
+    loc("#sound").uncheck()
+    loc('#term-dialog button[value="save"]').click()
+    for code in ['Sprite.new("missing.png")', 'Sound.play("player.png")', 'Music.play("audio.wav", 2)',
+                 'GameSave.write("a"*16385)', 'Particles.new.emit(0,0,513)']:
+        source.fill(code)
+        click(page, "run", "error")
+        expect(out).to_contain_text("ArgumentError")
+
+    source.fill('Sprite.new("player.png").draw\nputs GameSave.read || "fresh"')
+    loc("#project-menu").click()
+
+    def download(selector):
+        with page.expect_download(timeout=30000) as file:
+            loc(selector).click()
+        return Path(file.value.path())
+
+    project = download("#export-project").read_bytes()
+    assert json.loads(project)["gameState"] == "星 42"
+    archive = download("#export-zip").read_bytes()
+    with ZipFile(BytesIO(archive)) as files:
+        assert files.namelist() == ["main.rb", "assets/player.png", "assets/coin.wav", "assets/audio.wav"]
+        assert files.read("assets/coin.wav") == clip
+    loc("#publish").click()
+    loc("#make-run").click()
+    link = loc("#share-url").input_value()
+    assert link.startswith(url + "#run=")
+    with TemporaryDirectory() as tmp:
+        with ZipFile(download("#make-pages")) as bundle:
+            bundle.extractall(tmp)
+        targets = [nullcontext(link), serve(Path(tmp))]
+        if browser.browser_type.name != "chromium":
+            targets.append(nullcontext((Path(tmp) / "index.html").as_uri()))
+        for target in targets:
+            player = page.context.new_page()
+            with target as address:
+                player.goto(address)
+                expect(player.locator("#graphics")).to_be_checked()
+                click(player, "run", "done")
+                expect(player.locator("#console")).to_contain_text("fresh")
+            player.close()
+    page.keyboard.press("Escape")
+    for name, data, value in [("game.zip", archive, "fresh"), ("game.json", project, "星 42")]:
+        loc("#import-files").set_input_files(upload(name, data))
+        expect(loc("#project-dialog")).to_be_hidden()
+        if name.endswith(".zip"):
+            loc("#graphics").check()
+        click(page, "run", "done")
+        expect(out).to_contain_text(value)
+        if name.endswith(".zip"):
+            loc("#project-menu").click()
+    source.fill("GameSave.clear\np GameSave.read")
+    click(page, "run", "done")
+    expect(out).to_contain_text("nil")
+    loc("#examples").click()
+    loc('[data-example="star-route"]').click()
+    loc("#example-open").click()
+    click(page, "run", "running")
+    expect(loc("#stage")).to_have_class(re.compile("painted"))
+    page.keyboard.down("ArrowRight")
+    page.wait_for_function("""() => {
+        const data = JSON.parse(localStorage.getItem('mruby-playground:workspaces'));
+        return data.projects[data.selected].gameState === '1';
+    }""", timeout=12000)
+    page.keyboard.up("ArrowRight")
+    page.keyboard.press("q")
+    expect(loc("body")).to_have_attribute("data-state", "done")
+    assert not errors, errors
+    context.close()
+    print("PASS game assets, sprites, animation, collisions, layers, camera, particles, audio, saves and distribution")
+
+
 def check_terminal(page):
     mode = page.locator("#terminal")
     source = page.locator("#source")
@@ -1611,20 +1823,23 @@ def check_reference(browser, url, debug):
                 stdin: '', tests: examples('tests')});
             if (suite.failed || suite.results.length !== counts.tests) throw Error(suite.results.join());
             if (debug) {
+                const {routeAssets} = await import(new URL('./star-route.js', base));
+                const {toneWav} = await import(new URL('./assets.js', base));
+                const assets = [...routeAssets(), {name: 'chime.wav', data: toneWav(550, 160)}];
                 for (const mode of ['terminal', 'graphics']) {
                     await new Promise((resolve, reject) => {
                         const session = createSession(event => {
                             if (event.type === 'error') reject(Error(event.message));
                             if (event.type === 'done') resolve();
                         });
-                        session.start({source: examples(mode), terminal: true, graphics: mode === 'graphics'});
+                        session.start({source: examples(mode), assets, terminal: true, graphics: mode === 'graphics'});
                     });
                 }
             }
             return counts;
         } finally { worker.terminate(); legacy.terminate(); }
     }""", debug)
-    assert counts["repl"] >= 1048 and counts["terminal"] >= 14 and counts["graphics"] >= 11 and counts["tests"] >= 4
+    assert counts["repl"] >= 1048 and counts["terminal"] >= 14 and counts["graphics"] >= 31 and counts["tests"] >= 4
     # Traverse every page. A bounded DOM must not hide or duplicate results.
     def page_names(matrix=True):
         return page.evaluate("""matrix => {
@@ -2430,9 +2645,14 @@ def main():
             expect(page.locator("#terminal")).to_be_disabled()
             expect(page.locator("#graphics")).to_be_disabled()
             check_ui(page, False)
+        # WebKit can report createImageBitmap's local PNG blob for the sprite example.
+        origin = urlsplit(url)
+        blob = f"blob:{origin.scheme}://{origin.netloc}/"
         for method, target in requests:
             assert method == "GET", target
-            if target.startswith(url + "version.json?"):
+            if target.startswith(blob):
+                assert re.fullmatch(r"[0-9a-f-]{36}", target[len(blob):]), target
+            elif target.startswith(url + "version.json?"):
                 assert re.fullmatch(r"t=[0-9]+", urlsplit(target).query), target
             else:
                 assert target == url or (target.startswith(bundle) and not urlsplit(target).query), target
@@ -2440,6 +2660,7 @@ def main():
         if debug:
             check_enhanced_terminal(browser, url)
             check_graphics(browser, url)
+            check_game_tools(browser, url)
             check_inspector(browser, url)
         check_editing(browser, url)
         check_reference(browser, url, debug)

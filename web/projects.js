@@ -1,6 +1,8 @@
 import { incoming, setupPublish, githubProject } from './publish.js';
 import { terminalSettings } from './terminal.js';
-import { readZip, rubyZip } from './zip.js';
+import { readProjectZip, rubyZip } from './zip.js';
+import { validateAssets } from './assets.js';
+import { validateGameState } from './editor.js';
 import { historyStore } from './history.js';
 import { maxFiles, validateProject } from './runtime.js';
 
@@ -9,7 +11,7 @@ const version = 1;
 const key = 'mruby-playground:workspaces';
 const byId = id => document.getElementById(id);
 
-function projectData({ files, active = 'main.rb', stdin = '', terminal, tests = '', watch = '' }) {
+function projectData({ files, active = 'main.rb', stdin = '', terminal, tests = '', watch = '', assets, gameState }) {
   if (Array.isArray(files)) {
     files = files.map(file => typeof file?.source === 'string'
       ? { ...file, source: file.source.replace(/\r\n?/g, '\n') } : file);
@@ -19,6 +21,7 @@ function projectData({ files, active = 'main.rb', stdin = '', terminal, tests = 
   if (error) throw new Error(error);
   if (!files.some(file => file.path === active)) throw new Error('選択中のファイルが見つかりません。');
   return {
+    assets: validateAssets(assets), gameState: validateGameState(gameState),
     active, tests, watch: typeof watch === 'string' ? watch.slice(0, 2048) : '', terminal: terminalSettings(terminal), stdin: stdin.replace(/\r\n?/g, '\n'),
     files: files.map(({ path, source, breakpoints = [], conditions = {} }) => ({
       path, source, conditions: { ...conditions }, breakpoints: [...new Set(breakpoints)]
@@ -49,10 +52,10 @@ async function readProject(items) {
     return projectData(parse(await readText(items[0])));
   }
   if (items.length === 1 && /\.zip$/i.test(items[0].name)) {
-    const files = await readZip(items[0]);
+    const { files, assets } = await readProjectZip(items[0]);
     const main = files.findIndex(file => file.path === 'main.rb');
     files.push(main < 0 ? { path: 'main.rb', source: '' } : files.splice(main, 1)[0]);
-    return projectData({ files });
+    return projectData({ files, assets });
   }
   if (!items.length || items.length > maxFiles || items.some(item => !item.name.endsWith('.rb'))) {
     throw new Error('Ruby ファイルを 32 件まで、または ZIP・作業用 JSON のいずれか 1 件選んでください。');
@@ -273,7 +276,7 @@ export function setupProjects(editor) {
     try {
       const data = projectData(editor.current());
       if (zip) {
-        download('mruby-source.zip', rubyZip(data.files));
+        download('mruby-source.zip', rubyZip(data.files, data.assets));
       } else {
         const json = JSON.stringify({ format, version, ...data });
         download('mruby-project.json', new Blob([json], { type: 'application/json' }));
