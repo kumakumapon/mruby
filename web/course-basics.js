@@ -569,7 +569,7 @@ end`, 'super(name)\n    @grade = grade',
     '親は引数を一つだけ受け取ります。', 'super(name) の次の行で grade を @grade に保存します。',
     '引数を省いた super は子で受け取った引数を親に転送します。この例では必要な名前だけを指定します。',
     ['Student.new("Yui", 3).name', '"Yui"'], ['Student.new("Kei", 4).grade', '4'],
-    ['begin; s = Student.new("Rin", 2); [s.name, s.grade]; end', '["Rin", 2]']),
+    ['begin; s = Student.new("Sora", 2); [s.name, s.grade]; end', '["Sora", 2]']),
   fill('モジュールで機能を共有', 'Named の label を Robot のインスタンスから呼べるようにします。',
     `module Named
   def label

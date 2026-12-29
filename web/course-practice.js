@@ -45,11 +45,11 @@ end`,
 
   repair('文字数を尋ねる相手', '文字列の長さを整数で返してください。空文字列も扱います。',
     `def label_size(text)
-  text.lenght
+  text.lengths
 end`,
-    'lenght', 'length',
+    'lengths', 'length',
     ['NoMethodError のメッセージで呼び出した名前を確認します。', 'String の length または size を使います。'],
-    'メソッド名の末尾が入れ替わっていました。length は空文字列なら 0 を返します。',
+    'メソッド名の末尾に余分な s がありました。length は空文字列なら 0 を返します。',
     [['label_size("ship")', '4'], ['label_size("")', '0']]),
 
   repair('引数が一つ多い', '整数の配列を受け取り、各要素の間にハイフンを一つずつ挟んだ文字列を返してください。',
