@@ -43,7 +43,7 @@ ruby -rjson -e 'puts "export const activeGems = #{File.readlines(ARGV[0], chomp:
   build/web/mrbgems/active_gems.txt > "$linked/gems.js"
 sdk=$(dirname "$(command -v emcc)")
 {
-  for notice in LICENSE LEGAL mrbgems/mruby-compiler/vendor/prism/LICENSE.md; do
+  for notice in LICENSE LEGAL web/uqr.LICENSE mrbgems/mruby-compiler/vendor/prism/LICENSE.md; do
     printf '\n=== mruby/%s ===\n\n' "$notice"
     cat "$notice"
   done

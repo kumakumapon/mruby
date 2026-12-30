@@ -48,11 +48,14 @@ export function setupTerminal(output, send, changed) {
   }
   new ResizeObserver(resize).observe(output);
 
+  let mobileSplit;
   function split(percent) {
-    settings.split = Math.max(28, Math.min(70, Math.round(percent)));
-    divider.setAttribute('aria-valuenow', settings.split);
-    document.querySelector('main').style.setProperty('--pane', settings.split + 'fr');
-    document.querySelector('main').style.setProperty('--other', 100 - settings.split + 'fr');
+    const ratio = Math.max(28, Math.min(70, Math.round(percent)));
+    if (mobileSplit != null) mobileSplit = ratio;
+    else settings.split = ratio;
+    divider.setAttribute('aria-valuenow', ratio);
+    document.querySelector('main').style.setProperty('--pane', ratio + 'fr');
+    document.querySelector('main').style.setProperty('--other', 100 - ratio + 'fr');
   }
 
   function fullscreen(value) {
@@ -86,7 +89,7 @@ export function setupTerminal(output, send, changed) {
   divider.onkeydown = e => {
     if (!['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
     e.preventDefault();
-    split(settings.split + (e.key === 'ArrowLeft' ? -2 : 2));
+    split((mobileSplit ?? settings.split) + (e.key === 'ArrowLeft' ? -2 : 2));
     changed();
   };
 
@@ -102,7 +105,7 @@ export function setupTerminal(output, send, changed) {
     if (!interactive) fullscreen(false);
     output.dataset.theme = settings.theme;
     output.style.fontSize = '';
-    split(settings.split);
+    split(mobileSplit ?? settings.split);
     resize();
   }
   mode.onchange = graphics.onchange = ({ target }) => {
@@ -171,6 +174,10 @@ export function setupTerminal(output, send, changed) {
   }
   clear();
   return {
+    setMobileSplit(value) {
+      mobileSplit = value;
+      split(value ?? settings.split);
+    },
     clear, restore, settings: () => ({ ...settings }), begin: controls.begin, playback: controls.playback, tone: controls.tone, audio: controls.audio,
     paint(pixels) {
       if (canvas.width !== pixels.width) canvas.width = pixels.width;
