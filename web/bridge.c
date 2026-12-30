@@ -20,8 +20,14 @@ EM_JS(void, snapshot_begin, (const char *path, int line, int reason), {
   Module.levels = [Module.snapshot.locals];
 });
 
-EM_JS(void, snapshot_local, (int depth, const char *name, const char *value, int flags), {
+EM_JS(void, snapshot_local, (int depth, const char *name, const char *value, int flags, uintptr_t ref), {
   const item = {name: UTF8ToString(name), value: UTF8ToString(value)};
+  if (ref) {
+    Module.references ??= new Map();
+    const ids = Module.references;
+    if (!ids.has(ref) && ids.size < 8192) ids.set(ref, ids.size + 1);
+    item.ref = ids.get(ref);
+  }
   if (flags & 1) item.partial = true;
   if (flags & 2) item.cycle = true;
   if (depth) {
@@ -31,8 +37,8 @@ EM_JS(void, snapshot_local, (int depth, const char *name, const char *value, int
   Module.levels[depth].push(item);
 });
 
-EM_JS(void, snapshot_stats, (int allocated, int live, int state, int growth), {
-  Module.stats = Module.profiler.stats(HEAPU8.length, allocated, live, state, growth);
+EM_JS(void, snapshot_stats, (int allocated, int live, int state, int growth, unsigned collections), {
+  Module.stats = Module.profiler.stats(HEAPU8.length, allocated, live, state, growth, collections);
 });
 
 EM_JS(void, profile_method, (int file, const char *name), {
@@ -68,6 +74,17 @@ EM_JS(void, snapshot_frame, (const char *name, const char *path, int line), {
 });
 EM_ASYNC_JS(int, snapshot_pause, (void), {
   return await Module.pause(Module.snapshot);
+});
+EM_JS(int, trace_enabled, (void), {
+  return Module.traceMode || 0;
+});
+
+EM_JS(int, trace_visit, (int depth, int bytes, unsigned collections), {
+  return Module.visit(Module.snapshot, depth, bytes, collections);
+});
+
+EM_JS(double, trace_clock, (void), {
+  return Module.elapsed();
 });
 #include "debugger.h"
 #include "terminal.h"

@@ -1,4 +1,4 @@
-import { accept } from './watch.js';
+import { accept, evaluate } from './watch.js';
 import { createProfiler } from './profile.js';
 import { createGraphics } from './graphics.js';
 import { frameController } from './frame.js';
@@ -16,9 +16,10 @@ function sourcePosition(source, line, byteColumn) {
 }
 
 // One worker and one VM per invocation.
-self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exceptions, terminal, graphics: canvas, inputLog, checkOnly, assets = [], gameState = '', localFile } }) => {
+self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exceptions, terminal, graphics: canvas, inputLog, trace, checkOnly, assets = [], gameState = '', localFile } }) => {
   const send = event => postMessage({ id, ...event });
-  const profiler = createProfiler(files);
+  const profiler = createProfiler(files, trace, evaluate, data =>
+    send({ type: 'progress', stats: { trace: data } }));
   let interrupted = false, lastPoll = 0, drew = false;
   let diagnostics = '';
   const errors = [];
@@ -71,7 +72,7 @@ self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exception
       bytes = audioCommands = saves = 0;
       frame = now;
     }
-  });
+  }, profiler.clock);
   self.onmessage = ({ data }) => {
     if (data.id !== id) return;
     if (debug && data.interrupt && !resume) {
@@ -99,6 +100,10 @@ self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exception
   async function pause(snapshot) {
     profiler.suspend(true);
     interrupted = false;
+    // Automatic stepping still honors conditional line breakpoints.
+    if (trace && snapshot.reason === 0 &&
+        files.find(f => f.path === snapshot.file)?.breakpoints?.includes(snapshot.line) &&
+        accept(snapshot, files)) snapshot.reason = 1;
     snapshot.stats = vm.stats;
     await graphics?.present();
     flush();
@@ -163,6 +168,7 @@ self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exception
         }
         return 1;
       },
+      traceMode: trace ? (trace.auto ? 2 : 1) : 0, visit: profiler.visit,
       graphics, profiler, stopOnException: Boolean(exceptions),
       frameReady: () => drew || graphics?.painted(),
       accept: snapshot => accept(snapshot, files),

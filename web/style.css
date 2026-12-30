@@ -777,3 +777,17 @@ body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "o
   #assets-dialog button, #assets-dialog input, #assets-dialog select { min-height: 44px; }
   #assets-dialog input { font-size: 1rem; }
 }
+
+#timeline { margin: 0 1rem .7rem; font-size: .8rem; overflow-wrap: anywhere; }
+#timeline summary { cursor: pointer; color: #9ae1bb; padding: .45rem 0; }
+#timeline label { display: block; margin: .55rem 0; }
+#timeline p { color: var(--muted); line-height: 1.55; }
+#timeline input:not([type=checkbox]), #timeline select {
+  display: block; width: 100%; background: #0e131e; color: inherit; padding: .35rem;
+  font: .8rem/1.5 var(--mono); border: 1px solid #3c495e; border-radius: .35rem;
+}
+#timeline pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12rem; overflow: auto; }
+#timeline canvas { width: 100%; background: #0e131e; }
+#timeline #trace-status { color: #ffcf85; }
+#references { white-space: pre-wrap; overflow-wrap: anywhere; color: #9ae1bb; }
+#references:empty { display: none; }
