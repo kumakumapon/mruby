@@ -399,7 +399,7 @@ a:hover { color: white; }
 #term-stop { color: #ff8395; margin-left: auto; }
 #tape-status { font-size: .75rem; color: #7de0be; }
 #terminal-keys button { flex: auto; min-height: 2.5rem; touch-action: none; user-select: none; }
-#terminal-keys .held { background: #7de0be; color: #08131b; }
+#terminal-keys button.held { background: #7de0be; color: #08131b; }
 body.expanded { overflow: hidden; }
 .output.expanded { position: fixed; inset: 0; z-index: 20; border-radius: 0; }
 .output.expanded #terminal-keys { justify-content: center; }
@@ -848,4 +848,7 @@ body[data-pane] #term-dialog label { flex-wrap: wrap; }
 body[data-pane] #term-dialog fieldset { min-width: 0; }
 @media (max-height: 480px) {
   body[data-pane=result].interactive main { grid-template-rows: max(16rem, calc(100dvh - 4rem)) auto; }
+}
+@media (min-width: 761px) and (pointer: fine) {
+  #term-dialog .pad-option { display: none; }
 }

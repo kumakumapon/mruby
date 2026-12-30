@@ -2763,6 +2763,45 @@ def check_touch(browser, url):
         expect(loc("#console")).to_contain_text("key:x")
         expect(loc('#terminal-keys .held')).to_have_count(0)
         print("PASS terminal touch key")
+        if browser.browser_type.name == "chromium":
+            # Playwright's tap is single-finger. Chromium accepts simultaneous
+            # contacts, but its touchEnd releases all, so synthesize one pointerup.
+            loc("button[data-pane=edit]").tap()
+            source.fill('''puts "ready"
+loop do
+  Terminal.wait_frame(30)
+  break if Terminal.key_down?(:right) && Terminal.key_down?("x")
+end
+puts "both"
+loop do
+  Terminal.wait_frame(30)
+  break if Terminal.key_down?(:right) && !Terminal.key_down?("x")
+end
+puts "one"
+Terminal.wait_frame(30) while Terminal.key_down?(:right)
+puts "released"''')
+            loc("#run").tap()
+            expect(loc("#console")).to_contain_text("ready")
+            session = page.context.new_cdp_session(page)
+            points = []
+            for name in ["ArrowRight", "x"]:
+                box = loc(f"#terminal-keys [data-key={name}]").bounding_box()
+                points.append({"x": box["x"] + box["width"] / 2, "y": box["y"] + box["height"] / 2,
+                               "id": len(points) + 1})
+            x = loc("#terminal-keys [data-key=x]")
+            x.evaluate("el => el.addEventListener('pointerdown', e => el.dataset.pointer = e.pointerId)")
+            session.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": points})
+            expect(loc("#console")).to_contain_text("both")
+            expect(loc("#terminal-keys .held")).to_have_count(2)
+            expect(x).to_have_css("color", "rgb(8, 19, 27)")
+            x.evaluate("""el => el.dispatchEvent(new PointerEvent('pointerup',
+                { pointerId: Number(el.dataset.pointer), pointerType: 'touch', bubbles: true }))""")
+            expect(loc("#console")).to_contain_text("one")
+            session.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+            expect(loc("#console")).to_contain_text("released")
+            expect(loc("#terminal-keys .held")).to_have_count(0)
+            session.detach()
+            print("PASS simultaneous touch and individual pointer release")
     assert not errors, errors
     page.close()
 
