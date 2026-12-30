@@ -23,7 +23,8 @@ static struct {
   unsigned char breaks[MAX_FILES][UINT16_MAX / 8 + 1];
   int mode, stop_depth;
   int last_file, last_line, last_depth;
-  uint32_t last_pc, ticks;
+  uint32_t last_pc, ticks, visits;
+  int trace;
   int profile_file;
   mrb_sym profile_mid;
   mrb_bool frame_seen;
@@ -137,7 +138,7 @@ debug_node(mrb_state *mrb, struct traversal *tree, const char *name, mrb_value v
     if (depth == TREE_DEPTH || !tree->remaining) flags |= 1;
   }
   if (mrb_string_p(v) && (RSTRING_LEN(v) >= DBG_TEXT - 8 || strlen(value) >= DBG_TEXT - 8)) flags |= 1;
-  snapshot_local(depth, name, value, flags);
+  snapshot_local(depth, name, value, flags, expand || mrb_string_p(v) ? (uintptr_t)mrb_ptr(v) : 0);
   if (!expand || flags) return;
   tree->parents[depth] = mrb_ptr(v);
   tree->depth++;
@@ -226,7 +227,7 @@ debug_stack(mrb_state *mrb, int current_file, int line, const mrb_callinfo *top)
 static void
 debug_stats(mrb_state *mrb)
 {
-  snapshot_stats(mallinfo().uordblks, mrb->gc.live, mrb->gc.state, mrb->gc.malloc_increase);
+  snapshot_stats(mallinfo().uordblks, mrb->gc.live, mrb->gc.state, mrb->gc.malloc_increase, mrb->gc.gc_total_count);
 }
 
 static void
@@ -328,6 +329,17 @@ debug_fetch(mrb_state *mrb, const mrb_irep *irep, const mrb_code *pc, mrb_value 
     debug_stop(mrb, mrb->c->ci, index, line, STOP_MANUAL);
     return;
   }
+  if (debugger.trace && debugger.visits < 4097) {
+    debugger.visits++;
+    snapshot_begin(debugger.files[index].path, line, STOP_STEP);
+    debug_locals(mrb, irep, regs, mrb->c->ci->proc);
+    int reason = trace_visit(depth, mallinfo().uordblks, mrb->gc.gc_total_count);
+    if (reason > 0) {
+      debug_stop(mrb, mrb->c->ci, index, line, reason);
+      return;
+    }
+    if (reason < 0) return; /* replay up to the selected visit */
+  }
   if (debugger.mode == DBG_FRAME) return;
   if (debugger.mode == DBG_OUT && depth >= debugger.stop_depth) return;
   if (debugger.mode == DBG_NEXT && depth > debugger.stop_depth) return;
@@ -336,6 +348,12 @@ debug_fetch(mrb_state *mrb, const mrb_irep *irep, const mrb_code *pc, mrb_value 
     debug_stop(mrb, mrb->c->ci, index, line, STOP_POINT);
   }
   else debug_stop(mrb, mrb->c->ci, index, line, STOP_STEP);
+}
+
+static mrb_value
+debug_time(mrb_state *mrb, mrb_value self)
+{
+  return mrb_float_value(mrb, trace_clock() / 1000.0);
 }
 
 static void
@@ -360,6 +378,12 @@ debug_setup(mrb_state *mrb, const struct source_file *files, int file_count, con
     }
     p = strchr(end, ',');
     if (p) p++;
+  }
+  debugger.trace = trace_enabled();
+  if (debugger.trace) {
+    mrb_define_class_method(mrb, mrb_class_get(mrb, "Time"), "__elapsed", debug_time, MRB_ARGS_NONE());
+    mrb_load_string(mrb, "srand(12345)\ndef Time.now; Time.at(1704067200 + __elapsed); end");
+    debugger.mode = debugger.trace == 2 ? DBG_STEP : DBG_CONTINUE;
   }
   mrb->code_fetch_hook = debug_fetch;
 }

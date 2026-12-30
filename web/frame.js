@@ -1,6 +1,6 @@
 // Worker-side input and clock. VM execution is suspended at a read or frame
 // boundary. A busy loop without a boundary still hits the page watchdog.
-export function frameController(send, { record, tape = [] } = {}, flush, resetBudget) {
+export function frameController(send, { record, tape = [] } = {}, flush, resetBudget, clock) {
   const keys = [];
   const held = new Set();
   const pressed = new Set();
@@ -88,6 +88,16 @@ export function frameController(send, { record, tape = [] } = {}, flush, resetBu
       tape = [];
       index = 0;
     }
+    const recordedWait = clock?.next(ms, sleepOnly, frame);
+    if (recordedWait) {
+      reset();
+      for (const [set, values] of [[held, recordedWait.held], [pressed, recordedWait.pressed], [released, recordedWait.released]]) {
+        for (const key of values) set.add(key);
+      }
+      resetBudget();
+      send({ type: 'awake' });
+      return Promise.resolve(recordedWait.result);
+    }
     const now = elapsed();
     since = now;
     turn++;
@@ -110,7 +120,10 @@ export function frameController(send, { record, tape = [] } = {}, flush, resetBu
           wake = null;
           resetBudget();
           send({ type: 'awake' });
-          resolve(interrupted ? false : consume ? keys.shift() : null);
+          const result = interrupted ? false : consume ? keys.shift() : null;
+          if (clock) clock.save({ ms, sleepOnly, frame, result,
+            held: [...held], pressed: [...pressed], released: [...released] });
+          resolve(result);
         }
       };
       schedule();
@@ -125,5 +138,5 @@ export function frameController(send, { record, tape = [] } = {}, flush, resetBu
   function interrupt() {
     if (wake) wake.finish(false, true);
   }
-  return { input, suspend, interrupt, api: { waitKey, keyState, beep, elapsed } };
+  return { input, suspend, interrupt, api: { waitKey, keyState, beep, elapsed: clock ? clock.elapsed : elapsed } };
 }

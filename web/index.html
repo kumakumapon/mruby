@@ -234,6 +234,29 @@ calc(21)</textarea>
       </div>
       <div id="debug-reason" role="status"></div>
       <label class="exception-option"><input id="exceptions" type="checkbox" autocomplete="off"> 例外発生時に停止</label>
+      <details id="timeline">
+        <summary>実行履歴・再現・ログ</summary>
+        <label><input type="checkbox" id="trace"> デバッグ時に記録する</label>
+        <p>記録中は乱数の種と時刻を固定します。最大 4096 行。通常の停止点がなければ最後まで進みます。</p>
+        <label>自動ステップ
+          <select id="auto-step">
+            <option value="0">オフ</option><option value="100">0.1 秒</option>
+            <option value="500">0.5 秒</option><option value="1500">1.5 秒</option>
+          </select>
+        </label>
+        <label>変化で停止する式<input id="data-watch" maxlength="160" placeholder="score または board[0][1]"></label>
+        <label>ログポイント<input id="log-point" maxlength="264" placeholder="main.rb:5"></label>
+        <label>記録する式<input id="log-expression" maxlength="160" placeholder="score * 2"></label>
+        <p id="trace-status" role="status"></p>
+        <select id="visits" size="5" aria-label="実行した行"></select>
+        <pre id="visit-info"></pre>
+        <button id="replay-visit" disabled>選択行まで再実行</button>
+        <p>現在の実行を終了し、記録開始時の状態から再実行します。再現中はセーブしません。</p>
+        <canvas id="heap-trend" width="300" height="60" hidden aria-label="ヒープ使用量の推移"></canvas>
+        <div id="heap-label"></div>
+        <h3>時間の長い行</h3>
+        <pre id="hot-lines"></pre>
+      </details>
       <h3>ブレークポイント <span id="count">0</span></h3>
       <div id="breakpoints" class="list" data-empty="設定なし"></div>
       <h3><label for="watch">ウォッチ式</label> <small>1 行に 1 式</small></h3>
@@ -241,6 +264,7 @@ calc(21)</textarea>
       <dl id="watch-results" class="list"></dl>
       <h3>ローカル変数・インスタンス変数</h3>
       <div id="locals" class="list" data-empty="一時停止すると値が表示されます"></div>
+      <pre id="references" class="list" aria-label="共有参照と循環参照"></pre>
       <h3>コールスタック</h3>
       <ol id="stack" class="list" data-empty="一時停止すると呼び出し元が表示されます"></ol>
       <details id="profile">
