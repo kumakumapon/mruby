@@ -1,3 +1,4 @@
+import { setupMobile } from './mobile.js';
 import { setupTimeline } from './timeline.js';
 import { setupAssets } from './assets.js';
 import { errorHelp } from './error-help.js';
@@ -180,6 +181,7 @@ for (const command of ['step', 'next', 'continue', 'out', 'frame']) {
 byId('unsupported').hidden = canDebug;
 byId('hint').hidden = !canDebug;
 projects = setupProjects(editor);
+setupMobile(editor, screen);
 setupLearning(editor);
 setupAssets(editor);
 const checkAfterLoadFailure = byId('embedded') ? () => {} : setupUpdates(projects.saveForUpdate);

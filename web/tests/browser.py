@@ -2560,6 +2560,108 @@ def check_context(browser, url):
     print("PASS context help, hints, diagnostics, outline, rename and value/type/exception comparison")
 
 
+def check_mobile_layout(browser, url):
+    page = browser.new_page(viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True)
+    loc = page.locator
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(url)
+    source = loc("#source")
+    edit = loc("button[data-pane=edit]")
+    result = loc("button[data-pane=result]")
+    expect(edit).to_have_attribute("aria-pressed", "true")
+    # Exercise the caret inside a long file with less vertical space.
+    source.fill("puts 1\n" * 80)
+    page.set_viewport_size({"width": 390, "height": 440})
+    page.wait_for_function("""() => {
+      const s = document.getElementById('source');
+      const top = s.getBoundingClientRect().top + parseFloat(getComputedStyle(s).paddingTop) +
+        80 * parseFloat(getComputedStyle(s).lineHeight) - s.scrollTop;
+      return top >= 0 && top + 28 <= innerHeight;
+    }""", timeout=6000)
+    page.set_viewport_size({"width": 390, "height": 844})
+    source.fill("文字数")
+    source.evaluate("s => s.setSelectionRange(0,3)")
+    keys = loc("#ruby-keys button")
+    source.dispatch_event("compositionstart")
+    keys.filter(has_text="()").tap()
+    expect(source).to_have_value("文字数")
+    source.dispatch_event("compositionend")
+    keys.filter(has_text="()").tap()
+    expect(source).to_have_value("(文字数)")
+    source.evaluate("s => s.setSelectionRange(0,0)")
+    keys.filter(has_text="字下げ").tap()
+    keys.filter(has_text="def").tap()
+    expect(source).to_have_value("  def (文字数)")
+    source.fill("puts 40 + 2")
+    loc("#run").tap()
+    expect(result).to_have_attribute("aria-pressed", "true")
+    expect(loc("#console")).to_have_text("42")
+    edit.tap()
+    expect(source).to_have_value("puts 40 + 2")
+    loc("#project-menu").tap()
+    loc("#publish").tap()
+    expect(loc("#publish-dialog")).to_contain_text("ホーム画面に追加")
+    qr = loc("#show-qr")
+    expect(qr).to_be_disabled()
+    for kind in ("share", "run"):
+        loc("#make-" + kind).tap()
+        expect(loc("#qr-panel")).to_be_hidden()
+        qr.tap()
+        expect(loc("#qr-panel")).to_be_visible()
+        assert loc("#share-url").input_value().startswith(url + "#" + kind + "=")
+        assert loc("#qr-code").evaluate("""c => {
+          const ctx = c.getContext('2d');
+          return c.width === c.height && c.width > 160 &&
+            ctx.getImageData(0,0,1,1).data[0] === 255 && ctx.getImageData(24,24,1,1).data[0] === 0;
+        }""")
+    page.keyboard.press("Escape")
+    page.keyboard.press("Escape")
+    source.fill("#" * 2200)
+    loc("#project-menu").tap()
+    loc("#publish").tap()
+    loc("#make-run").tap()
+    qr.tap()
+    expect(loc("#qr-panel")).to_be_hidden()
+    expect(loc("#publish-error")).to_contain_text("収まりません")
+    page.keyboard.press("Escape")
+    page.keyboard.press("Escape")
+    source.fill("puts 1")
+    result.tap()
+    if loc("#terminal").is_enabled():
+        loc("#terminal").tap()
+        loc("#term-settings").tap()
+        loc("#pad-layout").select_option("right")
+        loc('#term-dialog button[value=save]').tap()
+        expect(loc("#terminal-keys")).to_have_attribute("data-layout", "right")
+        loc("#term-full").tap()
+        expect(loc(".output")).to_have_class(re.compile("expanded"))
+        loc("#term-full").tap()
+        expect(loc(".output")).not_to_have_class(re.compile("expanded"))
+        expect(loc("#save-status")).to_contain_text("保存済み")
+    page.reload()
+    expect(result).to_have_attribute("aria-pressed", "true")
+    if loc("#terminal").is_enabled():
+        left = loc('#terminal-keys [data-key=ArrowLeft]').bounding_box()
+        action = loc('#terminal-keys [data-key=x]').bounding_box()
+        assert left["x"] > action["x"]
+    page.set_viewport_size({"width": 844, "height": 390})
+    expect(edit).to_have_attribute("aria-pressed", "true")
+    loc("button[data-pane=both]").tap()
+    expect(loc("#divider")).to_be_visible()
+    loc("#divider").press("ArrowRight")
+    expect(loc("#divider")).to_have_attribute("aria-valuenow", "52")
+    page.set_viewport_size({"width": 390, "height": 844})
+    expect(result).to_have_attribute("aria-pressed", "true")
+    page.set_viewport_size({"width": 1024, "height": 768})
+    expect(loc("#divider")).to_have_attribute("aria-valuenow", "52")
+    expect(source).to_be_visible()
+    assert source.bounding_box()["x"] < loc(".output").bounding_box()["x"]
+    page.close()
+    assert not errors, errors
+    print("PASS touch panes, orientation, input helpers, pad layout, fullscreen, QR and installation guide")
+
+
 def check_touch(browser, url):
     """Exercise emulated touch and small screens in an isolated context."""
     page = browser.new_page(viewport={"width": 390, "height": 844}, has_touch=True,
@@ -2652,8 +2754,9 @@ def check_touch(browser, url):
     print("PASS portrait and landscape, pagination, exceptions and isolated legacy execution")
 
     if loc("#terminal").is_enabled():
-        loc("#terminal").tap()
         source.fill('print "key:"; puts Terminal.read_key')
+        loc("button[data-pane=result]").tap()
+        loc("#terminal").tap()
         loc("#run").tap()
         expect(loc("#console")).to_contain_text("key:")
         loc('#terminal-keys [data-key="x"]').tap()
@@ -2749,6 +2852,7 @@ def main():
         check_publish(browser, url)
         if args.browser in ("chromium", "webkit"):
             check_touch(browser, url)
+            check_mobile_layout(browser, url)
         if args.url:
             check_offline(browser, url)
         else:

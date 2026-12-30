@@ -73,6 +73,11 @@
     <button id="apply-update" type="button">保存して更新</button>
     <button id="later" type="button">あとで</button>
   </div>
+  <nav id="mobile-layout" aria-label="画面配置" hidden>
+    <button data-pane="edit">編集</button>
+    <button data-pane="result">実行画面</button>
+    <button data-pane="both">両方</button>
+  </nav>
   <main>
     <section class="editor" aria-label="エディター">
       <div class="bar files">
@@ -110,6 +115,7 @@
         <div id="completions" hidden></div>
       </div>
       <button id="argument-tip" hidden></button>
+      <div id="ruby-keys" role="group" aria-label="Ruby 入力支援" hidden></div>
       <div class="panes">
       <div id="buffer" class="buffer" role="tabpanel">
         <div id="gutter" aria-label="ブレークポイント"></div>
@@ -174,6 +180,13 @@ calc(21)</textarea>
           </div>
           <label><input type="checkbox" id="sound"> 効果音・BGM</label>
           <label><input type="checkbox" id="gamepad"> 外部ゲームパッド</label>
+          <label>タッチキーの配置
+            <select id="pad-layout">
+              <option value="left">左に方向キー</option>
+              <option value="right">右に方向キー</option>
+              <option value="bottom">方向キーを下段に並べる</option>
+            </select>
+          </label>
           <fieldset><legend>次の対話実行</legend>
             <label><input type="checkbox" id="record-input"> キー操作を記録</label>
             <label><input type="checkbox" id="play-input" disabled> 記録を再生</label>
@@ -624,10 +637,18 @@ end</pre>
     <h3>リンクを作成</h3>
     <div class="save-actions"><button id="make-share">共有リンク</button><button id="make-run">実行専用 URL</button></div>
     <div class="save-actions"><input id="share-url" aria-label="共有 URL" readonly><button id="copy-share">コピー</button></div>
+    <button id="show-qr" disabled>QR コードを表示</button>
+    <div id="qr-panel" hidden>
+      <canvas id="qr-code" aria-label="作品の共有 QR コード"></canvas>
+      <button id="save-qr">PNG で保存</button>
+    </div>
     <h3>実行専用ファイルをダウンロード</h3>
     <div class="save-actions"><button id="make-html">単体 HTML</button><button id="make-pages">GitHub Pages 用 ZIP</button></div>
     <p>HTML は直接開けます。ZIP は展開して公開ディレクトリに配置してください。</p>
     <p id="publish-error" role="status"></p>
+    <h3>ホーム画面に追加</h3>
+    <p>iPhone・iPad は Safari の共有 →「ホーム画面に追加」、Android は Chrome のメニュー →「ホーム画面に追加」または「アプリをインストール」を選びます。</p>
+    <p>ホーム画面から開き直し、通信できるうちに下のボタンでオフライン用に保存してください。下書きは端末や起動方法によって別になるため、移動には作業一式（JSON）を使います。</p>
     <h3>この端末でオフライン利用</h3>
     <button id="offline">オフライン用に保存</button>
     <p id="offline-status" role="status"></p>

@@ -1,3 +1,4 @@
+import { encode as qrMatrix } from './uqr.js';
 import { validateProject, limit } from './runtime.js';
 import { terminalSettings } from './terminal.js';
 import { rubyZip } from './zip.js';
@@ -122,13 +123,44 @@ export function setupPublish(editor, download) {
   const field = get('share-url');
   const error = get('publish-error');
   const dialog = get('publish-dialog');
+  const qr = get('show-qr');
+  const panel = get('qr-panel');
+  const canvas = get('qr-code');
+  function resetQR() {
+    panel.hidden = qr.disabled = true;
+    canvas.width = 0;
+  }
+  qr.onclick = () => {
+    error.textContent = '';
+    try {
+      const { size, data } = qrMatrix(field.value, { ecc: 'M', border: 4 });
+      canvas.width = canvas.height = size * 6;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#000';
+      data.forEach((row, y) => row.forEach((black, x) => {
+        if (black) ctx.fillRect(x * 6, y * 6, 6, 6);
+      }));
+      panel.hidden = false;
+      canvas.scrollIntoView({ block: 'nearest' });
+    } catch {
+      panel.hidden = true;
+      error.textContent = 'QR コードに収まりません。URL をコピーするか、HTML・ZIP で配布してください。';
+    }
+  };
+  get('save-qr').onclick = () => canvas.toBlob(blob => {
+    if (blob) download('mruby-qr.png', blob);
+  });
   get('publish').onclick = () => {
+    resetQR();
     field.value = error.textContent = '';
     dialog.showModal();
   };
   for (const kind of ['share', 'run', 'html', 'pages']) {
     const button = get('make-' + kind);
     button.onclick = async () => {
+      resetQR();
       error.textContent = field.value = '';
       button.disabled = true;
       try {
@@ -138,6 +170,7 @@ export function setupPublish(editor, download) {
           const url = location.origin + location.pathname + '#' + kind + '=' + payload;
           if (url.length > maxLink) throw new Error('リンクが長すぎます。HTML または ZIP を利用してください。');
           field.value = url;
+          qr.disabled = false;
           field.select();
         } else {
           const html = await standalone(payload);

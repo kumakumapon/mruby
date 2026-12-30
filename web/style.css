@@ -361,7 +361,7 @@ a:hover { color: white; }
   #update-message { width: 100%; }
 }
 @media (min-width: 931px) {
-  #update-notice:not([hidden]) + main { height: calc(100dvh - 12.2rem); }
+  #update-notice:not([hidden]) ~ main { height: calc(100dvh - 12.2rem); }
 }
 
 .mode { margin-left: auto; margin-right: .7rem; color: #b7d9ff; font-size: .8rem; cursor: pointer; }
@@ -791,3 +791,61 @@ body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "o
 #timeline #trace-status { color: #ffcf85; }
 #references { white-space: pre-wrap; overflow-wrap: anywhere; color: #9ae1bb; }
 #references:empty { display: none; }
+
+#mobile-layout:not([hidden]), #ruby-keys:not([hidden]) {
+  display: flex; gap: .3rem; padding: .3rem; background: #151c28;
+}
+#mobile-layout { border-radius: .65rem; margin-bottom: .5rem; }
+#mobile-layout button, #ruby-keys button {
+  min-height: 44px; min-width: 44px; background: #202938; border: 1px solid #354155;
+  border-radius: .45rem; color: #d9e6ff; padding: .3rem .55rem;
+}
+#mobile-layout button { flex: 1; font-size: .85rem; }
+#mobile-layout [aria-pressed=true] { background: #214743; border-color: #62bfa9; color: #a0f2dc; }
+#ruby-keys { flex: none; overflow-x: auto; scrollbar-width: thin; }
+#ruby-keys button { flex: none; font: .9rem var(--mono); }
+body[data-pane] main { height: auto; min-height: 0; gap: .55rem; grid-template-columns: 100%; }
+body[data-pane] #divider, body[data-pane=edit] .output:not(.expanded), body[data-pane=result] .editor { display: none; }
+body[data-pane=edit] main { grid-template-areas: "editor" "input" "debug"; grid-template-rows: max(26rem, 65dvh) 7rem auto; }
+body[data-pane=result] main { grid-template-areas: "output" "input" "debug"; grid-template-rows: max(18rem, 65dvh) 7rem auto; }
+body[data-pane=edit].interactive main { grid-template-areas: "editor" "debug"; grid-template-rows: max(26rem, 65dvh) auto; }
+body[data-pane=result].interactive main { grid-template-areas: "output" "debug"; grid-template-rows: max(21rem, 80dvh) auto; }
+body[data-pane=both] main { grid-template-areas: "editor" "output" "input" "debug"; grid-template-rows: 27rem 22rem 7rem auto; }
+body[data-pane=both].interactive main { grid-template-areas: "editor" "output" "debug"; grid-template-rows: 27rem 32rem auto; }
+body[data-pane] .panes { min-height: 8rem; }
+body[data-pane] .editor { overflow: auto; }
+body[data-pane] .bar { flex-shrink: 0; }
+body[data-pane] #edit-tools button { min-height: 2rem; }
+body[data-pane] #edit-tools { padding: .2rem; }
+body[data-pane] .mode { font-size: .78rem; }
+body[data-pane] .output .bar { padding: .4rem .55rem; gap: .25rem; }
+body[data-pane] .mode label { display: inline-flex; align-items: center; min-height: 36px; }
+@media (min-width: 700px) {
+  body[data-pane=both] main {
+    grid-template-columns: minmax(0, var(--pane)) 1.25rem minmax(0, var(--other));
+    grid-template-areas: "editor divider output" "editor divider input" "debug debug debug";
+    grid-template-rows: max(23rem, 55dvh) 8rem auto; column-gap: 0;
+  }
+  body[data-pane=both].interactive main {
+    grid-template-areas: "editor divider output" "debug debug debug";
+    grid-template-rows: max(32rem, 78dvh) auto;
+  }
+  body[data-pane=both] #divider {
+    display: grid; grid-area: divider; place-items: center; touch-action: none; cursor: col-resize;
+  }
+}
+@media (max-width: 760px), (pointer: coarse) {
+  #terminal-keys[data-layout=right] { grid-template-areas: "enter quit pause . up ." "drop drop rotate left down right"; }
+  #terminal-keys[data-layout=bottom] { grid-template-areas: "pause quit enter rotate drop drop" "left up down right . ."; }
+}
+#qr-panel { margin-top: .75rem; text-align: center; }
+#qr-code { display: block; width: min(100%, 26rem); margin: 0 auto .6rem; image-rendering: pixelated; }
+body[data-pane=both] #add-file span { display: none; }
+body[data-pane=both] #add-file { padding: .4rem; }
+body[data-pane=both] .editor-info { flex-wrap: wrap; row-gap: .2rem; }
+body[data-pane=both] #hint { width: 100%; }
+body[data-pane] #term-dialog label { flex-wrap: wrap; }
+body[data-pane] #term-dialog fieldset { min-width: 0; }
+@media (max-height: 480px) {
+  body[data-pane=result].interactive main { grid-template-rows: max(16rem, calc(100dvh - 4rem)) auto; }
+}
