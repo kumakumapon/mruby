@@ -1615,6 +1615,12 @@ def check_revisions(browser, url):
     menu = loc("#project-menu")
     source = loc("#source")
 
+    def wait_for_syntax():
+        # Navigation during the syntax Worker's module import can surface as
+        # a WebKit page error. Check completion before leaving the editor.
+        expect(loc("#live-check")).to_be_visible(timeout=15000)
+        expect(loc("#live-check")).to_have_text("構文 OK")
+
     def manage():
         menu.click()
         loc("#manage-projects").click()
@@ -1632,6 +1638,7 @@ def check_revisions(browser, url):
     page.keyboard.press("Escape")
     source.fill("new\nkeep\nafter")
     expect(loc("#save-status")).to_contain_text("保存済み")
+    wait_for_syntax()
     page.reload()
     manage()
     row = loc("#revisions > div").filter(has_text="release-1").first
@@ -1692,9 +1699,11 @@ def check_revisions(browser, url):
         loc("#work-" + field).select_option("cover.png")
     expect(loc("#cover-preview")).to_be_visible()
     expect(loc("#save-status")).to_contain_text("保存済み")
+    wait_for_syntax()
     page.reload()
     menu.click()
     loc("#publish").click()
+    wait_for_syntax()
     with page.expect_download(timeout=30000) as download:
         loc("#make-pages").click()
     with ZipFile(download.value.path()) as archive, TemporaryDirectory() as tmp:
@@ -1710,6 +1719,8 @@ def check_revisions(browser, url):
             loc("#launch-screen button").click()
             expect(loc("#run")).to_be_enabled(timeout=10000)
             expect(loc("#stdin")).to_have_value("")
+            click(page, "run", "done")
+            expect(loc("#console")).to_have_text("42")
     assert not errors, errors
     page.close()
     print("PASS snapshots, comparison, partial restore, GitHub batch and publication")
