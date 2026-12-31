@@ -1968,7 +1968,9 @@ def check_reference(browser, url, debug):
             if ((old === 'error') !== Boolean(table.legacy[id])) throw Error('Missing or stale alternative: ' + id);
         }
         for (const id of ['Enumerable#hash', 'Fiber#inspect', 'Fiber#to_s', 'Module#const_missing',
-                          'Module#deprecate_constant', 'NameError#name=', 'StopIteration#result=']) {
+                          'Module#deprecate_constant', 'NameError#name=', 'StopIteration#result=',
+                          'String#sum', 'Range#step', 'Enumerable#slice_when', 'Integer#[]',
+                          'MatchData#deconstruct_keys', 'KeyError#key', 'Enumerator::Lazy#compact']) {
             if (!ids.has(id)) throw Error('Missing example: ' + id);
         }
         const { createSession } = await import(new URL('./runtime.js', base));
@@ -1998,6 +2000,15 @@ def check_reference(browser, url, debug):
                 const {text} = await study({action: 'repl', source});
                 if (text.trimEnd() !== expected) throw Error(signature + ' ' + text);
             }
+            // Inputs that used to be exception examples are now valid in the current VM.
+            for (const [source, expected] of [
+                ['{a: 1}.transform_keys({a: :b}).keys', '=> [:b]'],
+                ['(1..2).lazy.zip([1]).force', '=> [[1, 1], [2, nil]]'],
+                ['Set[1].disjoint?([2])', '=> true']
+            ]) {
+                const {text} = await study({action: 'repl', source});
+                if (text.trimEnd() !== expected) throw Error(source + ' ' + text);
+            }
             for (const [id, {source, error, reason, output}] of Object.entries(table.legacy)) {
                 if (!error || !reason || !output || !source) throw Error('Incomplete alternative: ' + id);
                 const files = [{path: 'main.rb', source}];
@@ -2025,7 +2036,7 @@ def check_reference(browser, url, debug):
             return counts;
         } finally { worker.terminate(); legacy.terminate(); }
     }""", debug)
-    assert counts["repl"] >= 1048 and counts["terminal"] >= 14 and counts["graphics"] >= 31 and counts["tests"] >= 4
+    assert counts["repl"] >= 1084 and counts["terminal"] >= 14 and counts["graphics"] >= 31 and counts["tests"] >= 4
     # Traverse every page. A bounded DOM must not hide or duplicate results.
     def page_names(matrix=True):
         return page.evaluate("""matrix => {
@@ -2107,7 +2118,7 @@ def check_reference(browser, url, debug):
     loc("#api-matrix").click()
     loc("#api-search").fill("")
     loc("#api-support").select_option("legacy")
-    assert len(page_names()) == 126
+    assert len(page_names()) == 153
     loc("#api-search").fill("Module#deprecate_constant NoMethodError")
     expect(loc("#api-rows td")).to_have_text(["例成功", "例エラー"])
     loc("#api-rows button").click()
