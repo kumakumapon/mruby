@@ -1660,6 +1660,9 @@ def check_github_review(browser, url):
     loc("#github-branch").fill("main")
     loc("#github-export").click()
     expect(loc("#github-error")).to_contain_text("新規ブランチ")
+    loc("#github-branch").fill("AB12" * 10)
+    loc("#github-export").click()
+    expect(loc("#github-error")).to_contain_text("40 桁")
     loc("#github-branch").fill("test-review")
     sha = "b" * 40
     loc("#github-export").click()

@@ -24,7 +24,8 @@ def require(condition, message):
 
 def branch(value):
     return (re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", value)
-            and ".." not in value and not value.endswith((".", ".lock")))
+            and ".." not in value and not value.endswith((".", ".lock"))
+            and not re.fullmatch(r"[a-fA-F0-9]{40}", value))
 
 
 def visible(value):
@@ -49,8 +50,9 @@ def review(plan, ask=input):
 
     check_head(base, sha)
     existing = api(root + "/git/matching-refs/heads/" + name)
-    require(not any(item["ref"] == "refs/heads/" + name for item in existing),
-            "作成先が既に存在します。別の新規ブランチ名を指定してください。")
+    target = "refs/heads/" + name
+    require(not any(item["ref"] == target or item["ref"].startswith(target + "/") for item in existing),
+            "既存ブランチと名前が競合します。別の新規ブランチ名を指定してください。")
     commit = api(root + "/git/commits/" + sha)
     tree = commit["tree"]["sha"]
     listing = api(root + "/git/trees/" + tree + "?recursive=1")
@@ -67,6 +69,11 @@ def review(plan, ask=input):
         require(all(v is None or (isinstance(v, str) and "\0" not in v) for v in (old, new)), path)
         entry = entries.get(path)
         require((old is None) == (entry is None), path + " の追加・変更が競合しています。")
+        if entry is None:
+            for parent in Path(path).parents:
+                prefix = parent.as_posix()
+                require(prefix not in entries or entries[prefix]["type"] == "tree",
+                        prefix + " はディレクトリではないため " + path + " を追加できません。")
         mode = "100644"
         if entry:
             mode = entry["mode"]
@@ -94,7 +101,7 @@ def review(plan, ask=input):
     # Publish the ref last. A concurrent branch creation fails without updating it.
     new_tree = api(root + "/git/trees", {"base_tree": tree, "tree": updates})["sha"]
     new_sha = api(root + "/git/commits", {"message": message, "tree": new_tree, "parents": [sha]})["sha"]
-    api(root + "/git/refs", {"ref": "refs/heads/" + name, "sha": new_sha})
+    api(root + "/git/refs", {"ref": target, "sha": new_sha})
     print(f"https://github.com/{repo}/commit/{new_sha}")
     print(f"https://github.com/{repo}/compare/{base}...{name}")
     if ask("この変更で Pull Request を作成するには pr と入力 > ") != "pr":

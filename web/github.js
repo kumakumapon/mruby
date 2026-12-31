@@ -5,7 +5,9 @@ import { rubyZip } from './zip.js';
 const get = id => document.getElementById(id);
 const repoPattern = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
 const branchPattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/;
-const validBranch = name => branchPattern.test(name) && !name.includes('..') && !/\.$|\.lock$/.test(name);
+const looksLikeSha = name => /^[a-f0-9]{40}$/i.test(name);
+const validBranch = name => branchPattern.test(name) && !name.includes('..') &&
+  !/\.$|\.lock$/.test(name) && !looksLikeSha(name);
 
 // Store only a public repository, pinned paths and sources. No arbitrary URLs.
 export function githubOrigin(value) {
@@ -31,7 +33,7 @@ async function head(repo, branch) {
 
 export async function pin(files) {
   const { repo, branch } = files.at(-1);
-  if (!repoPattern.test(repo) || !validBranch(branch) || /^[a-f0-9]{40}$/i.test(branch) ||
+  if (!repoPattern.test(repo) || !validBranch(branch) ||
       !files.every(f => f.repo === repo && f.branch === branch)) return;
   // Rate limits and tags must not break the existing read-only importer.
   try { return await head(repo, branch); }
@@ -96,7 +98,8 @@ export function setupGitHub(editor, download) {
       const body = get('github-body').value.trim();
       const files = selected().map(item => item.file);
       if (!validBranch(name) || name === branch || !message || !title || !files.length) {
-        error.textContent = '新規ブランチ名（英数字・_・-・.）、コミット文、PR タイトル、対象ファイルを確認してください。';
+        error.textContent = looksLikeSha(name) ? '40 桁の 16 進数はブランチ名に使えません。' :
+          '新規ブランチ名（英数字・_・-・.）、コミット文、PR タイトル、対象ファイルを確認してください。';
         return;
       }
       get('github-fields').disabled = true;
