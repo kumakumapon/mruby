@@ -1618,6 +1618,69 @@ def check_timeout(vm, debug):
         assert vm.output == "42\n"
 
 
+def check_github_review(browser, url):
+    page = browser.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url)
+    loc = page.locator
+    sha = "a" * 40
+    ref = "https://api.github.com/repos/a/r/git/ref/heads/main"
+    page.route(ref, lambda r: r.fulfill(json={"object": {"type": "commit", "sha": sha}}))
+    raw = "https://raw.githubusercontent.com/a/r/" + sha + "/"
+    page.route(raw + "src/start.rb", lambda r: r.fulfill(body="puts A"))
+    page.route(raw + "lib/a.rb", lambda r: r.fulfill(body="A = 42"))
+    root = "https://github.com/a/r/blob/main/"
+    loc("#project-menu").click()
+    loc("#github-url").fill(root + "src/start.rb\n" + root + "lib/a.rb")
+    loc("#github-load").click()
+    expect(loc("#source")).to_have_value("puts A")
+    loc("#source").fill('puts "<b>new</b>"')
+    loc("#stdin").fill("private-stdin")
+    loc('#tabs [data-path="lib/a.rb"]').click()
+    loc("#delete-file").click()
+    loc("#confirm-delete").click()
+    loc("#add-file").click()
+    loc("#file-name").fill("lib/new.rb")
+    loc("#save-file").click()
+    loc("#source").fill("B = 12")
+    expect(loc("#save-status")).to_contain_text("保存済み")
+    expect(loc("#live-check")).to_be_visible(timeout=15000)
+    page.reload()
+    loc("#project-menu").click()
+    loc("#github-review").click()
+    expect(loc("#github-target")).to_contain_text("main.rb → src/start.rb")
+    expect(loc("#github-changes b")).to_have_count(0)
+    expect(loc("#github-changes .diff-block")).to_have_count(3)
+    expect(loc("#github-export")).to_be_disabled()
+    loc("#github-changes label").filter(has_text="変更").locator("input").check()
+    loc("#github-changes label").filter(has_text="追加").locator("input").check()
+    loc("#github-title").fill("Change example")
+    loc("#github-body").fill("PR details")
+    loc("#github-branch").fill("main")
+    loc("#github-export").click()
+    expect(loc("#github-error")).to_contain_text("新規ブランチ")
+    loc("#github-branch").fill("test-review")
+    sha = "b" * 40
+    loc("#github-export").click()
+    expect(loc("#github-error")).to_contain_text("更新")
+    sha = "a" * 40
+    with page.expect_download() as download:
+        loc("#github-export").click()
+    with ZipFile(download.value.path()) as archive:
+        assert set(archive.namelist()) == {"changes.json", "github_commit.py"}
+        plan = json.loads(archive.read("changes.json"))
+        assert plan["sha"] == sha and plan["title"] == "Change example" and plan["body"] == "PR details"
+        assert "private-stdin" not in str(plan)
+        assert plan["files"] == [
+            {"path": "src/start.rb", "before": "puts A", "after": 'puts "<b>new</b>"'},
+            {"path": "lib/new.rb", "before": None, "after": "B = 12"}]
+        assert archive.read("github_commit.py") == (SITE.parents[2] / "web/github_commit.py").read_bytes()
+    assert not errors, errors
+    page.close()
+    print("PASS GitHub pinned import, stale ref, source-only review and selected paths")
+
+
 def check_revisions(browser, url):
     page = browser.new_page()
     errors = []
@@ -1660,7 +1723,13 @@ def check_revisions(browser, url):
     row.locator("select").select_option(index=1)
     expect(row.locator("pre")).to_contain_text("差分なし")
     row.locator("select").select_option(index=0)
+    expect(row.locator("pre")).to_have_class("source-diff split")
+    expect(row.locator(".diff-before").first).to_contain_text("1 - new", use_inner_text=True)
+    expect(row.locator(".diff-after").last).to_contain_text("3 + before", use_inner_text=True)
     row.locator("input").first.check()
+    row.get_by_text("上下に表示").click()
+    expect(row.locator("pre")).to_have_class("source-diff")
+    expect(row.locator("input").first).to_be_checked()
     row.get_by_text("選択部分を復元").click()
     expect(source).to_have_value("old\nkeep\nafter")
     loc("#projects").select_option("1")
@@ -1683,6 +1752,7 @@ def check_revisions(browser, url):
                 rows.filter(r => r.kind === 'backup' && r.project.label === 'test-10').length];
     }""") == [20, 1, 10, 1]
     root = "https://github.com/a/r/blob/main/"
+    page.route("https://api.github.com/repos/a/r/git/ref/heads/main", lambda r: r.fulfill(status=403))
     raw = "https://raw.githubusercontent.com/a/r/main/"
     page.route(raw + "lib/a.rb", lambda r: r.fulfill(body="A = 42"))
     page.route(raw + "app.rb", lambda r: r.fulfill(body="puts A"))
@@ -1846,6 +1916,7 @@ def check_publish(browser, url):
     github.fill("https://example.org/a/r/blob/main/app.rb")
     page.locator("#github-load").click()
     expect(page.locator("#project-error")).to_contain_text("GitHub")
+    page.route("https://api.github.com/repos/a/r/git/ref/heads/main", lambda r: r.fulfill(status=403))
     page.route("https://raw.githubusercontent.com/a/r/main/app.rb",
                lambda route: route.fulfill(body='puts "repo"', content_type="text/plain"))
     github.fill("https://github.com/a/r/blob/main/app.rb")
@@ -3065,6 +3136,7 @@ def main():
         check_context(browser, url)
         check_library(browser, url)
         check_lessons(browser, url)
+        check_github_review(browser, url)
         check_revisions(browser, url)
         check_publish(browser, url)
         if args.browser in ("chromium", "webkit"):

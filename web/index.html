@@ -603,6 +603,7 @@ end</pre>
     </form>
     <button id="publish">共有・配布</button>
     <button id="manage-projects" type="button">作業領域の管理・履歴</button>
+    <button id="github-review">GitHub コミット・PR 作成支援</button>
     <h3>テンプレートから開始</h3>
     <div class="save-actions">
       <select id="template" aria-label="テンプレート"><option value="blank">空のプロジェクト</option><option value="library">ライブラリと呼び出し元</option><option value="console">繰り返しと出力</option></select>
@@ -668,6 +669,24 @@ end</pre>
     <h3>この端末でオフライン利用</h3>
     <button id="offline">オフライン用に保存</button>
     <p id="offline-status" role="status"></p>
+  </dialog>
+  <dialog id="github-dialog" class="utility" aria-labelledby="github-heading">
+    <form method="dialog"><h2 id="github-heading">GitHub コミット・PR 作成支援</h2><button aria-label="閉じる">×</button></form>
+    <p id="github-target"></p>
+    <p>左（−）は読込時、右（＋）は現在の作業です。送信する Ruby ファイルを選んでください。削除も選択した場合だけ反映されます。</p>
+    <fieldset id="github-fields">
+      <legend>変更内容</legend>
+      <div id="github-changes"></div>
+      <label>新規ブランチ<input id="github-branch" maxlength="100"></label>
+      <label>コミット文<input id="github-message" maxlength="240"></label>
+      <label>PR タイトル<input id="github-title" maxlength="240"></label>
+      <label>PR 本文<textarea id="github-body" rows="3" maxlength="8000"></textarea></label>
+      <button id="github-export" disabled>最新版と照合して送信用 ZIP を保存</button>
+    </fieldset>
+    <p id="github-error" role="alert"></p>
+    <h3>手元で送信</h3>
+    <p>ZIP の保存だけでは送信されません。選択ファイルの変更前後の全文を含むので、公開・共有しないでください。変更ファイルは UTF-8（BOM なし）・LF で保存します。</p>
+    <p>GitHub CLI と Python 3 を用意し、ZIP を新しいフォルダーに展開して内容を確認してください。そこで <code>gh auth login</code>（初回）と <code>python3 -I github_commit.py</code> を実行します。送信先と差分を確認後、<code>commit</code> で新規ブランチに送信し、続けて <code>pr</code> で PR を作成できます。</p>
   </dialog>
   <dialog id="workspace-dialog" class="utility" aria-labelledby="workspace-title">
     <form method="dialog"><h2 id="workspace-title">作業領域の管理</h2><button aria-label="閉じる">×</button></form>

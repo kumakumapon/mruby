@@ -11,11 +11,12 @@ build = web.parent / 'build/web'
 linked = build / 'linked'
 site = build / 'site'
 # Recheck examples on every package, including documentation-only edits.
+subprocess.run(['python3', '-B', 'web/tests/github_commit_test.py'], cwd=web.parent, check=True)
 subprocess.run(['node', 'web/tests/api-drift.mjs'], cwd=web.parent, check=True)
 subprocess.run(['node', 'web/api-index.mjs'], cwd=web.parent, check=True)
 subprocess.run(['node', 'web/check-course.mjs'], cwd=web.parent, check=True)
 html = (web / 'index.html').read_bytes()
-assets = [*web.glob('*.js'), *web.glob('*.css'), web / 'playground.webmanifest', web / 'gem.svg']
+assets = [*web.glob('*.js'), *web.glob('*.css'), web / 'playground.webmanifest', web / 'gem.svg', web / 'github_commit.py']
 assets.extend(linked / name for name in (
     'api-table.js', 'gems.js', 'run.mjs', 'run.wasm', 'debug.mjs', 'debug.wasm', 'legacy.mjs', 'legacy.wasm', 'LICENSES.txt'))
 
