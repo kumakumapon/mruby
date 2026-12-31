@@ -603,14 +603,19 @@ end</pre>
     </form>
     <button id="publish">共有・配布</button>
     <button id="manage-projects" type="button">作業領域の管理・履歴</button>
+    <h3>テンプレートから開始</h3>
+    <div class="save-actions">
+      <select id="template" aria-label="テンプレート"><option value="blank">空のプロジェクト</option><option value="library">ライブラリと呼び出し元</option><option value="console">繰り返しと出力</option></select>
+      <button id="create-template">新規作成</button>
+    </div>
     <h3>インポート</h3>
     <p>複数の .rb、ZIP または作業用 JSON を新しい作業領域で開きます。ZIP 内のフォルダーは維持します。自動実行はしません。</p>
     <input id="import-files" type="file" multiple accept=".rb,.json,.zip" aria-label="インポートするファイル">
     <div class="save-actions">
-      <input id="github-url" type="url" aria-label="公開 GitHub の Ruby ファイル URL" placeholder="https://github.com/…/blob/main/app.rb">
+      <textarea id="github-url" rows="3" aria-label="公開 GitHub の Ruby ファイル URL" placeholder="https://github.com/…/blob/main/app.rb"></textarea>
       <button id="github-load">GitHub から読込</button>
     </div>
-    <p>公開 .rb ファイルを main.rb として新しい作業領域に読み込みます。</p>
+    <p>公開 .rb の URL を 1 行に 1 件。先頭を main.rb、残りはリポジトリ内のパスで順に読み込みます。</p>
     <h3>エクスポート</h3>
     <p>JSON は全ファイルと順序、標準入力、ブレークポイントを保存します。JSON は素材とゲームのセーブデータも含みます。ZIP にはソースと素材を保存します。</p>
     <div class="save-actions">
@@ -643,6 +648,17 @@ end</pre>
       <button id="save-qr">PNG で保存</button>
     </div>
     <h3>実行専用ファイルをダウンロード</h3>
+    <details id="publication">
+      <summary>作品紹介・アイコン・起動画面の設定</summary>
+      <p>HTML・ZIP 用の設定です。画像は素材に登録した PNG から選択します。設定すると ZIP に作品紹介ページ（about.html）が付きます。</p>
+      <label>作品名 <input id="work-title" maxlength="80"></label>
+      <label>紹介文・操作方法<textarea id="work-description" rows="4" maxlength="2000"></textarea></label>
+      <label>サムネイル<select id="work-thumbnail"></select></label>
+      <img id="cover-preview" alt="サムネイルのプレビュー" hidden>
+      <label>アイコン<select id="work-icon"></select></label>
+      <label><input type="checkbox" id="work-intro"> 起動時に作品紹介を表示</label>
+      <label>起動画像（選択時は必ず表示）<select id="work-splash"></select></label>
+    </details>
     <div class="save-actions"><button id="make-html">単体 HTML</button><button id="make-pages">GitHub Pages 用 ZIP</button></div>
     <p>HTML は直接開けます。ZIP は展開して公開ディレクトリに配置してください。</p>
     <p id="publish-error" role="status"></p>
@@ -657,7 +673,10 @@ end</pre>
     <form method="dialog"><h2 id="workspace-title">作業領域の管理</h2><button aria-label="閉じる">×</button></form>
     <p>名前の入力後に「改名」を押します。複製と復元は別の作業領域で開きます。</p>
     <div id="workspace-list"></div>
-    <h3>自動保存の履歴</h3>
+    <h3>履歴とバックアップ</h3>
+    <div class="save-actions"><input id="snapshot-name" maxlength="80" placeholder="例：動作確認済み" aria-label="スナップショット名"><button id="save-snapshot">スナップショットを保存</button></div>
+    <p>名前付き 20 件は手動で削除するまで保持。作業領域名ごとに初回保存時と前回から 5 分以上経過した保存時に自動バックアップします（全体で最新 10 件）。</p>
+    <p>履歴を開いて比較元を選び、戻す変更にチェックします。部分復元では比較元の設定を引き継ぎ、編集したファイルの停止設定を解除します。</p>
     <p>上書き前の作業領域をこのブラウザーに最大 20 件保存します。削除した作業も履歴に残ります。</p>
     <p role="status" id="history-status"></p>
     <div id="revisions"></div>

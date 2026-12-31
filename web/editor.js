@@ -1,3 +1,4 @@
+import { publication } from './publication.js';
 import { analyze } from './language.js';
 import { setupAssist } from './assist.js';
 import { maxFiles, validatePath } from './runtime.js';
@@ -309,10 +310,10 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
   }
   projects.onchange = () => switchProject(projects.selectedIndex);
 
-  function addProject({ files, label, stdin = '', active, terminal, tests = '', watch = '', assets = [], gameState = '' }) {
+  function addProject({ files, label, stdin = '', active, terminal, tests = '', watch = '', assets = [], gameState = '', publication: settings }) {
     const entries = files.map(makeFile);
     const index = workspaces.length;
-    workspaces.push({ files: entries, stdin, label, terminal, tests, watch, assets, gameState,
+    workspaces.push({ files: entries, stdin, label, terminal, tests, watch, assets, gameState, publication: settings,
       active: entries.find(f => f.path === active) });
     projects.add(new Option(label, index));
   }
@@ -326,6 +327,12 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
 
   function setAssets(assets) {
     project.assets = validateAssets(assets);
+    project.publication = publication(project.publication, project.assets);
+    onEdit();
+  }
+
+  function setPublication(settings) {
+    project.publication = publication(settings, project.assets);
     onEdit();
   }
 
@@ -464,7 +471,7 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
 
   function serialize(entry) {
     return {
-      label: entry.label,
+      label: entry.label, publication: entry.publication,
       assets: entry.assets.map(asset => ({ ...asset })),
       gameState: entry.gameState,
       tests: entry === project ? tests.value : entry.tests,
@@ -482,6 +489,6 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
 
   openProject([{ path: 'main.rb', source: source.value }]);
   initialized = true;
-  return { insert, openProject, reveal, resetLocation, snapshot, restore, state, setAssets, setGameState,
+  return { insert, openProject, reveal, resetLocation, snapshot, restore, state, setAssets, setPublication, setGameState,
     current: () => serialize(project), importProject, closeProject, rename, copy };
 }

@@ -1,5 +1,6 @@
+import { presentation, setupPublication } from './publication.js';
 import { encode as qrMatrix } from './uqr.js';
-import { validateProject, limit } from './runtime.js';
+import { validateProject, limit, maxFiles } from './runtime.js';
 import { terminalSettings } from './terminal.js';
 import { rubyZip } from './zip.js';
 import { encode, validateAssets } from './assets.js';
@@ -45,6 +46,7 @@ async function asset(name) {
 // Runs in the exported HTML. Build a graph of local module URLs so file://
 // needs neither a web server nor network access, even for the module Worker.
 function boot(resources) {
+  document.getElementById('launch-screen')?.showModal();
   const urls = new Map();
   function resolve(name) {
     if (urls.has(name)) return urls.get(name);
@@ -77,7 +79,7 @@ function boot(resources) {
   });
 }
 
-async function standalone(payload) {
+async function standalone(payload, design) {
   const assets = await (await asset('files.json')).json();
   const resources = {};
   await Promise.all(assets.filter(name => !name.startsWith('legacy.') && !/\.(svg|webmanifest)$/.test(name)).map(async name => {
@@ -88,35 +90,46 @@ async function standalone(payload) {
   delete resources['entry.html'];
   const start = body.slice(0, body.indexOf('<script>'));
   const content = body.slice(body.indexOf('<body'), body.indexOf('</body>'));
-  return start + '</head>\n' + content +
+  return design.decorate(start) + '</head>\n' + content + design.splash +
     '<script id="embedded" type="application/octet-stream">' + payload + '</script>\n' +
     '<script type="module">(' + boot.toString() + ')(' + JSON.stringify(resources) + ')</script></body></html>';
 }
 
 export async function githubProject(value) {
-  const url = new URL(value.trim());
-  const [, owner, repo, kind, ref, ...parts] = url.pathname.split('/');
-  if (url.origin !== 'https://github.com' || url.username || url.password || kind !== 'blob' ||
-      !owner || !repo || !ref || !parts.at(-1)?.endsWith('.rb')) {
-    throw new Error('公開 GitHub の .rb ファイルの URL を指定してください。');
-  }
-  const raw = new URL('https://raw.githubusercontent.com');
-  raw.pathname = [owner, repo, ref, ...parts].join('/');
-  const response = await fetch(raw, { credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
-    signal: AbortSignal.timeout(15000) });
-  if (!response.ok) throw new Error('GitHub から読み込めません。公開設定と URL を確認してください。');
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  let source = '', size = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if ((size += value.length) > limit) throw new Error('ソースの上限は 128 KiB です。');
-      source += decoder.decode(value, { stream: true });
+  const urls = value.trim().split(/\s+/);
+  if (urls.length > maxFiles) throw new Error('GitHub の URL は 32 件までです。');
+  const files = urls.map((line, index) => {
+    const url = new URL(line);
+    const [, owner, repo, kind, ref, ...parts] = url.pathname.split('/');
+    if (url.origin !== 'https://github.com' || url.username || url.password || kind !== 'blob' ||
+        !owner || !repo || !ref || !parts.at(-1)?.endsWith('.rb')) {
+      throw new Error('公開 GitHub の .rb ファイルの URL を指定してください。');
     }
-    return { files: [{ path: 'main.rb', source: source + decoder.decode() }] };
-  } finally { reader.cancel(); }
+    const raw = new URL('https://raw.githubusercontent.com');
+    raw.pathname = [owner, repo, ref, ...parts].join('/');
+    return { raw, path: index ? decodeURIComponent(parts.join('/')) : 'main.rb', source: '' };
+  });
+  files.push(files.shift());
+  const reason = validateProject(files, '');
+  if (reason) throw new Error(reason);
+  let size = 0;
+  const signal = AbortSignal.timeout(30000);
+  for (const file of files) {
+    const response = await fetch(file.raw, { credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal });
+    if (!response.ok) throw new Error('GitHub から読み込めません。公開設定と URL を確認してください。' + file.path);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if ((size += value.length) > limit) throw new Error('ソースの上限は合計 128 KiB です。');
+        file.source += decoder.decode(value, { stream: true });
+      }
+      file.source += decoder.decode();
+    } finally { reader.cancel(); }
+  }
+  return { files };
 }
 
 export function setupPublish(editor, download) {
@@ -152,7 +165,9 @@ export function setupPublish(editor, download) {
   get('save-qr').onclick = () => canvas.toBlob(blob => {
     if (blob) download('mruby-qr.png', blob);
   });
+  const configure = setupPublication(editor);
   get('publish').onclick = () => {
+    configure();
     resetQR();
     field.value = error.textContent = '';
     dialog.showModal();
@@ -164,7 +179,8 @@ export function setupPublish(editor, download) {
       error.textContent = field.value = '';
       button.disabled = true;
       try {
-        const data = portable(editor.current());
+        const project = editor.current();
+        const data = portable(project);
         const payload = encode(new TextEncoder().encode(JSON.stringify(data)));
         if (kind === 'share' || kind === 'run') {
           const url = location.origin + location.pathname + '#' + kind + '=' + payload;
@@ -173,12 +189,13 @@ export function setupPublish(editor, download) {
           qr.disabled = false;
           field.select();
         } else {
-          const html = await standalone(payload);
+          const design = presentation(project);
+          const html = await standalone(payload, design);
           if (kind === 'html') download('index.html', new Blob([html], { type: 'text/html' }));
           else download('pages.zip', rubyZip([
             { path: 'index.html', source: html },
             { path: 'LICENSES.txt', source: await (await asset('LICENSES.txt')).text() },
-            { path: '.nojekyll', source: '' }
+            { path: '.nojekyll', source: '' }, ...design.pages
           ]));
         }
       } catch (e) { error.textContent = e.message; }

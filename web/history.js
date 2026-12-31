@@ -1,5 +1,6 @@
 // Keep the synchronous localStorage snapshot for pagehide, update guards and
-// older tabs. Only superseded revisions go to this bounded, optional store.
+// older tabs. Generated numeric keys are rolling revisions. String keys keep
+// snapshots and spaced backups out of the existing 20-revision rotation.
 const storeName = 'revisions';
 const capacity = 20;
 
@@ -38,7 +39,29 @@ export function historyStore() {
     pending = task.catch(() => {});
     return task;
   }
+  function keep(project, kind, name, count) {
+    return transact('readwrite', store => {
+      const keys = store.getAllKeys(IDBKeyRange.bound(kind + ':', kind + ':~'));
+      keys.onsuccess = () => {
+        const time = Date.now();
+        if (kind === 'backup') {
+          for (const key of keys.result) {
+            const [, stamp, ...label] = key.split(':');
+            if (label.join(':') === project.label && time - Number(stamp) < 300000) return;
+          }
+          for (const key of keys.result.slice(0, 1 - count)) store.delete(key);
+        } else if (keys.result.length >= count) {
+          store.transaction.abort();
+          return;
+        }
+        store.add({ time, project, kind, name }, kind + ':' + time + ':' + project.label);
+      };
+    });
+  }
   return {
+    snapshot: (project, name) => keep(project, 'snapshot', name, 20),
+    backup: project => keep(project, 'backup', '自動バックアップ', 10),
+    remove: key => transact('readwrite', store => store.delete(key)),
     archive(previous, current) {
       const fingerprint = ({ active, ...rest }) => JSON.stringify(rest);
       const keep = new Set(current.map(fingerprint));
@@ -46,13 +69,21 @@ export function historyStore() {
       if (!changes.length) return Promise.resolve();
       return transact('readwrite', store => {
         for (const project of changes.slice(-capacity)) store.add({ time: Date.now(), project });
-        const keys = store.getAllKeys();
+        const keys = store.getAllKeys(IDBKeyRange.upperBound(Infinity));
         keys.onsuccess = () => {
           for (const key of keys.result.slice(0, -capacity)) store.delete(key);
         };
       });
     },
-    list: () => transact('readonly', store => store.getAll()),
+    list: () => transact('readonly', store => {
+      const keys = store.getAllKeys();
+      const rows = store.getAll();
+      const result = {};
+      rows.onsuccess = () => {
+        result.result = rows.result.map((row, i) => ({ ...row, key: keys.result[i] }));
+      };
+      return result;
+    }),
     clear: () => transact('readwrite', store => store.clear())
   };
 }
