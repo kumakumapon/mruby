@@ -58,7 +58,14 @@ provides('numeric-ext', 'Integer', 'size');
 provides('numeric-ext', 'Numeric', 'integer?');
 provides('complex', 'Numeric', 'i to_c');
 provides('rational', 'Numeric', 'to_r');
-provides('string-ext', 'String', 'append_as_bytes');
+provides('string-ext', 'String', 'append_as_bytes sum');
+provides('array-ext', 'Array', 'filter');
+provides('symbol-ext', 'Symbol', 'id2name');
+provides('range-ext', 'Range', 'step % minmax');
+provides('enum-ext', 'Range', 'count');
+provides('numeric-ext', 'Integer', '[]');
+provides('enum-ext', 'Enumerable', 'compact');
+provides('enumerator', 'Enumerable', 'slice_before slice_after slice_when');
 
 const libraries = {
   Random: 'random', ObjectSpace: 'objectspace', 'Enumerator::Chain': 'enum-chain',
@@ -81,13 +88,13 @@ const failures = {
   'Array#flatten': ['ArgumentError', '循環参照', 'a = []; a << a; a.flatten'],
   'Array#concat': ['TypeError', '配列に変換できない引数', '[].concat(1)'],
   'Array#sort': ['ArgumentError', '比較できない値の混在', '[1, "2"].sort'],
-  'Array#dig': ['NoMethodError', '途中の値が整数', '[1].dig(0, 1)'],
+  'Array#dig': ['TypeError', '途中の値が整数', '[1].dig(0, 1)'],
   'Array#pop': ['ArgumentError', '負の取り出し個数', '[1].pop(-1)'],
   'Array#shift': ['ArgumentError', '負の取り出し個数', '[1].shift(-1)'],
   'Array#zip': ['TypeError', '列挙できない引数', '[1].zip(1)'],
   'Hash.[]': ['ArgumentError', 'キーと値の個数が不一致', 'Hash[:x, 1, :y]'],
   'Hash#fetch_values': ['KeyError', '未登録のキー', '{}.fetch_values(:missing)'],
-  'Hash#dig': ['NoMethodError', '途中の値が整数', '{a: 1}.dig(:a, :b)'],
+  'Hash#dig': ['TypeError', '途中の値が整数', '{a: 1}.dig(:a, :b)'],
   'Hash#merge': ['TypeError', 'ハッシュに変換できない引数', '{}.merge(1)'],
   'Hash#default_proc=': ['TypeError', 'Proc以外を設定', 'h = {}; h.default_proc = 1'],
   'String#[]=': ['IndexError', '範囲外の添字', 's = "x"; s[4, 1] = "a"'],
@@ -144,13 +151,13 @@ const failures = {
   'Enumerator#peek': ['StopIteration', '列挙が空', '[].each.peek'],
   'Enumerator#peek_values': ['StopIteration', '列挙が空', '[].each.peek_values'],
   'Enumerator#next_values': ['StopIteration', '列挙が空', '[].each.next_values'],
-  'Enumerator::Lazy#zip': ['NoMethodError', 'nextを持たない配列を渡して評価', '(1..2).lazy.zip([1, 2]).force'],
+  'Enumerator::Lazy#zip': ['TypeError', '列挙できない整数を指定', '(1..2).lazy.zip(1).force'],
   'Range#first': ['ArgumentError', '負の個数', '(1..3).first(-1)'],
   'Range#last': ['ArgumentError', '負の個数', '(1..3).last(-1)'],
   'Comparable#clamp': ['ArgumentError', '下限が上限より大きい', '3.clamp(5, 1)'],
   'Struct#[]': ['NameError', '未定義のメンバー名', 'Struct.new(:x).new(1)[:y]'],
   'Struct#[]=': ['NameError', '未定義のメンバー名', 'obj = Struct.new(:x).new(1); obj[:y] = 2'],
-  'Struct#dig': ['NoMethodError', '途中の値が整数', 'Struct.new(:x).new(1).dig(:x, :y)'],
+  'Struct#dig': ['TypeError', '途中の値が整数', 'Struct.new(:x).new(1).dig(:x, :y)'],
   'Data#with': ['ArgumentError', '未定義のメンバー名', 'Data.define(:x).new(1).with(y: 2)'],
   'Regexp.compile': ['RegexpError', '不正なパターン', 'Regexp.compile("[")'],
   'MatchData#offset': ['IndexError', 'キャプチャ番号が範囲外', '/a/.match("a").offset(2)'],
@@ -188,7 +195,7 @@ const failures = {
   'Array#minmax': ['ArgumentError', '比較ブロックがnilを返す', '[1, 2].minmax { |a, b| nil }'],
   'Array#sort_by': ['ArgumentError', '並べ替えの基準が比較不能', '[0, 1].sort_by { |n| n == 0 ? "a" : n }'],
   'Hash.new': ['ArgumentError', '既定値とブロックを同時に指定', 'Hash.new(0) { |h, k| 1 }'],
-  'Hash#transform_keys': ['ArgumentError', '引数を受け取らない版で対応表を指定', '{a: 1}.transform_keys({a: :b})'],
+  'Hash#transform_keys': ['TypeError', '対応表に整数を指定', '{a: 1}.transform_keys(1)'],
   'Hash#<': ['TypeError', 'ハッシュ以外と包含関係を比較', '{x: 1} < 1'],
   'Hash#flatten': ['TypeError', '深さに文字列を指定', '{x: 1}.flatten("1")'],
   'Hash#store': ['FrozenError', '凍結済みのハッシュへ書き込み', '{}.freeze.store(:a, 1)'],
@@ -218,7 +225,7 @@ const failures = {
   'Enumerable#min_by': ['ArgumentError', '比較できないキーの混在', '[1, 2].min_by { |n| n == 1 ? n : "2" }'],
   'Range#to_a': ['TypeError', '列挙できない小数を始点に指定', '(1.5..3.5).to_a'],
   'Range#max': ['TypeError', '終端を含まない小数範囲', '(1.5...3.5).max'],
-  'Range#min': ['TypeError', '始点のない範囲', '(..3).min'],
+  'Range#min': ['RangeError', '始点のない範囲', '(..3).min'],
   'Range#overlap?': ['TypeError', '範囲以外との重なりを判定', '(1..3).overlap?(2)'],
   'Enumerator.produce': ['ArgumentError', '生成ブロックを省略', 'Enumerator.produce(1)'],
   'Enumerator#with_index': ['TypeError', '開始番号に文字列を指定', '["a"].each.with_index("1").to_a'],
@@ -329,7 +336,7 @@ const failures = {
   'Enumerable#cycle': ['TypeError', '繰り返し回数に文字列を指定', '[1].cycle("2") { break }'],
   'Range#each': ['TypeError', '小数の範囲を列挙', '(1.0..2.0).each { break }'],
   'Range#entries': ['TypeError', '始点がない範囲を配列に変換', '(..3).entries'],
-  'Enumerator::Lazy#take': ['ArgumentError', '取り出す個数を文字列で指定して評価', '(1..3).lazy.take("1").force'],
+  'Enumerator::Lazy#take': ['TypeError', '取り出す個数を文字列で指定して評価', '(1..3).lazy.take("1").force'],
   'Enumerator::Lazy#tap_each': ['NoMethodError', 'ブロックを省略してから遅延列挙を評価', '(1..3).lazy.tap_each.force'],
   'Integer#&': ['TypeError', 'ビット演算のマスクに文字列を指定', '7 & "3"'],
   'Integer#round': ['TypeError', '丸める桁数に文字列を指定', '42.round("2")'],
@@ -362,7 +369,7 @@ const failures = {
   'Time#-': ['TypeError', '時刻から文字列を減算', 'Time.at(0) - "1"'],
   'Set#add': ['FrozenError', '凍結した集合に要素を追加', 'Set[1].freeze.add(2)'],
   'Set#union': ['ArgumentError', '和集合を求める相手に列挙できない整数を指定', 'Set[1].union(2)'],
-  'Set#disjoint?': ['ArgumentError', '集合の代わりに配列を渡して共通要素の有無を判定', 'Set[1].disjoint?([2])'],
+  'Set#disjoint?': ['ArgumentError', '列挙できない整数を指定', 'Set[1].disjoint?(2)'],
   'Data#to_h': ['ArgumentError', 'ブロックがキーと値の組ではなく要素1個の配列を返す', 'Data.define(:x).new(1).to_h { |k, v| [v] }'],
   'Struct#deconstruct_keys': ['TypeError', 'キーの配列の代わりにシンボルを指定', 'Struct.new(:x).new(1).deconstruct_keys(:x)'],
   'Random.bytes': ['ArgumentError', '生成するバイト数に負の値を指定', 'Random.bytes(-1)'],
@@ -823,7 +830,7 @@ group('ハッシュ', 'repl', [
   ['Hash#value?(value)', '値が存在するかを調べます。', '{ a: 3 }.value?(3)', '=> true', 'true または false'],
   ['Hash#key(value)', '一致する値を持つ最初のキーを返します。', '{ x: 4 }.key(4)', '=> :x', 'キーまたは nil'],
   ['Hash#default', '未登録のキーに対する既定値を返します。', 'Hash.new(9).default', '=> 9', '対応する値または既定値'],
-  ['Hash#transform_keys { ... }', 'キーを変換したハッシュを返します。', '{ a: 3 }.transform_keys { |k| k.to_s }.keys', '=> ["a"]', 'Hash'],
+  ['Hash#transform_keys(mapping = {}) { ... }', '対応表にあるキーを置換し、それ以外はブロックがあれば変換します。', '{ a: 3 }.transform_keys { |k| k.to_s }.keys', '=> ["a"]', 'Hash'],
   ['Hash#transform_values { ... }', '値を変換したハッシュを返します。', '{ x: 4 }.transform_values { |v| v * 2 }[:x]', '=> 8', 'Hash'],
   ['Hash#compare_by_identity', '同じ内容でも別のオブジェクトなら別のキーとして扱います。', '{}.compare_by_identity.compare_by_identity?', '=> true', 'レシーバー自身'],
   ['Hash.try_convert(value)', 'ハッシュに変換できなければ nil を返します。', 'Hash.try_convert(3)', '=> nil', 'Hash または nil'],
@@ -859,7 +866,7 @@ group('ハッシュ', 'repl', [
   ['Hash#slice!(*keys)', '指定キーを残し、取り除いた組を返す。', '{a: 1,b: 2}.slice!(:a)', '=> {b: 2}', 'Hash'],
   ['Hash#store(key, value)', '指定キーに値を保存する。', '{}.store(:x,4)', '=> 4', '指定した値'],
   ['Hash#to_proc', 'キーから値を引く処理を Proc にする。', '{a: 1}.to_proc.call(:a)', '=> 1', 'Proc'],
-  ['Hash#transform_keys! { ... }', '自身のキーを変換する。', '{a: 1}.transform_keys! { |k| k.to_s }', '=> {"a" => 1}', 'レシーバー自身'],
+  ['Hash#transform_keys!(mapping = {}) { ... }', '対応表やブロックで自身のキーを変換します。', '{a: 1}.transform_keys! { |k| k.to_s }', '=> {"a" => 1}', 'レシーバー自身'],
   ['Hash#transform_values! { ... }', '自身の値を変換する。', '{x: 3}.transform_values! { |v| v * 2 }', '=> {x: 6}', 'レシーバー自身'],
   ['Hash#update(other)', '相手のキーと値で自身を更新する。', '{x: 1}.update({y: 2})', '=> {x: 1, y: 2}', 'レシーバー自身'],
   ['Hash.[](*pairs)', 'キーと値を交互に指定してハッシュを作る。', 'Hash[:x, 2, :y, 3]', '=> {x: 2, y: 3}', 'Hash', 'Hash.new'],
@@ -1068,7 +1075,7 @@ group('列挙・範囲', 'repl', [
   ['Enumerator::Lazy#find_all { ... }', '条件を満たす値を遅延評価で探す。', '(1..5).lazy.find_all { |n| n > 3 }.force', '=> [4, 5]', 'Enumerator::Lazy', 'Enumerator::Lazy#select'],
   ['Enumerator::Lazy#grep_v(pattern)', '指定パターンに一致しない値を列挙する。', '(1..5).lazy.grep_v(2..4).force', '=> [1, 5]', 'Enumerator::Lazy', 'Enumerator::Lazy#grep'],
   ['Enumerator::Lazy#tap_each { ... }', '評価した要素だけを記録する。', '(1..3).lazy.tap_each { |n| puts n }.force', '1\n2\n3\n=> [1, 2, 3]', 'Enumerator::Lazy', 'Enumerator::Lazy#map'],
-  ['Enumerator::Lazy#zip(enumerator)', '同じ位置の要素を遅延評価で組にする。', '(1..2).lazy.zip([:a, :b].each).force', '=> [[1, :a], [2, :b]]', 'Enumerator::Lazy', 'Enumerable#zip'],
+  ['Enumerator::Lazy#zip(*enumerables)', '配列などの列挙対象と同じ位置の要素を組にし、不足分を nil で埋めます。', '(1..2).lazy.zip([:a, :b].each).force', '=> [[1, :a], [2, :b]]', 'Enumerator::Lazy', 'Enumerable#zip'],
   ['Enumerator#feed(value)', '列挙を再開したときにブロックへ値を渡す。', 'feed_enum = Enumerator.new { |out| out << out.yield(:input) }; feed_enum.next; feed_enum.feed(6); feed_enum.next', '=> 6', 'nil', 'Enumerator#next'],
   ['Enumerator#inspect', '列挙対象と呼び出すメソッドの表記を確認する。', '[1, 2, 3].reverse_each.inspect', '=> "#<Enumerator: [1, 2, 3]:reverse_each>"', 'String', 'Enumerator#next'],
   ['Enumerator#size', '列挙を開始せずに見積もれる要素数を調べる。', '(4..9).each.size', '=> 6', 'Integer、Float または nil', 'Range#size'],
@@ -1249,7 +1256,7 @@ group('数値・数学', 'repl', [
   ['Numeric#fdiv(other)', '有理数を浮動小数点数として割る。', 'Rational(3, 2).fdiv(2)', '=> 0.75', 'Float（実数同士）', 'Integer#fdiv'],
   ['Numeric#finite?', '整数と有理数が有限であることを確認する。', '[12.finite?, Rational(2, 3).finite?]', '=> [true, true]', 'true または false', 'Float#finite?'],
   ['Numeric#i', '数値を虚部として複素数を作る。', '(3 + 4.i).abs', '=> 5.0', 'Complex', 'Complex#imaginary'],
-  ['Numeric#infinite?', '有限な整数に対する無限大判定の結果を確認する。', '10.infinite?', '=> false', 'false（Integer の場合）', 'Float#infinite?'],
+  ['Numeric#infinite?', '有限な整数に対する無限大判定の結果を確認する。', '10.infinite?', '=> nil', 'nil（有限な整数の場合）', 'Float#infinite?'],
   ['Numeric#integer?', '小数部がゼロでも整数型とは限らないことを確認する。', '[3.integer?, 3.0.integer?]', '=> [true, false]', 'true または false', 'Integer#integer?'],
   ['Numeric#to_c', '実数を虚部がゼロの複素数に変換する。', '2.5.to_c.rect', '=> [2.5, 0]', 'Complex', 'Kernel#Complex'],
   ['Numeric#to_r', '数値を有理数に変換して分子と分母を確認する。', 'q = 0.625.to_r; [q.numerator, q.denominator]', '=> [5, 8]', 'Rational', 'Kernel#Rational']
@@ -1267,7 +1274,7 @@ group('時刻・拡張ライブラリ', 'repl', [
   ['Rational#ceil', '有理数以上の最小の整数を返します。', 'Rational(7, 3).ceil', '=> 3', 'Integer'],
   ['Set#add?(value)', '既に存在する値なら nil を返す。', 'Set.new([1]).add?(1)', '=> nil', 'Set または nil'],
   ['Set#delete(value)', '指定した値を集合から削除する。', 'Set.new([1,2]).delete(1).to_a', '=> [2]', 'Set'],
-  ['Set#disjoint?(other)', '二つの集合が互いに素か調べる。', 'Set.new([1]).disjoint?(Set.new([2]))', '=> true', 'true または false'],
+  ['Set#disjoint?(other)', '列挙対象と共通の要素がないか調べる。', 'Set.new([1]).disjoint?(Set.new([2]))', '=> true', 'true または false'],
   ['Set#empty?', '集合が空か判定する。', 'Set.new.empty?', '=> true', 'true または false'],
   ['Set#intersect?(other)', '共通の要素があるか調べる。', 'Set.new([1]).intersect?(Set.new([1,2]))', '=> true', 'true または false'],
   ['Set#merge(other)', '他の要素を自身に追加する。', 'Set.new([1]).merge([1,2]).to_a.sort', '=> [1, 2]', 'Set'],
@@ -1554,6 +1561,65 @@ group('単体テスト', 'tests', [
   ['assert(value, message = "assertion failed")', 'nil または false のときに失敗します。', 'test("正の数") { assert 3 > 0, "正の数が必要です" }'],
   ['assert_equal(expected, actual)', '期待値と実測値を == で比較します。', 'test("長さ") { assert_equal 2, "東京".size }'],
   ['assert_raises(type) { ... }', '指定した StandardError 系の例外を確認し、例外を返します。', 'test("例外") { assert_raises(ArgumentError) { raise ArgumentError, "bad" } }']
+]);
+
+group('文字列・シンボル', 'repl', [
+  ['String#sum(bits = 16)', 'バイトの合計を指定ビット幅に収めます。', '"ABC".sum(4)', '=> 6', 'Integer', 'String#bytes']
+]);
+group('列挙・範囲', 'repl', [
+  ['Range#step(n = 1)', '先頭から指定した間隔で列挙します。', '(2..8).step(3).to_a', '=> [2, 5, 8]', 'Enumerator（ブロックなし）', 'Integer#step'],
+  ['Range#%(n)', 'step の別名です。終端を含まない範囲では終端を除きます。', '((1...7) % 2).to_a', '=> [1, 3, 5]', 'Enumerator', 'Range#step'],
+  ['Enumerable#compact', '列挙した値から nil だけを取り除きます。', '[1, nil, false].each.compact', '=> [1, false]', 'Array', 'Array#compact'],
+  ['Enumerable#slice_when { |left, right| ... }', '隣り合う値が条件を満たす位置で区切ります。', '[1, 2, 5].slice_when { |a, b| b - a > 1 }.to_a', '=> [[1, 2], [5]]', 'Enumerator', 'Enumerable#each_cons'],
+  ['Enumerable#slice_before { |item| ... }', '条件に合う値を次のまとまりの先頭にします。', '(1..4).slice_before { |i| i.even? }.to_a', '=> [[1], [2, 3], [4]]', 'Enumerator', 'Enumerable#slice_when'],
+  ['Enumerable#slice_after { |item| ... }', '条件に合う値をまとまりの末尾にします。', '(1..4).slice_after { |i| i.even? }.to_a', '=> [[1, 2], [3, 4]]', 'Enumerator', 'Enumerable#slice_before']
+]);
+group('数値・数学', 'repl', [
+  ['Integer#[](index)', '最下位を 0 番として指定位置のビットを調べます。', '10[1]', '=> 1', 'Integer', 'Integer#bit_length'],
+  ['Rational#div(other)', '商を負の無限大に向けて切り下げます。', 'Rational(-7, 2).div(2)', '=> -2', 'Integer', 'Rational#floor'],
+  ['Rational#%(other)', '切り下げた商に対応する剰余を返します。', '(Rational(-7, 2) % 2).to_s', '=> "1/2"', 'Rational（整数で割る場合）', 'Rational#div'],
+  ['Rational#divmod(other)', '切り下げた商と剰余を組にします。', 'q, r = Rational(7, 2).divmod(2); [q, r.to_s]', '=> [1, "3/2"]', 'Array', 'Rational#%'],
+  ['Rational#remainder(other)', '商をゼロ方向に丸めて余りを求めます。', 'Rational(-7, 2).remainder(2).to_s', '=> "-3/2"', 'Rational（整数で割る場合）', 'Rational#%']
+]);
+group('例外処理', 'repl', [
+  ['KeyError#key', '取得できなかったキーを調べます。', 'begin; {}.fetch(:id); rescue KeyError => e; e.key; end', '=> :id', 'キーの値', 'Hash#fetch'],
+  ['KeyError#receiver', 'キーを検索した対象を調べます。', 'begin; {}.fetch(:id); rescue KeyError => e; e.receiver; end', '=> {}', '検索対象', 'KeyError#key'],
+  ['Exception#==(other)', '同じ種類・メッセージ・バックトレースの例外を比較します。', 'RuntimeError.new("x") == RuntimeError.new("x")', '=> true', 'true または false', 'Exception#message']
+]);
+group('正規表現', 'repl', [
+  ['MatchData#deconstruct', '配列パターンに渡すキャプチャを返します。', '/(a)(b)/.match("ab").deconstruct', '=> ["a", "b"]', 'Array', 'MatchData#captures'],
+  ['MatchData#deconstruct_keys(keys)', '指定した名前のキャプチャをシンボルで引ける形にします。', '/(?<tag>ab)/.match("ab").deconstruct_keys([:tag])[:tag]', '=> "ab"', 'Hash', 'MatchData#named_captures']
+]);
+group('時刻・拡張ライブラリ', 'repl', [
+  ['Set#compare_by_identity', '同じ内容でも別のオブジェクトなら別要素として扱います。', 's = Set.new.compare_by_identity; s.add([1]); s.add([1]); s.size', '=> 2', 'レシーバー自身', 'Set#add'],
+  ['Set#compare_by_identity?', 'オブジェクトの同一性で比較する設定か調べます。', 'Set.new.compare_by_identity?', '=> false', 'true または false', 'Set#compare_by_identity'],
+  ['Data#hash', '同じ型と値のデータは同じハッシュ値を返します。', 'k = Data.define(:x); k.new(3).hash == k.new(3).hash', '=> true', 'Integer', 'Data.define']
+]);
+group('配列', 'repl', [
+  ['Array#collect { |item| ... }', 'map の別名で各要素を変換します。', '[1, 2].collect { |i| i * 3 }', '=> [3, 6]', 'Array', 'Array#map'],
+  ['Array#filter { |item| ... }', 'select の別名で条件に合う要素を集めます。', '[1, 2, 3].filter { |i| i.odd? }', '=> [1, 3]', 'Array', 'Array#select']
+]);
+group('ハッシュ', 'repl', [
+  ['Hash#hash', '等しいハッシュでは登録順にかかわらず同じハッシュ値になります。', '{a: 1, b: 2}.hash == {b: 2, a: 1}.hash', '=> true', 'Integer', 'Hash#eql?']
+]);
+group('文字列・シンボル', 'repl', [
+  ['Symbol#id2name', 'シンボルの名前を文字列に戻します。', ':hello.id2name', '=> "hello"', 'String', 'Symbol#to_s']
+]);
+group('数値・数学', 'repl', [
+  ['Rational#modulo(other)', '剰余演算子 % の別名です。', 'Rational(7, 2).modulo(2).to_s', '=> "3/2"', 'Rational（整数で割る場合）', 'Rational#%']
+]);
+group('列挙・範囲', 'repl', [
+  ['Range#count', '条件に合う値の数を返します。', '(2..6).count { |n| n.even? }', '=> 3', 'Integer（有限の範囲）', 'Enumerable#count'],
+  ['Range#minmax', '範囲の最小値と最大値を組にします。', '(2...6).minmax', '=> [2, 5]', 'Array', 'Range#min'],
+  ['Enumerator::Lazy#chunk { |item| ... }', '連続する同じ分類の要素を必要な分だけまとめます。', '[1, 3, 2].lazy.chunk { |i| i.odd? }.take(1).force', '=> [[true, [1, 3]]]', 'Enumerator::Lazy', 'Enumerable#chunk'],
+  ['Enumerator::Lazy#chunk_while { |a, b| ... }', '隣接する値が条件を満たす間だけまとめます。', '[1, 2, 5].lazy.chunk_while { |a, b| b == a + 1 }.force', '=> [[1, 2], [5]]', 'Enumerator::Lazy', 'Enumerable#chunk_while'],
+  ['Enumerator::Lazy#compact', 'nil を遅延評価で除きます。', '[nil, false, 3].lazy.compact.take(1).force', '=> [false]', 'Enumerator::Lazy', 'Enumerable#compact'],
+  ['Enumerator::Lazy#each_with_index', '各要素に 0 からの添字を付けます。', '[:a, :b].lazy.each_with_index.force', '=> [[:a, 0], [:b, 1]]', 'Enumerator::Lazy', 'Enumerator::Lazy#with_index'],
+  ['Enumerator::Lazy#filter { |item| ... }', 'select の別名で条件に合う値だけを列挙します。', '(1..8).lazy.filter { |n| n.even? }.take(2).force', '=> [2, 4]', 'Enumerator::Lazy', 'Enumerator::Lazy#select'],
+  ['Enumerator::Lazy#filter_map { |item| ... }', '変換結果が nil や false の要素は列挙しません。', '(1..4).lazy.filter_map { |i| i * 2 if i.odd? }.force', '=> [2, 6]', 'Enumerator::Lazy', 'Enumerable#filter_map'],
+  ['Enumerator::Lazy#slice_after { |item| ... }', '指定した値の直後で遅延列挙を区切ります。', '(1..5).lazy.slice_after { |i| i == 2 }.take(1).force', '=> [[1, 2]]', 'Enumerator::Lazy', 'Enumerable#slice_after'],
+  ['Enumerator::Lazy#slice_before { |item| ... }', '条件に合う要素の直前で遅延列挙を区切ります。', '(1..5).lazy.slice_before { |i| i == 3 }.take(1).force', '=> [[1, 2]]', 'Enumerator::Lazy', 'Enumerable#slice_before'],
+  ['Enumerator::Lazy#with_index(offset = 0)', '指定した開始番号から順に添字を付けます。', '[:a, :b].lazy.with_index(1).force', '=> [[:a, 1], [:b, 2]]', 'Enumerator::Lazy', 'Enumerator#with_index']
 ]);
 
 const byId = new Map(reference.map(entry => [entry.id, entry]));

@@ -256,3 +256,48 @@ regexp('Regexp::STEP_LIMIT', '正規表現用の上限は取得できません�
   'limit = 100\np("abc"[0, limit].index("b"))', '1');
 regexp('RegexpError', '正規表現の検証はできません。簡単な入力規則を設けて、角括弧の数が合わなければ例外を出します。',
   'p (begin\n  s = "["; raise ArgumentError if s.count("[") != s.count("]")\nrescue ArgumentError\n  :invalid_pattern\nend)');
+
+add('String#sum', 'sum がないためバイトを加算し、下位 4 ビットを残します。',
+  'p "ABC".bytes.inject(0) { |s, b| s + b } & 15');
+add('Range#step', 'Range に step がないため整数の step を使います。', 'p 2.step(8, 3).to_a');
+add('Range#%', 'Range に % がないため終端を除いた整数まで step で進めます。', 'p 1.step(6, 2).to_a');
+add('Enumerable#compact', '列挙を配列にして Array の compact を使います。', 'p [1, nil, false].each.to_a.compact');
+add('Enumerable#slice_when', 'slice_when がないため、隣接値の差が 1 以下の間まとめます。',
+  'p [1, 2, 5].chunk_while { |a, b| b - a <= 1 }.to_a');
+add('Enumerable#slice_before', 'slice_before がないため、次が奇数の間まとめます。',
+  'p (1..4).chunk_while { |a, b| b.odd? }.to_a');
+add('Enumerable#slice_after', 'slice_after がないため、直前が奇数の間まとめます。',
+  'p (1..4).chunk_while { |a, b| a.odd? }.to_a');
+add('Integer#[]', '整数の添字参照がないため、右にシフトして最下位ビットを取り出します。', 'p (10 >> 1) & 1');
+add('Rational#div', 'div がないため、正の整数で割るこの例では分母に除数を掛けて整数除算します。',
+  'x = Rational(-7, 2); p x.numerator / (x.denominator * 2)');
+for (const op of ['%', 'modulo', 'divmod']) {
+  add('Rational#' + op, 'この演算がないため、正の整数で割る場合の商を整数除算で求め、元の値から商と除数の積を引きます。',
+    'x = Rational(' + (op === '%' ? '-7' : '7') + ', 2); q = x.numerator / (x.denominator * 2); r = x - q * 2; ' +
+      (op === 'divmod' ? 'p [q, r.to_s]' : 'p r.to_s'));
+}
+add('Rational#remainder', 'remainder がないため、商の整数部を使って余りを求めます。',
+  'x = Rational(-7, 2); p (x - (x / 2).to_i * 2).to_s');
+for (const field of ['key', 'receiver']) {
+  add('KeyError#' + field, '例外から取得できないため、検索対象とキーを手元に残します。',
+    'receiver = {}; key = :id; begin; receiver.fetch(key); rescue KeyError; p ' + field + '; end');
+}
+regexp('MatchData#deconstruct', '固定幅の文字列から 1 文字ずつ取り出します。', 'p "ab".chars');
+regexp('MatchData#deconstruct_keys', '既知の位置を切り出し、名前を付けて扱います。', 'p({tag: "ab"[0, 2]}[:tag])');
+add('Set#compare_by_identity', '同一性による比較を設定できないため、配列に同じオブジェクトがないときだけ追加します。',
+  's = []; [[1], [1]].each { |v| s << v unless s.any? { |a| a.equal?(v) } }; p s.size');
+add('Set#compare_by_identity?', '設定の照会がないため、同じ値の別オブジェクトを区別するか試します。',
+  'p Set.new([[1], [1]]).size == 2');
+add('Symbol#id2name', 'id2name がないため to_s を使います。', 'p :hello.to_s');
+
+for (const [method, source] of [
+  ['chunk', 'p [1, 3, 2].chunk { |i| i.odd? }.take(1)'],
+  ['chunk_while', 'p [1, 2, 5].chunk_while { |a, b| b == a + 1 }.to_a'],
+  ['compact', 'p [nil, false, 3].compact.take(1)'],
+  ['filter', 'p (1..8).select { |n| n.even? }.take(2)'],
+  ['filter_map', 'p (1..4).select { |i| i.odd? }.map { |i| i * 2 }'],
+  ['slice_after', 'p (1..5).chunk_while { |a, b| a != 2 }.take(1)'],
+  ['slice_before', 'p (1..5).chunk_while { |a, b| b != 3 }.take(1)']
+]) {
+  add('Enumerator::Lazy#' + method, 'この遅延列挙の式をそのまま実行できません。有限の入力を通常の列挙で処理します。', source);
+}
