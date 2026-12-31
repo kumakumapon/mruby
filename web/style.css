@@ -861,3 +861,22 @@ body[data-pane] #term-dialog fieldset { min-width: 0; }
 #revisions code { display: block; white-space: pre; overflow: auto; max-height: 14rem; }
 #revisions button { margin: .35rem .45rem .35rem 0; }
 #publication img { max-width: 100%; max-height: 9rem; }
+
+#workspace-dialog, #github-dialog { width: min(68rem, 96vw); }
+#revisions .source-diff, #github-dialog .source-diff {
+  margin: .5rem 0; padding: 0; max-height: 45dvh; overflow: auto;
+  font: .85rem/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2;
+}
+.diff-block { display: grid; grid-template-columns: minmax(0, 1fr); margin-bottom: .65rem; }
+.split .diff-block { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 2px; }
+.diff-block span { padding: .35rem .6rem; }
+.diff-heading { grid-column: 1 / -1; background: #2a384e; color: #dae8fc; }
+.diff-before { background: #45242e; color: #ffb8c1; }
+.diff-after { background: #113932; color: #9ef0c5; }
+.diff-block span:empty { background: #10141d; padding: 0; }
+#github-dialog label { display: block; margin: .55rem 0; overflow-wrap: anywhere; }
+#github-dialog input:not([type=checkbox]), #github-dialog textarea { display: block; width: 100%; }
+#github-dialog textarea { background: #10141d; resize: vertical; }
+#github-target, #github-error { overflow-wrap: anywhere; }
+#github-error { color: var(--red); }
+#github-fields { min-width: 0; border: 1px solid var(--edge); border-radius: .5rem; }

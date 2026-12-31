@@ -310,10 +310,10 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
   }
   projects.onchange = () => switchProject(projects.selectedIndex);
 
-  function addProject({ files, label, stdin = '', active, terminal, tests = '', watch = '', assets = [], gameState = '', publication: settings }) {
+  function addProject({ files, label, stdin = '', active, terminal, tests = '', watch = '', assets = [], gameState = '', github, publication: settings }) {
     const entries = files.map(makeFile);
     const index = workspaces.length;
-    workspaces.push({ files: entries, stdin, label, terminal, tests, watch, assets, gameState, publication: settings,
+    workspaces.push({ files: entries, stdin, label, terminal, tests, watch, assets, gameState, github, publication: settings,
       active: entries.find(f => f.path === active) });
     projects.add(new Option(label, index));
   }
@@ -471,7 +471,7 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
 
   function serialize(entry) {
     return {
-      label: entry.label, publication: entry.publication,
+      label: entry.label, github: entry.github, publication: entry.publication,
       assets: entry.assets.map(asset => ({ ...asset })),
       gameState: entry.gameState,
       tests: entry === project ? tests.value : entry.tests,

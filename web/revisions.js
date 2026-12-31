@@ -32,19 +32,19 @@ export function blocks(before, after) {
         else y++;
       }
     }
-    changes.push({ start, removed: a.slice(start, x), added: b.slice(dest, y) });
+    changes.push({ start, dest, removed: a.slice(start, x), added: b.slice(dest, y) });
   }
   return changes;
 }
 
-function differences(base, target) {
+export function differences(base, target) {
   const changes = [];
   const sequence = files => files.map(f => f.path);
   for (const path of new Set([...sequence(base.files), ...sequence(target.files)])) {
     const from = base.files.find(f => f.path === path);
     const to = target.files.find(f => f.path === path);
     if (!from || !to) {
-      changes.push({ path, file: to, start: 0, removed: from ? from.source.split('\n') : [],
+      changes.push({ path, file: to, start: 0, dest: 0, removed: from ? from.source.split('\n') : [],
         added: to ? to.source.split('\n') : [] });
     } else {
       for (const change of blocks(from.source, to.source)) changes.push({ path, ...change });
@@ -73,21 +73,56 @@ export function applyChanges(base, target, changes) {
   return { ...base, files, active: files.some(f => f.path === base.active) ? base.active : 'main.rb' };
 }
 
+// One scrolling surface keeps matching blocks aligned even when a side wraps.
+// Use two text nodes per block, not one DOM subtree per source line.
+export function renderDiff(container, changes, note = '') {
+  const preview = document.createElement('pre');
+  preview.className = 'source-diff';
+  container.replaceChildren();
+  if (note) container.append(note);
+  if (!changes.length) {
+    preview.textContent = 'ソースの差分なし';
+    container.append(preview);
+    return;
+  }
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  const layout = split => {
+    preview.classList.toggle('split', split);
+    toggle.textContent = split ? '上下に表示' : '左右に表示';
+  };
+  layout(matchMedia('(min-width: 700px)').matches);
+  toggle.onclick = () => layout(!preview.classList.contains('split'));
+  function span(style, text) {
+    const element = document.createElement('span');
+    element.className = style;
+    element.textContent = text;
+    return element;
+  }
+  function lines(values, sign, start) {
+    return values.map((line, i) => (start + i + 1) + '  ' + sign + ' ' + line).join('\n');
+  }
+  changes.forEach(({ path, start, dest, removed, added }, i) => {
+    const group = span('diff-block', '');
+    const operation = !removed.length ? '追加' : !added.length ? '削除' : '変更';
+    const title = '#' + (i + 1) + '  ' + path + ' · ' + operation;
+    group.append(span('diff-heading', title),
+      span('diff-before', lines(removed, '-', start)),
+      span('diff-after', lines(added, '+', dest)));
+    preview.append(group);
+  });
+  container.append(toggle, preview);
+}
+
 export function comparison(container, base, target, restore) {
   const changes = differences(base, target);
-  const preview = document.createElement('pre');
   const labels = { stdin: '標準入力', tests: 'テスト', watch: 'ウォッチ', terminal: '画面設定',
     assets: '素材', gameState: 'セーブ', publication: '配布設定' };
   const different = (a, b) => JSON.stringify(a) !== JSON.stringify(b);
   const other = Object.keys(labels).filter(k => different(base[k], target[k])).map(k => labels[k]);
   const settings = project => project.files.map(({ source, ...rest }) => rest);
   if (different(settings(base), settings(target))) other.push('ファイル構成・停止設定');
-  preview.textContent = (other.length ? 'その他の変更：' + other.join('、') + '\n' : '') +
-    (changes.map(({ path, start, removed, added }, i) => [
-      '#' + (i + 1) + ' ' + path + ' L' + (start + 1),
-      ...removed.map(line => '- ' + line), ...added.map(line => '+ ' + line)
-    ].join('\n')).join('\n\n') || 'ソースの差分なし');
-  container.replaceChildren(preview);
+  renderDiff(container, changes, other.length ? 'その他の変更：' + other.join('、') : '');
   if (!changes.length) return;
   const button = document.createElement('button');
   button.textContent = '選択部分を復元';

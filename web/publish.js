@@ -1,3 +1,4 @@
+import { pin } from './github.js';
 import { presentation, setupPublication } from './publication.js';
 import { encode as qrMatrix } from './uqr.js';
 import { validateProject, limit, maxFiles } from './runtime.js';
@@ -82,7 +83,7 @@ function boot(resources) {
 async function standalone(payload, design) {
   const assets = await (await asset('files.json')).json();
   const resources = {};
-  await Promise.all(assets.filter(name => !name.startsWith('legacy.') && !/\.(svg|webmanifest)$/.test(name)).map(async name => {
+  await Promise.all(assets.filter(name => !name.startsWith('legacy.') && !/\.(svg|webmanifest|py)$/.test(name)).map(async name => {
     resources[name] = encode(new Uint8Array(await (await asset(name)).arrayBuffer()));
   }));
   // Only base64 passes through the HTML parser, never raw user code.
@@ -107,14 +108,17 @@ export async function githubProject(value) {
     }
     const raw = new URL('https://raw.githubusercontent.com');
     raw.pathname = [owner, repo, ref, ...parts].join('/');
-    return { raw, path: index ? decodeURIComponent(parts.join('/')) : 'main.rb', source: '' };
+    const original = decodeURIComponent(parts.join('/'));
+    return { raw, repo: owner + '/' + repo, branch: ref, original, path: index ? original : 'main.rb', source: '' };
   });
   files.push(files.shift());
   const reason = validateProject(files, '');
   if (reason) throw new Error(reason);
+  const sha = await pin(files);
   let size = 0;
   const signal = AbortSignal.timeout(30000);
   for (const file of files) {
+    if (sha) file.raw.pathname = file.repo + '/' + sha + '/' + file.original.split('/').map(encodeURIComponent).join('/');
     const response = await fetch(file.raw, { credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal });
     if (!response.ok) throw new Error('GitHub から読み込めません。公開設定と URL を確認してください。' + file.path);
     const reader = response.body.getReader();
@@ -129,7 +133,9 @@ export async function githubProject(value) {
       file.source += decoder.decode();
     } finally { reader.cancel(); }
   }
-  return { files };
+  const { repo, branch, original: entry } = files.at(-1);
+  const baseline = files.map(({ path, source }) => ({ path, source: source.replace(/\r\n?/g, '\n') }));
+  return { files, github: sha && { repo, branch, entry, sha, files: baseline } };
 }
 
 export function setupPublish(editor, download) {

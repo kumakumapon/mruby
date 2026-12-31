@@ -1,3 +1,4 @@
+import { githubOrigin, setupGitHub } from './github.js';
 import { publication } from './publication.js';
 import { comparison } from './revisions.js';
 import { incoming, setupPublish, githubProject } from './publish.js';
@@ -13,7 +14,7 @@ const version = 1;
 const key = 'mruby-playground:workspaces';
 const byId = id => document.getElementById(id);
 
-function projectData({ files, active = 'main.rb', stdin = '', terminal, tests = '', watch = '', assets, gameState, publication: settings }) {
+function projectData({ files, active = 'main.rb', stdin = '', terminal, tests = '', watch = '', assets, gameState, github, publication: settings }) {
   if (Array.isArray(files)) {
     files = files.map(file => typeof file?.source === 'string'
       ? { ...file, source: file.source.replace(/\r\n?/g, '\n') } : file);
@@ -24,7 +25,7 @@ function projectData({ files, active = 'main.rb', stdin = '', terminal, tests = 
   if (!files.some(file => file.path === active)) throw new Error('選択中のファイルが見つかりません。');
   assets = validateAssets(assets);
   return {
-    assets, publication: publication(settings, assets), gameState: validateGameState(gameState),
+    assets, github: githubOrigin(github), publication: publication(settings, assets), gameState: validateGameState(gameState),
     active, tests, watch: typeof watch === 'string' ? watch.slice(0, 2048) : '', terminal: terminalSettings(terminal), stdin: stdin.replace(/\r\n?/g, '\n'),
     files: files.map(({ path, source, breakpoints = [], conditions = {} }) => ({
       path, source, conditions: { ...conditions }, breakpoints: [...new Set(breakpoints)]
@@ -52,7 +53,7 @@ async function readProject(items) {
   if (items.length === 1 && /\.json$/i.test(items[0].name)) {
     // Allow space for escaped control characters and breakpoint lists.
     if (items[0].size > 3 * 1024 * 1024) throw new Error('JSON の上限は 3 MiB です。');
-    return projectData(parse(await readText(items[0])));
+    return projectData({ ...parse(await readText(items[0])), github: undefined });
   }
   if (items.length === 1 && /\.zip$/i.test(items[0].name)) {
     const { files, assets } = await readProjectZip(items[0]);
@@ -168,7 +169,7 @@ export function setupProjects(editor) {
     document.body.classList.toggle('player', player);
     byId('guest').hidden = Boolean(byId('embedded'));
     adopt.hidden = player || !!shared.error;
-    byId('manage-projects').hidden = byId('erase-save').hidden = true;
+    byId('github-review').hidden = byId('manage-projects').hidden = byId('erase-save').hidden = true;
     if (player) note.textContent = '実行専用 · 内容を確認してから実行してください。';
     if (player && shared.project) {
       const { enabled, graphics } = shared.project.terminal;
@@ -200,7 +201,7 @@ export function setupProjects(editor) {
       }
       window.history.replaceState(null, '', location.pathname);
       byId('guest').hidden = true;
-      byId('manage-projects').hidden = byId('erase-save').hidden = false;
+      byId('github-review').hidden = byId('manage-projects').hidden = byId('erase-save').hidden = false;
     };
   }
 
@@ -241,7 +242,10 @@ export function setupProjects(editor) {
     }
   };
 
-  if (!byId('embedded')) setupPublish(editor, download);
+  if (!byId('embedded')) {
+    setupPublish(editor, download);
+    setupGitHub(editor, download);
+  }
   byId('create-template').onclick = () => {
     const kind = byId('template').value;
     const files = {
@@ -293,6 +297,7 @@ export function setupProjects(editor) {
       if (zip) {
         download('mruby-source.zip', rubyZip(data.files, data.assets));
       } else {
+        delete data.github; // Import history stays on this device.
         const json = JSON.stringify({ format, version, ...data });
         download('mruby-project.json', new Blob([json], { type: 'application/json' }));
       }
