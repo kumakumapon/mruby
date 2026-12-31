@@ -26,7 +26,7 @@ class Review(unittest.TestCase):
             self.writes.append((path, data))
             return {"sha": "b" * 40, "html_url": "https://github.com/user/project/pull/1"}
         if "/matching-refs/" in path:
-            return [{"ref": "refs/heads/existing"}]
+            return [{"ref": "refs/heads/" + name} for name in ["existing", "topic/one", "feature2"]]
         if path.endswith("heads/main"):
             return {"object": {"sha": self.sha}}
         if path.endswith("heads/feature"):
@@ -34,8 +34,9 @@ class Review(unittest.TestCase):
         if "/git/commits/" in path:
             return {"tree": {"sha": "tree"}}
         if "/git/trees/" in path:
-            return {"tree": [dict(path=p, mode="100755", sha="blob")
-                             for p in ["app.rb", "lib/a.rb", "untouched.rb"]]}
+            return {"tree": [dict(path=p, mode="100755", sha="blob", type="blob")
+                             for p in ["app.rb", "lib/a.rb", "untouched.rb", "lib/file"]] +
+                    [dict(path="lib", type="tree"), dict(path="vendor", type="commit")]}
         self.assertTrue(path.endswith("/blobs/blob"))
         return {"content": "YQ=="}
 
@@ -62,6 +63,23 @@ class Review(unittest.TestCase):
         self.assertFalse(self.writes)
         self.submit("commit", "")
         self.assertEqual(len(self.writes), 3)
+
+    def test_branch_conflicts(self):
+        for name in ["topic", "AB12" * 10]:
+            self.plan["name"] = name
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.submit()
+        self.assertFalse(self.writes)
+
+    def test_nested_addition(self):
+        for path in ["lib/file/sub/new.rb", "vendor/new.rb"]:
+            self.plan["files"] = [dict(path=path, before=None, after="c")]
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "ディレクトリ"):
+                self.submit()
+        self.assertFalse(self.writes)
+        self.plan["files"] = [dict(path="lib/sub/new.rb", before=None, after="c")]
+        self.submit("commit", "pr")
+        self.assertEqual(self.writes[0][1]["tree"][0]["path"], "lib/sub/new.rb")
 
     def test_reject(self):
         for key, value in (("sha", "c" * 40), ("name", "main"), ("name", "existing"), ("name", "../wrong"),
