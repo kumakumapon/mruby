@@ -11,7 +11,8 @@ const maxLink = 16000;
 const base = document.getElementById('embedded') ? null : new URL('.', import.meta.url);
 
 // Allow-list the portable fields in both directions, including on untrusted links.
-function portable({ files, terminal, assets }) {
+function portable({ files, terminal, assets, github }) {
+  if (github?.private) throw new Error('非公開の作業は共有・配布できません。');
   if (!Array.isArray(files)) throw new Error('ファイルがありません。');
   const sources = files.map(({ path, source }) => ({ path, source }));
   const reason = validateProject(sources, '');
@@ -109,12 +110,20 @@ export async function githubProject(value) {
     const raw = new URL('https://raw.githubusercontent.com');
     raw.pathname = [owner, repo, ref, ...parts].join('/');
     const original = decodeURIComponent(parts.join('/'));
-    return { raw, repo: owner + '/' + repo, branch: ref, original, path: index ? original : 'main.rb', source: '' };
+    return { raw, repo: owner + '/' + repo, branch: decodeURIComponent(ref), original, path: index ? original : 'main.rb', source: '' };
   });
   files.push(files.shift());
+  const pinned = await pin(files);
+  const sha = pinned?.sha;
+  if (pinned) {
+    for (const file of files) {
+      file.original = (file.branch + '/' + file.original).slice(pinned.branch.length + 1);
+      file.branch = pinned.branch;
+      if (file !== files.at(-1)) file.path = file.original;
+    }
+  }
   const reason = validateProject(files, '');
   if (reason) throw new Error(reason);
-  const sha = await pin(files);
   let size = 0;
   const signal = AbortSignal.timeout(30000);
   for (const file of files) {

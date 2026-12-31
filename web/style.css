@@ -320,8 +320,10 @@ a:hover { color: white; }
 }
 #project-dialog summary { cursor: pointer; }
 #project-dialog button, #import-files::file-selector-button { padding: .48rem .72rem; font-size: .82rem; }
-#import-files { max-width: 100%; }
-#import-files::file-selector-button {
+#import-files, #github-private-file { max-width: 100%; }
+#github-private code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; padding: .6rem; background: #10141d; }
+#project-dialog #private-note { color: #ffd58d; }
+#import-files::file-selector-button, #github-private-file::file-selector-button {
   background: #293544;
   color: #b7d9ff;
   border: 1px solid #445366;

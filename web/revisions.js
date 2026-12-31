@@ -124,6 +124,10 @@ export function comparison(container, base, target, restore) {
   if (different(settings(base), settings(target))) other.push('ファイル構成・停止設定');
   renderDiff(container, changes, other.length ? 'その他の変更：' + other.join('、') : '');
   if (!changes.length) return;
+  if (target.github?.private && (!base.github?.private || base.github.repoId !== target.github.repoId)) {
+    container.append('非公開の変更を別のリポジトリや作業領域に部分復元できません。');
+    return;
+  }
   const button = document.createElement('button');
   button.textContent = '選択部分を復元';
   button.disabled = true;

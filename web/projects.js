@@ -1,4 +1,4 @@
-import { githubOrigin, setupGitHub } from './github.js';
+import { githubOrigin, privateProject, setupGitHub } from './github.js';
 import { publication } from './publication.js';
 import { comparison } from './revisions.js';
 import { incoming, setupPublish, githubProject } from './publish.js';
@@ -24,8 +24,10 @@ function projectData({ files, active = 'main.rb', stdin = '', terminal, tests = 
   if (error) throw new Error(error);
   if (!files.some(file => file.path === active)) throw new Error('選択中のファイルが見つかりません。');
   assets = validateAssets(assets);
+  const origin = githubOrigin(github);
+  if (github?.private && !origin) throw new Error('非公開の読込情報が不正です。');
   return {
-    assets, github: githubOrigin(github), publication: publication(settings, assets), gameState: validateGameState(gameState),
+    assets, github: origin, publication: publication(settings, assets), gameState: validateGameState(gameState),
     active, tests, watch: typeof watch === 'string' ? watch.slice(0, 2048) : '', terminal: terminalSettings(terminal), stdin: stdin.replace(/\r\n?/g, '\n'),
     files: files.map(({ path, source, breakpoints = [], conditions = {} }) => ({
       path, source, conditions: { ...conditions }, breakpoints: [...new Set(breakpoints)]
@@ -274,6 +276,10 @@ export function setupProjects(editor) {
   byId('project-menu').onclick = () => {
     save();
     error.textContent = '';
+    const restricted = Boolean(editor.current().github?.private);
+    byId('publish').disabled = restricted;
+    byId('private-note').hidden = !restricted;
+    byId('github-private').hidden = guest || Boolean(byId('embedded'));
     byId('close-project').hidden = byId('projects').selectedIndex === 0;
     const list = byId('ruby-files');
     list.replaceChildren();
@@ -308,14 +314,19 @@ export function setupProjects(editor) {
   }
   byId('export-project').onclick = () => exportProject(false);
   byId('export-zip').onclick = () => exportProject(true);
-  picker.onchange = async () => {
-    const items = Array.from(picker.files);
+  const privatePicker = byId('github-private-file');
+  for (const input of [picker, privatePicker]) input.onchange = async () => {
+    const items = Array.from(input.files);
     if (!items.length) return;
-    picker.value = '';
-    picker.disabled = true;
+    input.value = '';
+    input.disabled = true;
     error.textContent = '';
     try {
-      const data = await readProject(items);
+      let data;
+      if (input === privatePicker) {
+        if (guest || items.length !== 1 || items[0].size > 1024 * 1024) throw new Error('非公開用 JSON を 1 件選んでください（1 MiB 以内）。');
+        data = projectData(privateProject(JSON.parse(await readText(items[0]))));
+      } else data = await readProject(items);
       if (dialog.open) {
         dialog.close();
         editor.importProject(data);
@@ -323,7 +334,7 @@ export function setupProjects(editor) {
     } catch (e) {
       error.textContent = e instanceof SyntaxError ? 'JSON が壊れています。' : e.message;
     } finally {
-      picker.disabled = false;
+      input.disabled = false;
     }
   };
   const manager = byId('workspace-dialog');

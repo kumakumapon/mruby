@@ -604,6 +604,7 @@ end</pre>
     <button id="publish">共有・配布</button>
     <button id="manage-projects" type="button">作業領域の管理・履歴</button>
     <button id="github-review">GitHub コミット・PR 作成支援</button>
+    <p id="private-note" hidden>非公開の作業です。共有・配布は無効です。書き出したファイルにはソースが含まれます。</p>
     <h3>テンプレートから開始</h3>
     <div class="save-actions">
       <select id="template" aria-label="テンプレート"><option value="blank">空のプロジェクト</option><option value="library">ライブラリと呼び出し元</option><option value="console">繰り返しと出力</option></select>
@@ -616,7 +617,16 @@ end</pre>
       <textarea id="github-url" rows="3" aria-label="公開 GitHub の Ruby ファイル URL" placeholder="https://github.com/…/blob/main/app.rb"></textarea>
       <button id="github-load">GitHub から読込</button>
     </div>
-    <p>公開 .rb の URL を 1 行に 1 件。先頭を main.rb、残りはリポジトリ内のパスで順に読み込みます。</p>
+    <p>公開 .rb の URL を 1 行に 1 件。先頭を main.rb、残りはリポジトリ内のパスで順に読み込みます。feature/ui などのブランチにも対応します。</p>
+    <details id="github-private">
+      <summary>非公開 GitHub から読込</summary>
+      <p>手元の GitHub CLI で認証します。ブラウザーにトークンや非公開 URL を入力しないでください。</p>
+      <button id="github-tool" type="button">github_commit.py を保存</button>
+      <p>ツールの内容を確認し、空のフォルダーに置きます。初回は gh auth login を実行し、次の例のリポジトリ・ブランチ・ファイル名を置き換えてください。</p>
+      <code>python3 -I github_commit.py import OWNER/REPO feature/ui app.rb lib/util.rb</code>
+      <p>生成した github-private.json を選択します。ソースはこのブラウザーの自動保存と履歴に残ります。共有端末では使用せず、JSON や送信用 ZIP は公開しないでください。</p>
+      <input id="github-private-file" type="file" accept=".json" aria-label="非公開 GitHub の JSON">
+    </details>
     <h3>エクスポート</h3>
     <p>JSON は全ファイルと順序、標準入力、ブレークポイントを保存します。JSON は素材とゲームのセーブデータも含みます。ZIP にはソースと素材を保存します。</p>
     <div class="save-actions">
@@ -677,7 +687,7 @@ end</pre>
     <fieldset id="github-fields">
       <legend>変更内容</legend>
       <div id="github-changes"></div>
-      <label>新規ブランチ<input id="github-branch" maxlength="100"></label>
+      <label>新規ブランチ（例 feature/ui）<input id="github-branch" maxlength="100"></label>
       <label>コミット文<input id="github-message" maxlength="240"></label>
       <label>PR タイトル<input id="github-title" maxlength="240"></label>
       <label>PR 本文<textarea id="github-body" rows="3" maxlength="8000"></textarea></label>
