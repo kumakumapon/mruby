@@ -21,7 +21,19 @@ from playwright.sync_api import expect, sync_playwright
 SITE = Path(__file__).resolve().parents[2] / "build/web/site"
 
 
+class SiteServer(ThreadingHTTPServer):
+    # Module imports and both comparison VMs can open connections together.
+    request_queue_size = 64
+
+
 class SiteHandler(SimpleHTTPRequestHandler):
+    def send_head(self):
+        # The simulated releases can have identical lengths and timestamps
+        # within HTTP's one-second resolution. Never issue a stale 304.
+        if urlsplit(self.path).path.endswith(("/", "/index.html", "/offline.js", "/version.json")):
+            del self.headers["If-Modified-Since"]
+        return super().send_head()
+
     def do_GET(self):
         # check_offline takes down the origin by moving its document root.
         # Close the connection without sending an HTTP response, even to a
@@ -53,7 +65,7 @@ def serve(site=SITE):
     def handler(*args):
         return SiteHandler(*args, directory=str(site))
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+    with SiteServer(("127.0.0.1", 0), handler) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         try:
             yield f"http://127.0.0.1:{server.server_port}/mruby/"
@@ -1845,6 +1857,37 @@ def check_publish(browser, url):
     print("PASS share, player, isolated draft, HTML and Pages ZIP")
 
 
+def wait_for_release(page, version, previous=None):
+    # Activation, the cache commit and the takeover of this document are
+    # distinct events. Verify all three, including the cached entry content.
+    page.wait_for_function("""async ([version, previous]) => {
+        const registration = await navigator.serviceWorker.getRegistration();
+        const active = registration?.active;
+        if (!active || active === previous || active.state !== 'activated' ||
+            active !== navigator.serviceWorker.controller || registration.installing || registration.waiting)
+            return false;
+        const scope = registration.scope;
+        const prefix = 'mruby:' + scope + ':';
+        const name = prefix + version;
+        const meta = await caches.match(scope, {cacheName: prefix + 'meta'});
+        if (!meta || await meta.text() !== name) return false;
+        const root = 'assets/' + version + '/';
+        const entry = await caches.match(scope + root + 'entry.html', {cacheName: name});
+        return entry && (await entry.text()).includes('./' + root + 'app.js');
+    }""", arg=[version, previous])
+
+
+def compare_both(page, verdict):
+    expect(page.locator("#versions")).to_have_value("both")
+    page.locator("#run-compare").click()
+    # Wait for both jobs, including failures, and expose their actual output
+    # if loading either VM failed instead of timing out on the verdict alone.
+    expect(page.locator("#run-compare")).to_be_enabled(timeout=15000)
+    results = page.locator("#current-result, #legacy-result").all_text_contents()
+    assert len(results) == 2 and all(text.startswith("完了\n") for text in results), results
+    expect(page.locator("#compare-status")).to_contain_text(verdict)
+
+
 def check_offline(browser, url, root=None):
     context = browser.new_context()
     page = context.new_page()
@@ -1855,14 +1898,17 @@ def check_offline(browser, url, root=None):
             root.rename(held)
         elif browser.browser_type.name != "webkit":
             context.set_offline(True)
-        page.reload()
+        response = page.reload()
+        if root and browser.browser_type.name == "chromium":
+            assert response.ok and response.from_service_worker, response
 
     page.goto(url)
     page.locator("#project-menu").click()
     page.locator("#publish").click()
     page.locator("#offline").click()
     expect(page.locator("#offline-status")).to_contain_text("利用できます", timeout=30000)
-    page.wait_for_function("!!navigator.serviceWorker.controller")
+    version = page.locator("#app").get_attribute("src").split("/")[-2]
+    wait_for_release(page, version)
     reload_offline()
     source = page.locator("#source")
     result = "456"
@@ -1872,7 +1918,7 @@ def check_offline(browser, url, root=None):
     expect(page.locator("#save-status")).to_contain_text("保存済み")
     if root:
         previous = page.evaluate_handle("navigator.serviceWorker.controller")
-        version = json.loads((held / "version.json").read_text())["version"]
+        assert version == json.loads((held / "version.json").read_text())["version"]
         # Publish the replacement atomically, without the previous assets. The
         # open tab must still load its own worker and VM from the older cache.
         new = "111111111111-1111111111111111"
@@ -1884,19 +1930,14 @@ def check_offline(browser, url, root=None):
         # A server outage leaves navigator.onLine unchanged.
         page.evaluate("window.dispatchEvent(new Event('online'))")
         expect(page.locator("#update-notice")).to_be_visible()
-        # The worker writes its cache marker before it claims open tabs.
-        page.wait_for_function("""async ([id, previous]) => {
-          const controller = navigator.serviceWorker.controller;
-          if (!controller || controller === previous || controller.state !== 'activated') return false;
-          const prefix = 'mruby:' + location.href + ':';
-          const meta = await (await caches.open(prefix + 'meta')).match(location.href);
-          return meta && await meta.text() === prefix + id;
-        }""", arg=[new, previous])
+        wait_for_release(page, new, previous)
         click(page, "run", "done")
         expect(page.locator("#console")).to_have_text(result)
         # Include a new edit made after the update was offered.
         result = "789"
         source.fill("puts " + result)
+        expect(page.locator("#live-check")).to_be_visible(timeout=15000)
+        expect(page.locator("#live-check")).to_have_text("構文 OK")
         expect(page.locator("#save-status")).to_contain_text("保存済み")
     elif browser.browser_type.name != "webkit":
         context.set_offline(False)
@@ -1911,6 +1952,10 @@ def check_offline(browser, url, root=None):
         expect(page.locator("#app")).to_have_attribute("src", "./assets/" + new + "/app.js")
     expect(source).to_have_value("puts " + result)
 
+    if root:
+        # The new document must be controlled before the server disappears.
+        wait_for_release(page, new)
+        expect(page.locator("#offline-status")).to_contain_text("利用できます")
     # Run both comparison workers after the handover. This keeps Chromium's
     # update navigation separate and verifies the new cache without the server.
     reload_offline()
@@ -1924,9 +1969,9 @@ def check_offline(browser, url, root=None):
     expect(page.locator(".legacy-result")).to_contain_text('"unknown"', timeout=15000)
     expect(source).to_have_value("puts " + result)
     page.locator('[data-tool="compare"]').click()
-    page.locator("#run-compare").click()
-    expect(page.locator("#legacy-result")).to_contain_text(result, timeout=15000)
-    expect(page.locator("#compare-status")).to_contain_text("同じ")
+    compare_both(page, "同じ")
+    for name in ("current", "legacy"):
+        expect(page.locator("#" + name + "-result")).to_contain_text(result)
     page.locator('[data-tool="course"]').click()
     page.locator("#course-source").fill(page.locator("#course-solution").text_content())
     page.locator("#course-grade").click()
@@ -2341,10 +2386,9 @@ test("例外") { assert_raises(RuntimeError) { raise "sample" } }'''
     expect(loc("inspect-output")).to_contain_text("RETURN")
     expect(loc("inspect-output")).to_contain_text("IREP · 深さ 1")
     tab("compare")
-    loc("run-compare").click()
+    compare_both(page, "違い")
     expect(loc("current-result")).to_contain_text("4.1.0\n同じ入力", timeout=15000)
     expect(loc("legacy-result")).to_contain_text("4.0.0\n同じ入力", timeout=15000)
-    expect(loc("compare-status")).to_contain_text("違い")
     loc("versions").select_option("legacy")
     loc("run-compare").click()
     expect(loc("legacy-result")).to_contain_text("4.0.0")
@@ -2667,10 +2711,12 @@ def check_context(browser, url):
     expect(loc("#api-list article > code")).to_have_text("String#scan(regexp)")
     page.keyboard.press("Escape")
     source.fill('puts "same"\nwarn "err"\nMRUBY_VERSION == "4.1.0" ? 42 : "42"')
+    # Let the syntax Worker finish loading run.wasm before starting both VMs.
+    expect(loc("#live-check")).to_be_visible(timeout=15000)
+    expect(loc("#live-check")).to_have_text("構文 OK")
     loc("#learn").click()
     loc('[data-tool="compare"]').click()
-    loc("#run-compare").click()
-    expect(loc("#compare-status")).to_contain_text("違い", timeout=15000)
+    compare_both(page, "違い")
     expect(loc("#compare-detail .different").first).to_contain_text("最終値の型")
     expect(loc("#compare-detail")).to_contain_text("Integer")
     expect(loc("#compare-detail")).to_contain_text("String")

@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
+import { checkSnapshot, observation, saveSnapshot } from './api-drift.mjs';
 import { classifyGaps } from './api-coverage.mjs';
 import { alternatives } from './legacy-examples.mjs';
 
@@ -81,7 +82,8 @@ async function consoleVM(kind) {
 }
 const consoles = await Promise.all(kinds.map(consoleVM));
 const versions = consoles.map(run => run('puts MRUBY_VERSION').output.trim());
-assert.deepEqual(versions, ['4.1.0', '4.0.0']);
+const update = process.argv.includes('--update-baseline');
+const snapshot = { api: [...direct[0]].sort(), samples: Object.create(null) };
 
 // Query the exception class in a fresh VM instead of parsing a backtrace
 // (which can include changing object addresses and paths).
@@ -98,12 +100,12 @@ function raisedClass(run, source, id) {
 const resultTypes = {};
 const legacy = {};
 const behavior = {};
-function observe(id, source) {
+function observe(id, source, kind) {
   let reason;
-  const pair = consoles.map(run => {
+  const pair = consoles.map((run, index) => {
     const first = run(source).observed;
     const second = run(source).observed;
-    assert(first.state, 'No comparison result: ' + id);
+    if (index === 0) snapshot.samples[id + ' ' + kind] = { source, result: observation(first, second) };
     if (verdict([first, second]) !== '一致' || /:0x[0-9a-f]+/i.test(first.value || first.message)) {
       reason = '変動・識別番号・取得不可のため値や詳細の一致は未検証';
     }
@@ -113,10 +115,19 @@ function observe(id, source) {
   const differentOutcome = pair[0].state !== pair[1].state || pair[0].exception !== pair[1].exception;
   return { pair, reason, verdict: reason && !differentOutcome ? '未検証' : verdict(pair) };
 }
-const checked = new Map(examples.map(entry => {
-  const normal = observe(entry.id, entry.source);
-  const invalid = entry.errorSource ? observe(entry.id, entry.errorSource) : undefined;
+// Collect all changes before the first transcript or exception assertion.
+for (const entry of examples) {
+  const normal = observe(entry.id, entry.source, 'normal');
+  const invalid = entry.errorSource ? observe(entry.id, entry.errorSource, 'invalid') : undefined;
   behavior[entry.id] = { normal, invalid };
+}
+checkSnapshot(snapshot, update);
+assert.deepEqual(versions, ['4.1.0', '4.0.0']);
+const checked = new Map(examples.map(entry => {
+  const { normal, invalid } = behavior[entry.id];
+  for (const sample of [normal, invalid].filter(Boolean)) {
+    assert(sample.pair.every(item => item.state), 'No comparison result: ' + entry.id);
+  }
   assert(normal.pair[0].type, entry.id);
   if (invalid) assert.equal(invalid.pair[0].exception, entry.errorType, entry.id);
   const results = normal.pair.map(item => item.state === '成功');
@@ -167,3 +178,4 @@ const table = { behavior, versions, rows, gems, resultTypes, gaps, legacy };
 writeFileSync(linked + '/api-table.js', 'export const table = ' + JSON.stringify(table) + ';\n');
 console.log('API index', rows.length, 'entries,', checked.size, 'examples per console,',
   errors, 'exception cases,', alternatives.size, 'verified 4.0.0 alternatives');
+if (update) saveSnapshot(snapshot);
