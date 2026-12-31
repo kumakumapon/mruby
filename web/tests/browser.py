@@ -460,7 +460,7 @@ def check_editing(browser, url):
     first = page.locator("#revisions > div").first
     first.locator("summary").click()
     expect(first.locator("pre")).to_contain_text("revision one")
-    first.locator("button").click()
+    first.get_by_text("全体を復元").click()
     expect(projects).to_have_value("4")
     expect(source).to_have_value('puts "revision one"')
     projects.select_option("3")
@@ -1604,6 +1604,115 @@ def check_timeout(vm, debug):
     if debug:
         vm.resume("continue")
         assert vm.output == "42\n"
+
+
+def check_revisions(browser, url):
+    page = browser.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url)
+    loc = page.locator
+    menu = loc("#project-menu")
+    source = loc("#source")
+
+    def manage():
+        menu.click()
+        loc("#manage-projects").click()
+
+    menu.click()
+    loc("#template").select_option("library")
+    loc("#create-template").click()
+    expect(source).to_have_value('puts greet("mruby")\n')
+    source.fill("old\nkeep\nbefore")
+    manage()
+    expect(loc("#revisions")).to_contain_text("自動バックアップ")
+    loc("#snapshot-name").fill("release-1")
+    loc("#save-snapshot").click()
+    expect(loc("#revisions")).to_contain_text("release-1")
+    page.keyboard.press("Escape")
+    source.fill("new\nkeep\nafter")
+    expect(loc("#save-status")).to_contain_text("保存済み")
+    page.reload()
+    manage()
+    row = loc("#revisions > div").filter(has_text="release-1").first
+    row.locator("summary").first.click()
+    expect(row.locator("pre")).to_contain_text("- new")
+    expect(row.locator("pre")).to_contain_text("+ old")
+    row.locator("select").select_option(index=1)
+    expect(row.locator("pre")).to_contain_text("差分なし")
+    row.locator("select").select_option(index=0)
+    row.locator("input").first.check()
+    row.get_by_text("選択部分を復元").click()
+    expect(source).to_have_value("old\nkeep\nafter")
+    loc("#projects").select_option("1")
+    expect(source).to_have_value("new\nkeep\nafter")
+
+    menu.click()
+    # Numeric rolling revisions must never evict named or spaced records.
+    assert page.evaluate("""async () => {
+        const { historyStore } = await import(new URL('history.js', document.getElementById('app').src).href);
+        const history = historyStore();
+        const projects = Array.from({length: 25}, (_, i) => ({
+            label: 'test-' + i, files: [{path:'main.rb', source:'puts ' + i}]
+        }));
+        await history.archive(projects, []);
+        for (const p of projects.slice(0, 11)) await history.backup(p);
+        await history.backup(projects[10]);
+        const rows = await history.list();
+        return [rows.filter(r => !r.kind).length, rows.filter(r => r.name === 'release-1').length,
+                rows.filter(r => r.kind === 'backup').length,
+                rows.filter(r => r.kind === 'backup' && r.project.label === 'test-10').length];
+    }""") == [20, 1, 10, 1]
+    root = "https://github.com/a/r/blob/main/"
+    raw = "https://raw.githubusercontent.com/a/r/main/"
+    page.route(raw + "lib/a.rb", lambda r: r.fulfill(body="A = 42"))
+    page.route(raw + "app.rb", lambda r: r.fulfill(body="puts A"))
+    page.route(raw + "missing.rb", lambda r: r.fulfill(status=404))
+    loc("#github-url").fill(root + "app.rb\n" + root + "missing.rb")
+    loc("#github-load").click()
+    expect(loc("#project-error")).to_contain_text("GitHub")
+    expect(source).to_have_value("new\nkeep\nafter")
+    loc("#github-url").fill(root + "app.rb\n" + root + "lib/a.rb")
+    loc("#github-load").click()
+    expect(source).to_have_value("puts A")
+    menu.click()
+    expect(loc("#ruby-files button")).to_have_text(["lib/a.rb", "main.rb"])
+    png = page.evaluate("document.createElement('canvas').toDataURL().split(',')[1]")
+    data = {"format": "mruby-playground", "version": 1, "files": [{"path": "main.rb", "source": "puts 42"}],
+            "assets": [{"name": "cover.png", "data": png}], "stdin": "not-public"}
+    loc("#import-files").set_input_files({"name": "demo.json", "mimeType": "application/json",
+                                          "buffer": json.dumps(data).encode()})
+    expect(source).to_have_value("puts 42")
+    menu.click()
+    loc("#publish").click()
+    loc("#publication summary").click()
+    loc("#work-title").fill("My <test>")
+    loc("#work-description").fill("</p><script>bad()</script>")
+    for field in ("thumbnail", "icon", "splash"):
+        loc("#work-" + field).select_option("cover.png")
+    expect(loc("#cover-preview")).to_be_visible()
+    expect(loc("#save-status")).to_contain_text("保存済み")
+    page.reload()
+    menu.click()
+    loc("#publish").click()
+    with page.expect_download(timeout=30000) as download:
+        loc("#make-pages").click()
+    with ZipFile(download.value.path()) as archive, TemporaryDirectory() as tmp:
+        about = archive.read("about.html").decode()
+        assert "not-public" not in about and "<script>" not in about and png in about
+        archive.extractall(tmp)
+        with serve(Path(tmp)) as published:
+            page.goto(published + "about.html")
+            expect(page.locator("h1")).to_have_text("My <test>")
+            loc("a").click()
+            expect(loc("#launch-screen")).to_be_visible()
+            assert loc('link[rel="icon"]').get_attribute("href").endswith(png)
+            loc("#launch-screen button").click()
+            expect(loc("#run")).to_be_enabled(timeout=10000)
+            expect(loc("#stdin")).to_have_value("")
+    assert not errors, errors
+    page.close()
+    print("PASS snapshots, comparison, partial restore, GitHub batch and publication")
 
 
 def check_publish(browser, url):
@@ -2888,6 +2997,7 @@ def main():
         check_context(browser, url)
         check_library(browser, url)
         check_lessons(browser, url)
+        check_revisions(browser, url)
         check_publish(browser, url)
         if args.browser in ("chromium", "webkit"):
             check_touch(browser, url)

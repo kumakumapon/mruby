@@ -1,3 +1,5 @@
+import { publication } from './publication.js';
+import { comparison } from './revisions.js';
 import { incoming, setupPublish, githubProject } from './publish.js';
 import { terminalSettings } from './terminal.js';
 import { readProjectZip, rubyZip } from './zip.js';
@@ -11,7 +13,7 @@ const version = 1;
 const key = 'mruby-playground:workspaces';
 const byId = id => document.getElementById(id);
 
-function projectData({ files, active = 'main.rb', stdin = '', terminal, tests = '', watch = '', assets, gameState }) {
+function projectData({ files, active = 'main.rb', stdin = '', terminal, tests = '', watch = '', assets, gameState, publication: settings }) {
   if (Array.isArray(files)) {
     files = files.map(file => typeof file?.source === 'string'
       ? { ...file, source: file.source.replace(/\r\n?/g, '\n') } : file);
@@ -20,8 +22,9 @@ function projectData({ files, active = 'main.rb', stdin = '', terminal, tests = 
   const error = validateProject(files, stdin);
   if (error) throw new Error(error);
   if (!files.some(file => file.path === active)) throw new Error('選択中のファイルが見つかりません。');
+  assets = validateAssets(assets);
   return {
-    assets: validateAssets(assets), gameState: validateGameState(gameState),
+    assets, publication: publication(settings, assets), gameState: validateGameState(gameState),
     active, tests, watch: typeof watch === 'string' ? watch.slice(0, 2048) : '', terminal: terminalSettings(terminal), stdin: stdin.replace(/\r\n?/g, '\n'),
     files: files.map(({ path, source, breakpoints = [], conditions = {} }) => ({
       path, source, conditions: { ...conditions }, breakpoints: [...new Set(breakpoints)]
@@ -126,6 +129,7 @@ export function setupProjects(editor) {
       const text = JSON.stringify({ format, version, ...state });
       if (text !== baseline || force) localStorage.setItem(key, text);
       if (text !== baseline && previous.length) history.archive(previous, state.projects).catch(historyError);
+      if (text !== baseline) history.backup(state.projects[state.selected]).catch(historyError);
       previous = state.projects;
       baseline = text;
       dirty = false;
@@ -238,6 +242,17 @@ export function setupProjects(editor) {
   };
 
   if (!byId('embedded')) setupPublish(editor, download);
+  byId('create-template').onclick = () => {
+    const kind = byId('template').value;
+    const files = {
+      blank: [{ path: 'main.rb', source: '' }],
+      library: [{ path: 'lib/greeting.rb', source: 'def greet(name)\n  "Hello, #{name}!"\nend\n' },
+        { path: 'main.rb', source: 'puts greet("mruby")\n' }],
+      console: [{ path: 'main.rb', source: '3.times do |i|\n  puts "Step #{i + 1}"\nend\n' }]
+    };
+    dialog.close();
+    editor.copy(projectData({ files: files[kind] }), byId('template').selectedOptions[0].textContent);
+  };
   byId('github-load').onclick = async event => {
     const button = event.currentTarget;
     button.disabled = true;
@@ -314,6 +329,30 @@ export function setupProjects(editor) {
     return button;
   }
 
+  function restore(data, suffix) {
+    try {
+      const validated = projectData(data);
+      manager.close();
+      editor.copy(validated, data.label + ' · ' + suffix);
+    } catch (e) { historyStatus.textContent = e.message; }
+  }
+
+  byId('save-snapshot').onclick = async event => {
+    const input = byId('snapshot-name');
+    if (!input.value.trim()) return input.focus();
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const project = editor.current();
+      projectData(project);
+      await history.snapshot(project, input.value.trim());
+      input.value = '';
+      showRevisions();
+    } catch {
+      historyStatus.textContent = '保存できません。入力内容・空き容量・スナップショットの上限（20 件）を確認してください。';
+    } finally { button.disabled = false; }
+  };
+
   let revisionRequest = 0;
   async function showRevisions() {
     const request = ++revisionRequest;
@@ -323,25 +362,43 @@ export function setupProjects(editor) {
       const rows = await history.list();
       if (request !== revisionRequest || !manager.open) return;
       historyStatus.textContent = rows.length ? '' : '履歴はまだありません。';
-      for (const { time, project } of rows.reverse()) {
+      rows.reverse().sort((a, b) => b.time - a.time);
+      const title = row => [row.name, row.project.label, new Date(row.time).toLocaleString('ja-JP')].filter(Boolean).join(' · ');
+      const current = editor.current();
+      for (const entry of rows) {
+        const { project } = entry;
         const row = document.createElement('div');
         const detail = document.createElement('details');
-        const title = document.createElement('summary');
-        title.textContent = new Date(time).toLocaleString('ja-JP') + ' · ' + project.label;
-        detail.append(title);
+        const summary = document.createElement('summary');
+        summary.textContent = title(entry);
+        detail.append(summary);
         detail.ontoggle = () => {
           if (!detail.open || detail.childElementCount > 1) return;
-          const preview = document.createElement('pre');
-          preview.textContent = project.files.map(f => f.path + '\n' + f.source).join('\n\n');
-          detail.append(preview);
+          const select = document.createElement('select');
+          select.setAttribute('aria-label', '比較元');
+          select.add(new Option('現在 · ' + current.label, ''));
+          rows.forEach((item, index) => {
+            if (entry !== item) select.add(new Option(title(item), index));
+          });
+          const diff = document.createElement('section');
+          select.onchange = () => comparison(diff, rows[select.value]?.project ?? current, project,
+            data => restore(data, '部分復元'));
+          detail.append('比較元（−）→ この世代（＋）', select, diff);
+          select.onchange();
+          const source = document.createElement('details');
+          const caption = document.createElement('summary');
+          caption.textContent = 'この世代の全ソース';
+          const code = document.createElement('code');
+          code.textContent = project.files.map(f => f.path + '\n' + f.source).join('\n\n');
+          source.append(caption, code);
+          detail.append(source, action('全体を復元', () => restore(project, '復元')));
+          if (entry.kind) detail.append(action('この記録を削除', async () => {
+            if (!confirm('「' + title(entry) + '」を削除しますか？')) return;
+            try { await history.remove(entry.key); showRevisions(); }
+            catch { historyError(); }
+          }));
         };
-        row.append(detail, action('復元', () => {
-          try {
-            const data = projectData(project);
-            manager.close();
-            editor.copy(data, project.label + ' · 復元');
-          } catch (e) { historyStatus.textContent = e.message; }
-        }));
+        row.append(detail);
         list.append(row);
       }
     } catch { historyError(); }
@@ -387,7 +444,7 @@ export function setupProjects(editor) {
     manage();
   };
   byId('clear-revisions').onclick = async () => {
-    if (!confirm('このブラウザーの自動保存の履歴をすべて消去しますか？')) return;
+    if (!confirm('このブラウザーの履歴・スナップショット・バックアップをすべて消去しますか？')) return;
     try {
       await history.clear();
       showRevisions();
