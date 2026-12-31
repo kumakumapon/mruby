@@ -2491,7 +2491,7 @@
     "Struct#values_at normal": {"source":"Struct.new(:x, :y).new(1, 2).values_at(1, 0)","result":{"state":"成功","type":"Array","value":"[2, 1]"}},
     "Struct.new invalid": {"source":"Struct.new(:x, :x)","result":{"state":"例外","exception":"ArgumentError","message":"#<ArgumentError: duplicate member: x>"}},
     "Struct.new normal": {"source":"Struct.new(:x, :y).new(3, 4).y","result":{"state":"成功","type":"Integer","value":"4"}},
-    "Symbol#<=> normal": {"source":":abc <=> :abd","result":{"state":"成功","type":"Integer","value":"-1"}},
+    "Symbol#<=> normal": {"source":":abc <=> :xyz","result":{"state":"成功","type":"Integer","value":"-1"}},
     "Symbol#== normal": {"source":":red == \"red\"","result":{"state":"成功","type":"FalseClass","value":"false"}},
     "Symbol#=~ normal": {"source":":abc =~ /b/","result":{"state":"成功","type":"Integer","value":"1"}},
     "Symbol#[] normal": {"source":":hello[1]","result":{"state":"成功","type":"String","value":"\"e\""}},

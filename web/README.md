@@ -553,7 +553,7 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory build/web/site
 
 ### 上流更新時の API 差分
 
-`web/build.sh` または `python3 web/package.py` を実行すると、現行 Wasm の公開定数・直接定義された公開メソッドを `web/api-baseline.json` と照合します。比較用 4.0.0 や作例に名前が残っていても、現行版から消えた直接定義を検出します。継承先への移動でも削除と表示されるため、実際に呼べるかは対応表でも確認してください。
+`web/build.sh` または `python3 web/package.py` を実行すると、現行 Wasm の公開定数・直接定義された公開メソッドを `web/api_baseline.json` と照合します。比較用 4.0.0 や作例に名前が残っていても、現行版から消えた直接定義を検出します。継承先への移動でも削除と表示されるため、実際に呼べるかは対応表でも確認してください。
 
 - 通常入力と異常入力の実行状態、最終値の型と表示、標準出力・標準エラー、例外クラス・詳細を比較します。無名クラスなどのアドレスは正規化し、2 回の実行で変動する欄は変動の有無だけを記録します。作例の追加・削除や入力の変更は挙動変更と別に表示します。未掲載の入力やメソッドの意味まで保証するものではありません。
 - 差分があると配布前にビルドを停止し、Actions の概要とログに結果を表示します。概要は先頭 32,000 文字までです。ローカルでは `build/web/api-diff.json` で一覧を確認できます。基準と差分は公開サイトには含めません。
@@ -561,7 +561,7 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory build/web/site
 
 ```sh
 node web/api-index.mjs --update-baseline
-git diff -- web/api-baseline.json
+git diff -- web/api_baseline.json
 python3 web/package.py
 ```
 

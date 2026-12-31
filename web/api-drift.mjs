@@ -2,7 +2,7 @@
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 
-const baseline = new URL('./api-baseline.json', import.meta.url);
+const baseline = new URL('./api_baseline.json', import.meta.url);
 const report = new URL('../build/web/api-diff.json', import.meta.url);
 
 // Anonymous classes and modules in exception details contain VM addresses.
