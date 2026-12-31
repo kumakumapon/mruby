@@ -3045,7 +3045,11 @@ def check_touch(browser, url):
     loc("#context-api").tap()
     expect(loc(".normal-case")).to_contain_text("NameError")
     loc('#learn-dialog button[aria-label="閉じる"]').tap()
+    # The dialog's asynchronous close handler releases the list and restores
+    # the caret. Wait for it before fill() selects and replaces the source.
+    expect(loc("#api-list")).to_be_empty()
     source.fill("puts 6 * 7")
+    expect(source).to_have_value("puts 6 * 7")
     loc("#learn").tap()
     loc("#api-reset").tap()
     expect(loc("#api-list article").first).to_be_visible()
