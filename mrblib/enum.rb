@@ -73,10 +73,10 @@ module Enumerable
   #
   # ISO 15.3.2.2.4
   def detect(ifnone=nil, &block)
-    return to_enum(:detect, ifnone) unless block
+    return to_enum(:detect, ifnone) { nil } unless block
 
     self.each {|*val|
-      if yield(*val)
+      if yield(*val.__svalue_args(block))
         return val.__svalue
       end
     }
@@ -111,6 +111,9 @@ module Enumerable
     self.each {|*val|
       # __svalue is an internal method
       ary.push val.__svalue
+      # `each` of an Enumerator passes the value of this block on to the
+      # method it iterates with, and `delete_if` would delete on a true one
+      nil
     }
     ary
   end
@@ -133,7 +136,7 @@ module Enumerable
 
     ary = []
     self.each {|*val|
-      ary.push(val.__svalue) if yield(*val)
+      ary.push(val.__svalue) if yield(*val.__svalue_args(block))
     }
     ary
   end
@@ -147,12 +150,20 @@ module Enumerable
   #
   # ISO 15.3.2.2.9
   def grep(pattern, &block)
+    return Enumerable.__grep(self, pattern, true) unless block
     ary = []
     self.each {|*val|
+      ary.push(yield(*val.__svalue_args(block))) if pattern === val.__svalue
+    }
+    ary
+  end
+
+  # internal: grep and grep_v without a block, which leave `$~` as it is
+  def self.__grep(enum, pattern, found)
+    ary = []
+    enum.__send__(:each) {|*val|
       sv = val.__svalue
-      if pattern === sv
-        ary.push((block)? yield(*val): sv)
-      end
+      ary.push(sv) if (pattern === sv) ? found : !found
     }
     ary
   end
@@ -184,12 +195,14 @@ module Enumerable
   # ISO 15.3.2.2.11
   def inject(*args, &block)
     raise ArgumentError, "too many arguments" if args.size > 2
-    if Symbol === args[-1]
+    # with a block, a single argument is the initial value even if it is a Symbol
+    if Symbol === args[-1] && (args.size == 2 || !block)
       sym = args[-1]
-      block = ->(x,y){x.__send__(sym,y)}
+      block = ->(x,y){x.__public_send(sym,y)}
       args.pop
     end
     if args.empty?
+      raise ArgumentError, "wrong number of arguments (given 0, expected 1..2)" unless block
       flag = true  # no initial argument
       result = nil
     else
@@ -326,7 +339,7 @@ module Enumerable
     ary_T = []
     ary_F = []
     self.each {|*val|
-      if yield(*val)
+      if yield(*val.__svalue_args(block))
         ary_T.push(val.__svalue)
       else
         ary_F.push(val.__svalue)
@@ -347,7 +360,7 @@ module Enumerable
 
     ary = []
     self.each {|*val|
-      ary.push(val.__svalue) unless yield(*val)
+      ary.push(val.__svalue) unless yield(*val.__svalue_args(block))
     }
     ary
   end
@@ -394,4 +407,7 @@ module Enumerable
     end
     h
   end
+
+  # `$~` is the caller's in these, as in `grep(/(\d+)/) { $1 }`
+  __share_svar
 end

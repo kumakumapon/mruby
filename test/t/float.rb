@@ -592,6 +592,97 @@ assert('Float comparison redefined on Float itself reaches the redefinition') do
   assert_true a >= b
 end
 
+assert('Float#floor, #ceil and #truncate keep non-finite values with positive ndigits') do
+  [Float::INFINITY, -Float::INFINITY, Float::NAN].each do |f|
+    assert_same f, f.floor(1)
+    assert_same f, f.ceil(1)
+    assert_same f, f.truncate(1)
+  end
+end
+
+assert('Float#round, #floor, #ceil, #truncate keep a value with no more digits') do
+  # scaling these up falls just short of an integer
+  assert_equal(4.35, 4.35.floor(2))
+  assert_equal(4.35, 4.35.truncate(2))
+  assert_equal(8.7, 8.7.floor(2))
+  assert_equal(291.4, 291.4.floor(2))
+  assert_equal(-1.1, -1.1.floor(2))
+
+  # never past the receiver, also where float32 rounds the scaled number up
+  assert_true(956477.5625.floor(1) <= 956477.5625)
+  assert_true(-956477.5625.ceil(1) >= -956477.5625)
+
+  # digits past the asked ones are still cut
+  assert_equal(4.34, 4.349.floor(2))
+  assert_equal(-4.35, -4.341.floor(2))
+
+  # also when the scaled number has no digits left
+  assert_equal(900719925.4740992, 900719925.4740993.floor(7)) unless 1e39.infinite?
+
+  # too big to have digits after the point
+  [1e15, 1e17, 1e20, 1e30, -1e20].each do |f|
+    [3, 7].each do |n|
+      assert_equal(f, f.round(n))
+      assert_equal(f, f.floor(n))
+      assert_equal(f, f.ceil(n))
+      assert_equal(f, f.truncate(n))
+    end
+  end
+
+  # scaling these up overflows
+  unless 1e39.infinite?
+    assert_equal(1e300, 1e300.floor(12))
+    assert_equal(1e300, 1e300.ceil(12))
+    assert_equal(-1e300, -1e300.truncate(12))
+  end
+end
+
+assert('Float#round, #floor, #ceil, #truncate with ndigits of NaN and Infinity') do
+  [1, 20].each do |n|
+    [:round, :floor, :ceil, :truncate].each do |m|
+      assert_equal(Float::INFINITY, Float::INFINITY.__send__(m, n))
+      assert_equal(-Float::INFINITY, (-Float::INFINITY).__send__(m, n))
+      assert_true(Float::NAN.__send__(m, n).nan?)
+    end
+  end
+end
+
+assert('Float#round, #floor, #ceil, #truncate cut a small value after 15 digits') do
+  skip if 1e39.infinite?
+  f = 1.23456789e-12
+  assert_equal(1.2346e-12, f.round(16))
+  assert_equal(1.2345e-12, f.floor(16))
+  assert_equal(1.2346e-12, f.ceil(16))
+  assert_equal(1.2345e-12, f.truncate(16))
+  assert_equal(-1.2346e-12, (-f).floor(16))
+  assert_equal(1.234568e-12, f.round(18))
+  assert_equal(1.234567e-12, f.floor(18))
+  assert_equal(1.5e-300, 1.5e-300.floor(400))
+
+  # the scaled number is past the integers a double can count
+  assert_equal(0.44661341148094236, 0.44661341148094236.ceil(17))
+
+  # 0.0041 * 10**18 is rounded to a half, which it is below
+  assert_equal( 0.0041, 0.0041.round(18))
+  assert_equal(-0.0041, (-0.0041).round(18))
+  assert_equal( 0.0625, 0.0625.round(15))
+  # the scaled number does not fit into an integer
+  assert_equal( 4.00402808e-18, 4.00402808e-18.round(36))
+  assert_equal(-1.0138387184e-20, -1.0138387184e-20.round(39))
+  assert_equal( 1.0e-30, 1.0e-30.round(50))
+  # 10**24 is not exact as a Float
+  assert_equal( 8.0e-24, 7.5e-24.round(24))
+  assert_equal(-8.0e-24, (-7.5e-24).round(24))
+  # a real half
+  assert_equal( 5.960464477539063e-08, (2.0**-24).round(23))
+  assert_equal(-5.960464477539063e-08, (-(2.0**-24)).round(23))
+end
+
+assert('Float#floor and #ceil toward 0 with a power of ten beyond Float') do
+  assert_equal(0, 1e30.floor(-400))
+  assert_equal(0, -1e30.ceil(-400))
+end
+
 assert('Float#round, #floor, #ceil, #truncate, #to_i edge cases') do
   # Halfway ties round away from zero; signed zero and small fractions
   assert_equal( 0,  0.0.round)
@@ -644,6 +735,16 @@ assert('Float#round, #floor, #ceil, #truncate, #to_i edge cases') do
     assert_raise(TypeError) { 1.5.__send__(m, "1") }
     assert_raise(ArgumentError) { 1.5.__send__(m, 1, 2) }
   end
+end
+
+assert('Float#dup and #clone') do
+  [0.0, 1.1, -1.1, 1.0e+30, -1.0e+30, 1.0e-30, Float::INFINITY, -Float::INFINITY].each do |f|
+    assert_equal f, f.dup
+    assert_equal f, f.clone
+    assert_equal f.frozen?, f.dup.frozen?
+  end
+  assert_true Float::NAN.dup.nan?
+  assert_true Float::NAN.clone.nan?
 end
 
 end # const_defined?(:Float)

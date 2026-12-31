@@ -106,9 +106,10 @@ static struct mrb_data_type mrb_dir_type = { "DIR", mrb_dir_free };
  *   dir.close -> nil
  *
  * Closes the directory stream. Any further attempts to access dir will
- * raise an IOError.
+ * raise an IOError, except that closing it again does nothing.
  *
  *   d = Dir.new("testdir")
+ *   d.close   #=> nil
  *   d.close   #=> nil
  */
 static mrb_value
@@ -116,10 +117,7 @@ mrb_dir_close(mrb_state *mrb, mrb_value self)
 {
   struct mrb_dir *mdir;
   mdir = (struct mrb_dir*)mrb_get_datatype(mrb, self, &mrb_dir_type);
-  if (!mdir) return mrb_nil_value();
-  if (!mdir->handle) {
-    mrb_raise(mrb, E_IO_ERROR, "closed directory");
-  }
+  if (!mdir || !mdir->handle) return mrb_nil_value();
   if (mrb_hal_dir_close(mrb, mdir->handle) == -1) {
     mrb_sys_fail(mrb, "closedir");
   }
@@ -406,6 +404,7 @@ mrb_dir_read(mrb_state *mrb, mrb_value self)
   if (!mdir->handle) {
     mrb_raise(mrb, E_IO_ERROR, "closed directory");
   }
+  mrb_check_frozen(mrb, mrb_obj_ptr(self));
   name = mrb_hal_dir_read(mrb, mdir->handle);
   if (name != NULL) {
     return dir_name_str(mrb, name, mdir->binary);
@@ -436,6 +435,7 @@ mrb_dir_rewind(mrb_state *mrb, mrb_value self)
   if (!mdir->handle) {
     mrb_raise(mrb, E_IO_ERROR, "closed directory");
   }
+  mrb_check_frozen(mrb, mrb_obj_ptr(self));
   mrb_hal_dir_rewind(mrb, mdir->handle);
   return self;
 }
@@ -466,6 +466,7 @@ mrb_dir_seek(mrb_state *mrb, mrb_value self)
     mrb_raise(mrb, E_IO_ERROR, "closed directory");
   }
   mrb_get_args(mrb, "i", &pos);
+  mrb_check_frozen(mrb, mrb_obj_ptr(self));
   if (mrb_hal_dir_seek(mrb, mdir->handle, (long)pos) == -1) {
     mrb_sys_fail(mrb, "seekdir");
   }
@@ -501,6 +502,7 @@ mrb_dir_tell(mrb_state *mrb, mrb_value self)
   if (!mdir->handle) {
     mrb_raise(mrb, E_IO_ERROR, "closed directory");
   }
+  mrb_check_frozen(mrb, mrb_obj_ptr(self));
   pos = mrb_hal_dir_tell(mrb, mdir->handle);
   if (pos == -1) {
     mrb_sys_fail(mrb, "telldir");

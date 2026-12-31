@@ -64,8 +64,13 @@ assert('Hash#merge!') do
   # Multiple arguments
   assert_equal({a:1,b:2,c:3}, {a:1}.merge!({b:2},{c:3}))
 
+  # No arguments, as from an empty list with a splat
+  a = {a: 1}
+  assert_same a, a.merge!
+  assert_same a, a.update(*[])
+  assert_equal({a: 1}, a)
+
   # Error cases
-  assert_raise(ArgumentError) { {}.merge!() }
   assert_raise(TypeError) { {}.merge!("not a hash") }
 end
 
@@ -132,15 +137,18 @@ assert('Hash#fetch') do
   assert_equal "mickey", h.fetch("mouse", "mickey")
   assert_equal "minny", h.fetch("mouse"){"minny"}
   assert_equal "mouse", h.fetch("mouse"){|k| k}
-  assert_raise(KeyError) do
+  e = assert_raise(KeyError) do
     h.fetch("gnu")
   end
+  assert_same h, e.receiver
+  assert_equal "gnu", e.key
 end
 
 assert("Hash - a frozen receiver of a call that writes nothing") do
   # Each of these leaves the hash as it was and used to return before the
   # write that carries the frozen check.
   assert_raise(FrozenError) { {a: 1}.freeze.merge!({}) { |*x| x } }
+  assert_raise(FrozenError) { {a: 1}.freeze.merge! }
   assert_raise(FrozenError) { {}.freeze.delete_if { true } }
   assert_raise(FrozenError) { {}.freeze.keep_if { true } }
   assert_raise(FrozenError) { {a: 1}.freeze.delete_if { false } }
@@ -342,6 +350,23 @@ assert("Hash#to_h") do
   assert_equal h, h.to_h
 end
 
+assert("Hash#to_h of a subclass") do
+  c = Class.new(Hash)
+  h = c.new(5)
+  h["a"] = 100
+  r = h.to_h
+  assert_equal Hash, r.class
+  assert_equal [["a", 100]], r.to_a
+  assert_equal 5, r["b"]
+  assert_equal :b, c.new { |_, k| k }.to_h[:b]
+  assert_true c.new.compare_by_identity.to_h.compare_by_identity?
+  r["b"] = 200
+  assert_equal ["a"], h.keys
+
+  plain = {}
+  assert_same plain, plain.to_h
+end
+
 assert("Hash#to_h with a block") do
   h = { "a" => 100, "b" => 200 }
   assert_equal({ 100 => "a", 200 => "b" }, h.to_h { |k, v| [v, k] })
@@ -458,6 +483,14 @@ assert("Hash#dig") do
   h = {a:{b:{c:1}}}
   assert_equal(1, h.dig(:a, :b, :c))
   assert_nil(h.dig(:d))
+  assert_nil(h.dig(:d, :e))
+  assert_raise(TypeError) { h.dig(:a, :b, :c, :d) }
+
+  proxy = Class.new do
+    undef_method :respond_to?
+    def method_missing(name, *args) = name == :dig ? args : super
+  end
+  assert_equal([0], {a: proxy.new}.dig(:a, 0))
 end
 
 assert("Hash#transform_keys") do
@@ -468,6 +501,50 @@ assert("Hash#transform_keys") do
                h.transform_keys{|k|k.to_i})
   assert_same(h, h.transform_keys!{|k|k.to_i})
   assert_equal({1 => 100, 2 => 200}, h)
+end
+
+assert("Hash#transform_keys with a hash") do
+  h = {a: 1, b: 2, c: 3}
+  assert_equal({x: 1, b: 2, c: 3}, h.transform_keys({a: :x}))
+  assert_equal({x: 1, b: 2, c: 3}, h.transform_keys(a: :x))
+  assert_equal({x: 1, "b" => 2, "c" => 3}, h.transform_keys({a: :x}) {|k| k.to_s})
+  assert_equal({nil => 1, b: 2, c: 3}, h.transform_keys({a: nil}))
+  assert_equal(h, h.transform_keys({}))
+  # the default of the mapping is not used
+  assert_equal(h, h.transform_keys(Hash.new(:x)))
+  assert_equal({a: 1, b: 2, c: 3}, h)
+  assert_raise(TypeError) { h.transform_keys(1) }
+  assert_raise(TypeError) { h.transform_keys(nil) {|k| k} }
+
+  assert_same(h, h.transform_keys!({a: :b, b: :a}))
+  assert_equal({b: 1, a: 2, c: 3}, h)
+  h.transform_keys!({c: :d}) {|k| k.to_s}
+  assert_equal({"b" => 1, "a" => 2, d: 3}, h)
+  assert_raise(TypeError) { h.transform_keys!(nil) }
+  assert_raise(FrozenError) { {a: 1}.freeze.transform_keys!({a: :b}) }
+end
+
+assert("Hash#transform_keys! keeps the default") do
+  h = Hash.new(0)
+  h[:a] = 1
+  h.transform_keys! {|k| k.to_s}
+  assert_equal({"a" => 1}, h)
+  assert_equal(0, h[:b])
+  h.transform_keys!({"a" => :a})
+  assert_equal(0, h[:b])
+
+  h = Hash.new {|_, k| [k]}
+  h[:a] = 1
+  h.transform_keys! {|k| k.to_s}
+  assert_equal({"a" => 1}, h)
+  assert_equal([:b], h[:b])
+
+  # an overridden #default is not called
+  h = Class.new(Hash) { def default(key); key; end }.new
+  h[:a] = 1
+  h.transform_keys! {|k| k.to_s}
+  assert_equal(["a"], h.keys)
+  assert_equal(:b, h[:b])
 end
 
 assert("Hash#transform_values") do
@@ -613,4 +690,11 @@ assert('Hash.try_convert') do
   obj = Object.new
   def obj.to_hash; raise "not to be called"; end
   assert_nil Hash.try_convert(obj)
+end
+
+assert('Hash#keep_if calls the block with two arguments') do
+  assert_equal({b: 2}, {a: 1, b: 2}.keep_if(&->(k, v) { v == 2 }))
+  arg = nil
+  {a: 1}.keep_if { |x| arg = x }
+  assert_equal :a, arg
 end

@@ -206,15 +206,22 @@ thread_s_caller_location_range(mrb_state *mrb, mrb_value self)
  *
  * Returns the backtrace of the exception as Thread::Backtrace::Location
  * objects; nil before the exception is raised, or once its backtrace has
- * been set with set_backtrace.
+ * been set to strings with set_backtrace. The array is the same one each time.
  */
 static mrb_value
 mrb_exc_backtrace_locations(mrb_state *mrb, mrb_value exc)
 {
-  mrb_value bt = mrb_exc_packed_backtrace(mrb, exc);
+  /* those given to set_backtrace, or made below; kept as mrb_exc_backtrace()
+     keeps its strings, frozen exception or not */
+  struct RObject *e = mrb_obj_ptr(exc);
+  mrb_value locs = mrb_obj_iv_get(mrb, e, MRB_SYM(__backtrace_locations__));
+  if (mrb_array_p(locs)) return locs;
 
+  mrb_value bt = mrb_exc_packed_backtrace(mrb, exc);
   if (mrb_nil_p(bt)) return bt;
-  return locations_new(mrb, bt, 0, mrb_backtrace_len(bt));
+  locs = locations_new(mrb, bt, 0, mrb_backtrace_len(bt));
+  mrb_obj_iv_set_force(mrb, e, MRB_SYM(__backtrace_locations__), locs);
+  return locs;
 }
 
 static mrb_bool
@@ -296,6 +303,50 @@ location_to_s(mrb_state *mrb, mrb_value self)
 
   location_get(mrb, self, &file, &lineno, NULL, &str);
   return str;
+}
+
+/*
+ * call-seq:
+ *   exc.set_backtrace(array) -> array
+ *   exc.set_backtrace(nil)   -> nil
+ *
+ * Sets the backtrace of the exception to an array of strings, or of
+ * Thread::Backtrace::Location objects; only the latter leaves the exception
+ * with backtrace_locations. nil removes the backtrace.
+ */
+static mrb_value
+mrb_exc_set_backtrace_m(mrb_state *mrb, mrb_value exc)
+{
+  mrb_value backtrace = mrb_get_arg1(mrb);
+  mrb_value strs = backtrace;
+  int ai = mrb_gc_arena_save(mrb);
+
+  if (mrb_array_p(backtrace)) {
+    for (mrb_int i = 0; i < RARRAY_LEN(backtrace); i++) {
+      mrb_value loc = RARRAY_PTR(backtrace)[i];
+
+      /* only a location has `__bt__`; with anything else in the array, all
+         must be strings */
+      if (mrb_nil_p(mrb_iv_get(mrb, loc, MRB_SYM(__bt__)))) {
+        strs = backtrace;
+        break;
+      }
+      if (i == 0) {
+        strs = mrb_ary_new(mrb);
+        ai = mrb_gc_arena_save(mrb);
+      }
+      mrb_ary_push(mrb, strs, location_to_s(mrb, loc));
+      mrb_gc_arena_restore(mrb, ai);
+    }
+  }
+  mrb_exc_set_backtrace(mrb, exc, strs);
+  /* the locations made from the old one */
+  mrb_iv_remove(mrb, exc, MRB_SYM(__backtrace_locations__));
+  if (!mrb_obj_eq(mrb, strs, backtrace)) {
+    mrb_obj_iv_set_force(mrb, mrb_obj_ptr(exc), MRB_SYM(__backtrace_locations__),
+                         mrb_ary_new_from_values(mrb, RARRAY_LEN(backtrace), RARRAY_PTR(backtrace)));
+  }
+  return backtrace;
 }
 
 /* Location#__succ: the location of the next entry of the same backtrace,
@@ -415,7 +466,7 @@ integer_convert(mrb_state *mrb, mrb_value val, mrb_int base)
       break;
   }
   if (base != 0) {
-    tmp = mrb_obj_as_string(mrb, val);
+    tmp = mrb_type_convert_check(mrb, val, MRB_TT_STRING, MRB_SYM(to_str));
     if (mrb_string_p(tmp)) {
       val = tmp;
       goto string_conv;
@@ -554,11 +605,23 @@ mrb_f_string(mrb_state *mrb, mrb_value self)
   return tmp;
 }
 
+/* the Array that `method` makes of `obj`, or nil if there is none */
+static mrb_value
+check_ary_convert(mrb_state *mrb, mrb_value obj, mrb_sym method)
+{
+  if (!mrb_respond_to(mrb, obj, method)) return mrb_nil_value();
+  mrb_value v = mrb_funcall_argv(mrb, obj, method, 0, NULL);
+  if (!mrb_nil_p(v) && !mrb_array_p(v)) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "can't convert %Y into Array (%Y#%n gives %Y)", obj, obj, method, v);
+  }
+  return v;
+}
+
 /*
  *  call-seq:
  *     Array(arg)    -> array
  *
- *  Returns `arg` as an Array using to_a method.
+ *  Returns `arg` as an Array. Tries `to_ary` first, and then `to_a`.
  *
  *     Array(1..5)   #=> [1, 2, 3, 4, 5]
  *
@@ -567,11 +630,11 @@ static mrb_value
 mrb_f_array(mrb_state *mrb, mrb_value self)
 {
   mrb_value arg = mrb_get_arg1(mrb);
-  mrb_value tmp = mrb_type_convert_check(mrb, arg, MRB_TT_ARRAY, MRB_SYM(to_a));
-  if (mrb_nil_p(tmp)) {
-    return mrb_ary_new_from_values(mrb, 1, &arg);
-  }
+  if (mrb_array_p(arg)) return arg;
 
+  mrb_value tmp = check_ary_convert(mrb, arg, MRB_SYM(to_ary));
+  if (mrb_nil_p(tmp)) tmp = check_ary_convert(mrb, arg, MRB_SYM(to_a));
+  if (mrb_nil_p(tmp)) return mrb_ary_new_from_values(mrb, 1, &arg);
   return tmp;
 }
 
@@ -602,7 +665,7 @@ mrb_f_hash(mrb_state *mrb, mrb_value self)
 }
 
 static const mrb_mt_entry kernel_ext_rom_entries[] = {
-  MRB_MT_ENTRY(mrb_f_raise, MRB_SYM(fail),      MRB_ARGS_OPT(2) | MRB_ARGS_KEY(1,1) | MRB_MT_PRIVATE),
+  MRB_MT_ENTRY(mrb_f_raise, MRB_SYM(fail),      MRB_ARGS_OPT(3) | MRB_ARGS_KEY(1,1) | MRB_MT_PRIVATE),
   MRB_MT_ENTRY(mrb_f_caller, MRB_SYM(caller),    MRB_ARGS_OPT(2) | MRB_MT_PRIVATE),
   MRB_MT_ENTRY(mrb_f_caller_locations, MRB_SYM(caller_locations), MRB_ARGS_OPT(2) | MRB_MT_PRIVATE),
   MRB_MT_ENTRY(mrb_f_method, MRB_SYM(__method__),             MRB_ARGS_NONE() | MRB_MT_PRIVATE),
@@ -619,7 +682,7 @@ static const mrb_mt_entry kernel_ext_rom_entries[] = {
 /* public counterparts on `Kernel` itself; see `kernel_module_function_entries`
    in src/kernel.c */
 static const mrb_mt_entry kernel_ext_module_function_entries[] = {
-  MRB_MT_ENTRY(mrb_f_raise, MRB_SYM(fail),      MRB_ARGS_OPT(2) | MRB_ARGS_KEY(1,1)),
+  MRB_MT_ENTRY(mrb_f_raise, MRB_SYM(fail),      MRB_ARGS_OPT(3) | MRB_ARGS_KEY(1,1)),
   MRB_MT_ENTRY(mrb_f_caller, MRB_SYM(caller),    MRB_ARGS_OPT(2)),
   MRB_MT_ENTRY(mrb_f_caller_locations, MRB_SYM(caller_locations), MRB_ARGS_OPT(2)),
   MRB_MT_ENTRY(mrb_f_method, MRB_SYM(__method__),             MRB_ARGS_NONE()),
@@ -650,6 +713,7 @@ static const mrb_mt_entry thread_ext_class_entries[] = {
 
 static const mrb_mt_entry exception_ext_rom_entries[] = {
   MRB_MT_ENTRY(mrb_exc_backtrace_locations, MRB_SYM(backtrace_locations), MRB_ARGS_NONE()),
+  MRB_MT_ENTRY(mrb_exc_set_backtrace_m, MRB_SYM(set_backtrace), MRB_ARGS_REQ(1)),
 };
 
 void

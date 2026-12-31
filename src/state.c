@@ -80,6 +80,16 @@ init_mrbgems(mrb_state *mrb, void *opaque)
 {
   mrb_init_mrbgems(mrb);
 }
+#else
+/* The loader tasks/mrbgems.rake generates defines this in a build with gems;
+   here there is no gem, so none is lazy. */
+MRB_API mrb_bool
+mrb_gem_init_by_name(mrb_state *mrb, const char *name)
+{
+  (void)mrb;
+  (void)name;
+  return FALSE;
+}
 #endif
 
 /* Initializes mruby, including loading gems. */
@@ -109,9 +119,9 @@ void
 mrb_irep_incref(mrb_state *mrb, mrb_irep *irep)
 {
   if (irep->flags & MRB_IREP_NO_FREE) return;
-  if (irep->refcnt == UINT16_MAX) {
+  if (irep->refcnt == MRB_IREP_REFCNT_MAX) {
     mrb_garbage_collect(mrb);
-    if (irep->refcnt == UINT16_MAX) {
+    if (irep->refcnt == MRB_IREP_REFCNT_MAX) {
       mrb_raise(mrb, E_RUNTIME_ERROR, "too many irep references");
     }
   }

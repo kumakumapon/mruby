@@ -93,7 +93,8 @@ end
 puts(a.nil? ? "truthy" : "falsy")
 ```
 
-Ruby outputs `truthy`. mruby outputs `falsy`.
+Ruby outputs `truthy`. mruby outputs `falsy`, unless it is built with
+`MRC_CALL_NIL_P` (see the README of `mruby-compiler`).
 
 ## No Double Dispatch in Module Loading
 
@@ -171,6 +172,10 @@ narrows that half back without giving up the indexing. A Unicode conversion
 refuses bytes that spell no character with `ArgumentError`; one narrowed to
 ASCII reads no characters and hands those bytes back untouched.
 
+`upcase`, `downcase`, `capitalize` and `swapcase` take `:ascii`, which narrows
+that one call to ASCII on every build. The other options of CRuby (`:turkic`,
+`:lithuanian` and `:fold`) raise `ArgumentError`.
+
 ## Integer Precision Varies by Boxing Mode
 
 Integer size depends on the value boxing configuration:
@@ -233,11 +238,17 @@ Explicit conversion methods (`to_i`, `to_s`, `to_a`) work as in
 CRuby and are called by features such as string interpolation and
 the splat operator (`*obj`).
 
+`Array#==` does not call `to_ary` either, but as in CRuby it leaves the
+answer to an object that has the method: `ary == obj` is then `obj == ary`.
+
 `String.try_convert`, `Array.try_convert` and `Hash.try_convert`
 report what the interpreter takes as that type. In mruby that is the
 type itself, so they return the argument when it is a String, an
 Array or a Hash, and `nil` for anything else, without calling
 `to_str`, `to_ary` or `to_hash`.
+
+A build with `MRB_USE_TO_ARY` defined does call `to_ary` in multiple
+assignment and for the parameters of a block (see `doc/guides/mrbconf.md`).
 
 This is a deliberate trade-off: implicit conversion forces every
 coercion site to go through method dispatch and can silently mask

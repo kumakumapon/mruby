@@ -155,6 +155,42 @@ assert('the wait is what the port declares') do
   assert_true Process.const_defined?(:WUNTRACED)
 end
 
+assert('Process.setproctitle is what the port declares') do
+  if Process.respond_to?(:setproctitle)
+    assert_equal "mruby test title", Process.setproctitle("mruby test title")
+    long = "t" * 200
+    assert_equal long, Process.setproctitle(long)   # cut to what the platform keeps
+    assert_raise(TypeError) { Process.setproctitle(1) }
+  else
+    assert_raise(NotImplementedError) { Process.setproctitle("x") }
+  end
+end
+
+assert('Process.setproctitle sets the command line ps shows') do
+  skip "this port declares no setproctitle" unless Process.respond_to?(:setproctitle)
+  skip "IO.popen is not available" unless ProcessTestUtil.popen?
+  skip "no ps to ask on Windows" if ProcessTestUtil.windows?
+  stat = "/proc/self/stat"
+  if File.exist?(stat)
+    # Linux: the port takes the argv strings from fields 48 and 49, which an
+    # emulator that answers for /proc leaves 0 or leaves out. The field is
+    # an address and is compared as text: it need not fit an Integer.
+    line = File.read(stat)
+    field = line[(line.rindex(")") + 2)..-1].split(" ")[45]
+    skip "this system does not say where the argv strings are" if field.nil? || field == "0"
+  end
+  # short enough for the room any command line has
+  Process.setproctitle("mrbt:1")
+  shown = IO.popen("ps -o args= -p #{Process.pid}") { |io| io.read }.to_s
+  skip "ps does not answer here" if shown.empty?
+  # the BSDs put the program name before the title
+  assert_true shown.include?("mrbt:1"), shown
+  Process.setproctitle("mrbt:2")
+  shown = IO.popen("ps -o args= -p #{Process.pid}") { |io| io.read }.to_s
+  assert_true shown.include?("mrbt:2"), shown
+  assert_false shown.include?("mrbt:1"), shown
+end
+
 assert('Process.waitpid with a flag it does not define') do
   skip "this port declares no wait" unless ProcessTestUtil.wait?
   # A port answers for the bits it is given and says nothing about the rest,
@@ -549,6 +585,49 @@ assert("Process.fork returns 42") do
   # Given a block
   Process.wait Process.fork { exit(42) }
   assert_equal 42, $?.exitstatus
+end
+
+assert("Process._fork") do
+  skip "test requires unix" if ProcessTestUtil.windows?
+  skip "test requires wait" if not ProcessTestUtil.wait?
+
+  pid = Process._fork
+  Process.exec("exit 7") if pid == 0
+  assert_kind_of Integer, pid
+  Process.wait pid
+  assert_equal 7, $?.exitstatus
+end
+
+assert("Process.fork and Kernel#fork go through Process._fork") do
+  skip "test requires unix" if ProcessTestUtil.windows?
+  skip "test requires wait" if not ProcessTestUtil.wait?
+
+  calls = $process_fork_calls = []
+  hook = Module.new do
+    def _fork
+      pid = super
+      $process_fork_calls << (pid == 0 ? :child : :parent)
+      pid
+    end
+  end
+  Process.singleton_class.prepend(hook)
+  begin
+    Process.wait Process.fork { exit(calls == [:child] ? 0 : 1) }
+    assert_equal 0, $?.exitstatus
+    assert_equal [:parent], calls
+    Process.wait fork { exit(calls == [:parent, :child] ? 0 : 1) }
+    assert_equal 0, $?.exitstatus
+    if pid = fork
+      Process.wait pid
+    else
+      Process.exec("exit #{calls == [:parent, :parent, :child] ? 0 : 1}")
+    end
+    assert_equal 0, $?.exitstatus
+    assert_equal [:parent, :parent, :parent], calls
+  ensure
+    hook.__send__(:remove_method, :_fork)
+    $process_fork_calls = nil
+  end
 end
 
 assert("Process.fork: default exit codes") do

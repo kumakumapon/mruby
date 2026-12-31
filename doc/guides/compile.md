@@ -106,9 +106,10 @@ Toolchain configuration for Android.
 conf.toolchain :android
 ```
 
-Requires the Android NDK, found through `ANDROID_NDK_HOME` or the
-`ndk_home:` parameter. The architecture comes from the `arch:` parameter or
-`ANDROID_ARCH`, and is `armeabi-v7a` by default.
+Requires the Android NDK, found through `ANDROID_NDK_HOME`, the `ndk_home:`
+parameter, or common default install locations (including Android Studio's
+`<sdk>/ndk/<version>` and Homebrew). The architecture comes from the `arch:`
+parameter or `ANDROID_ARCH`, and is `armeabi-v7a` by default.
 
 #### Emscripten
 
@@ -715,6 +716,91 @@ end
 This configuration defines a cross compile build called 'minimal' which
 is using the GCC and compiles for the host machine. It also disables
 all usages of stdio and doesn't compile any binaries (e.g. `mrbc`).
+
+### Small Binary
+
+For a target with little flash, the largest part to leave out is the
+compiler. Compile the scripts to bytecode with `mrbc` on the build host,
+and run them on the target with `mrb` (`mruby-bin-mrb`), which has no
+compiler, in place of `mruby`:
+
+```ruby
+MRuby::Build.new do |conf|          # the build host: mrbc
+  conf.toolchain :gcc
+  conf.gem core: 'mruby-bin-mrbc'
+end
+
+MRuby::CrossBuild.new('small') do |conf|
+  conf.toolchain :gcc
+  conf.ports :posix                 # the HAL port mruby-io uses
+  conf.gembox 'stdlib'
+  conf.gembox 'stdlib-ext'
+  conf.gembox 'stdlib-io'
+  conf.gembox 'math'
+  conf.gem core: 'mruby-bin-mrb'
+end
+```
+
+```console
+$ mrbc -o app.mrb app.rb    # on the build host
+$ mrb app.mrb               # on the target
+```
+
+The compiler (Prism and the code generator) is about a third of the
+`mruby` binary built from the `default` gembox. Without it, `eval`,
+`Binding` and `mirb` are not available, and no gem that depends on
+`mruby-compiler` can be included.
+
+The compiler flags help as well. The `gcc` and `clang` toolchains compile
+with `-g -O3`, which favors speed:
+
+```ruby
+conf.cc.flags << '-Os'
+conf.cc.flags << %w(-ffunction-sections -fdata-sections)
+conf.linker.flags << '-Wl,--gc-sections'      # -Wl,-dead_strip on macOS
+conf.cc.flags << '-fno-asynchronous-unwind-tables'
+```
+
+- `-Os` optimizes for size; on x86-64 it takes about 30% off the code,
+  and the VM runs about 30% slower.
+- `-O2` is the middle way: about 14% off the code, and up to about 10%
+  slower (optcarrot 9%; `fib` and `bm_shapes` the same).
+- `-ffunction-sections -fdata-sections` with `--gc-sections` lets the
+  linker drop functions nothing calls. It saves only a few percent for
+  `mruby` itself, because every method a gem defines is referenced from a
+  method table, but more where an application links `libmruby.a` and uses
+  a part of its C API.
+- `-fno-asynchronous-unwind-tables` leaves out the `.eh_frame` tables that
+  only debuggers, profilers and sanitizers read to walk the stack. On
+  x86-64 Linux they are about 190 KB, a tenth of the `mruby` binary. A
+  bare-metal toolchain usually does not emit them for C at all. Do not
+  use it with `conf.enable_cxx_abi`, which needs them to throw an exception
+  through C frames, or on mingw-w64 targets, where `longjmp` uses them.
+
+Compare sizes with `size`, or after `strip`: the `-g` in the default flags
+makes the file much larger than what is loaded.
+
+On a host OS, the linker builds a position independent executable (PIE)
+by default. mruby keeps its method tables and the bytecode of `mrblib` in
+read-only data full of pointers, and in a PIE each of those pointers
+needs a relocation entry, which the loader applies at startup. For the
+`mruby` binary of the `default` gembox on x86-64 Linux, the entries take
+about 120 KB, and applying them leaves about 100 KB of the read-only data
+written in each process. Two linker flags avoid this:
+
+```ruby
+conf.linker.flags << '-no-pie'                         # no relocations
+conf.linker.flags << '-Wl,-z,pack-relative-relocs'     # or: packed ones
+```
+
+- `-no-pie` leaves out both the entries and the writes, but the binary is
+  always loaded at the same address, without address space layout
+  randomization (ASLR).
+- `-Wl,-z,pack-relative-relocs` keeps a PIE and ASLR and packs the entries
+  into a few KB, but the loader still writes the data. It needs binutils
+  2.38 and glibc 2.36 or later.
+
+A target without an OS links at a fixed address anyway and needs neither.
 
 ## Test Environment
 

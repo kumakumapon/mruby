@@ -357,7 +357,14 @@ static const uint64_t uint64_pow10[20] = {
   100000000000000000ULL, 1000000000000000000ULL, 10000000000000000000ULL,
 };
 
-static int count_digits(uint64_t d)
+/*
+ * count_digits() and format_base10() stay out of line: inlined at -O3, the
+ * digit count known at each of their six call sites let the loop in
+ * format_base10() be unrolled once per site, which made mrb_format_float()
+ * three times its -O2 size.
+ */
+static mrb_noinline int
+count_digits(uint64_t d)
 {
   if (d == 0) return 1;  /* clz64(0) is UB; "0" is one digit */
   int nd = log10_pow2(bits_len64(d));
@@ -534,6 +541,28 @@ static double parse_decimal(uint64_t d, int p)
   return pack64(m, -e);
 }
 
+/*
+ * Rounds f to ndigits decimal places, with halves away from zero. Unlike
+ * scaling by a power of ten in floating point, this compares the exact value
+ * of f with the half.
+ */
+mrb_float
+mrb_float_round_digits(mrb_float f, int ndigits)
+{
+  uint64_t m;
+  int e;
+  scaler c;
+  unrounded u;
+
+  unpack_flo(fabs(f), &m, &e);
+  c = prescale(e, ndigits, log2_pow10(ndigits));
+  /* f * 10**ndigits is 2**60 or more, so f has no digits left to round */
+  if (c.s < 0) return f;
+  u = uscale(m, c);
+  /* the lowest two bits are the half and whether anything is below it */
+  return (mrb_float)copysign(parse_decimal((u + 2) >> 2, -ndigits), f);
+}
+
 /* ======== Formatting helpers ======== */
 
 static const char i2a[] =
@@ -548,7 +577,8 @@ static const char i2a[] =
   "80818283848586878889"
   "90919293949596979899";
 
-static void format_base10(char *buf, int nd, uint64_t u)
+static mrb_noinline void
+format_base10(char *buf, int nd, uint64_t u)
 {
   int idx;
   while (nd >= 2) {
@@ -615,6 +645,92 @@ emit_fixed(char *s, const char *digs, int nd, int exp, int prec, int alt_form)
   }
   return s;
 }
+
+#ifndef MRB_NO_EXACT_FLOAT_CONV
+/* ======== exact decimal conversion ======== */
+
+/* Enough for the largest product cmp_halfway() makes: 800 decimal digits
+   (2658 bits) scaled by 2**1075, or 10**1142 times a 54 bit odd number. */
+#define BIG_LIMBS 128
+
+struct big {
+  int n;                        /* limbs in use; the top one is not 0 */
+  uint32_t w[BIG_LIMBS];        /* least significant first */
+};
+
+/* b = b * mul + add */
+static void
+big_muladd(struct big *b, uint32_t mul, uint32_t add)
+{
+  uint64_t c = add;
+
+  for (int i = 0; i < b->n; i++) {
+    c += (uint64_t)b->w[i] * mul;
+    b->w[i] = (uint32_t)c;
+    c >>= 32;
+  }
+  if (c) {
+    mrb_assert(b->n < BIG_LIMBS);
+    b->w[b->n++] = (uint32_t)c;
+  }
+}
+
+static void
+big_set(struct big *b, uint64_t v)
+{
+  b->n = 0;
+  if (v) b->w[b->n++] = (uint32_t)v;
+  if (v >> 32) b->w[b->n++] = (uint32_t)(v >> 32);
+}
+
+static void
+big_shl(struct big *b, int k)
+{
+  for (; k >= 31; k -= 31) big_muladd(b, (uint32_t)1 << 31, 0);
+  big_muladd(b, (uint32_t)1 << k, 0);
+}
+
+static void
+big_mul_pow10(struct big *b, int k)
+{
+  for (; k >= 9; k -= 9) big_muladd(b, 1000000000, 0);
+  for (; k > 0; k--) big_muladd(b, 10, 0);
+}
+
+/* Write the integer m * 2**e in decimal; e is not negative. */
+static char*
+emit_big_int(char *s, uint64_t m, int e)
+{
+  struct big b;
+  uint32_t part[35];            /* nine digits each: 309 for DBL_MAX */
+  int n = 0;
+
+  big_set(&b, m);
+  big_shl(&b, e);
+  while (b.n > 0) {
+    uint64_t r = 0;
+    for (int i = b.n - 1; i >= 0; i--) {
+      r = (r << 32) | b.w[i];
+      b.w[i] = (uint32_t)(r / 1000000000);
+      r %= 1000000000;
+    }
+    while (b.n > 0 && b.w[b.n-1] == 0) b.n--;
+    part[n++] = (uint32_t)r;
+  }
+  int nd = count_digits(part[--n]);
+  format_base10(s, nd, part[n]);
+  s += nd;
+  while (n > 0) {
+    uint32_t v = part[--n];
+    for (int i = 8; i >= 0; i--) {
+      s[i] = (char)('0' + v % 10);
+      v /= 10;
+    }
+    s += 9;
+  }
+  return s;
+}
+#endif /* MRB_NO_EXACT_FLOAT_CONV */
 
 /* ======== mrb_format_float ======== */
 
@@ -860,6 +976,17 @@ mrb_format_float(mrb_float f, char *buf, size_t buf_size, char fmt, int prec, ch
               goto done;
             }
           }
+#ifndef MRB_NO_EXACT_FLOAT_CONV
+          else if (e >= -11) {
+            /* an integer from 2**53 up; the low 11 bits of m are 0 */
+            s = emit_big_int(s, m >> 11, e + 11);
+            if (prec > 0 || alt_form) {
+              *s++ = '.';
+              for (i = 0; i < prec; i++) *s++ = '0';
+            }
+            goto done;
+          }
+#endif
           if (exp_est + prec <= 17) {
             /* Direct uscale: compute round(f * 10^prec) */
             int lp = log2_pow10(prec);
@@ -889,6 +1016,58 @@ done:
 
 /* ======== mrb_read_float ======== */
 
+#ifndef MRB_NO_EXACT_FLOAT_CONV
+/*
+ * Compare a decimal number with the point halfway between f and the next
+ * double up. Its digits go from p to end, where a '.' may stand between them,
+ * and the 19th of them counts 10**p10. A number on that point compares as the
+ * way it rounds, to the even one of the two.
+ */
+static int
+cmp_halfway(const char *p, const char *end, int p10, double f)
+{
+  union { double d; uint64_t u; } u;
+  u.d = f;
+  uint64_t m = u.u & ((1ULL << 52) - 1);
+  int e = (int)(u.u >> 52);
+  if (e == 0) e = -1074;
+  else {
+    m |= 1ULL << 52;
+    e -= 1075;
+  }
+
+  struct big a, b;
+  int nd = 0;
+  mrb_bool rest = FALSE;
+
+  big_set(&a, 0);
+  for (; p < end; p++) {
+    if (*p == '.') continue;
+    if (nd < 800) {             /* a halfway point has fewer than 800 */
+      big_muladd(&a, 10, (uint32_t)(*p - '0'));
+      if (++nd > 19) p10--;
+    }
+    else if (*p != '0') {
+      rest = TRUE;
+      break;
+    }
+  }
+
+  big_set(&b, 2 * m + 1);
+  e--;
+  if (p10 >= 0) big_mul_pow10(&a, p10);
+  else big_mul_pow10(&b, -p10);
+  if (e >= 0) big_shl(&b, e);
+  else big_shl(&a, -e);
+
+  if (a.n != b.n) return a.n > b.n ? 1 : -1;
+  for (int i = a.n - 1; i >= 0; i--) {
+    if (a.w[i] != b.w[i]) return a.w[i] > b.w[i] ? 1 : -1;
+  }
+  return rest || (m & 1) ? 1 : -1;
+}
+#endif
+
 MRB_API mrb_bool
 mrb_read_float(const char *str, char **endp, double *fp)
 {
@@ -900,6 +1079,11 @@ mrb_read_float(const char *str, char **endp, double *fp)
   int trunc = 0;
   int sign = 1;
   int any_digits = 0;
+#ifndef MRB_NO_EXACT_FLOAT_CONV
+  const char *sig;              /* the first digit that is not a leading 0 */
+  const char *sig_end;          /* where the digits end */
+  mrb_bool tail = FALSE;        /* whether d leaves out a digit other than 0 */
+#endif
 
   while (ISSPACE((unsigned char)*p)) p++;
 
@@ -910,7 +1094,13 @@ mrb_read_float(const char *str, char **endp, double *fp)
   while (*p == '0') { a = ++p; any_digits = 1; }
 
   /* integer part */
+#ifndef MRB_NO_EXACT_FLOAT_CONV
+  sig = p;
+#endif
   while (ISDIGIT(*p)) {
+#ifndef MRB_NO_EXACT_FLOAT_CONV
+    if (nd == 19 && *p != '0') tail = TRUE;
+#endif
     if (nd < 19) {
       d = d * 10 + (*p - '0');
       nd++;
@@ -933,8 +1123,14 @@ mrb_read_float(const char *str, char **endp, double *fp)
     if (nd == 0) {
       /* capped for the same reason: past it the result is 0.0 */
       while (*p == '0') { if (dp < 200000) dp++; p++; any_digits = 1; }
+#ifndef MRB_NO_EXACT_FLOAT_CONV
+      sig = p;
+#endif
     }
     while (ISDIGIT(*p)) {
+#ifndef MRB_NO_EXACT_FLOAT_CONV
+      if (nd == 19 && *p != '0') tail = TRUE;
+#endif
       if (nd < 19) {
         d = d * 10 + (*p - '0');
         nd++;
@@ -956,6 +1152,9 @@ mrb_read_float(const char *str, char **endp, double *fp)
      pointing at the 'e' so the caller's *endp reflects where parsing
      stopped, and fall through using the mantissa-only result. */
   int final_p = trunc - dp;
+#ifndef MRB_NO_EXACT_FLOAT_CONV
+  sig_end = p;
+#endif
   if ((*p | 32) == 'e') {
     int e = 0;
     int exp_sign = 1;
@@ -986,6 +1185,13 @@ mrb_read_float(const char *str, char **endp, double *fp)
     }
     else {
       res = parse_decimal(d, final_p);
+#ifndef MRB_NO_EXACT_FLOAT_CONV
+      if (tail) {
+        /* the number lies between d and d+1, which mostly read alike */
+        double next = parse_decimal(d + 1, final_p);
+        if (res != next && cmp_halfway(sig, sig_end, final_p, res) > 0) res = next;
+      }
+#endif
     }
     if (sign < 0) res = -res;
     *fp = res;

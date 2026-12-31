@@ -8,6 +8,9 @@
 #include <mruby/string.h>
 #include <mruby/hash.h>
 #include <mruby/numeric.h>
+#include <mruby/error.h>
+#include <mruby/variable.h>
+#include <mruby/presym.h>
 #include <mruby/internal.h>
 #include <string.h>
 #include <ctype.h>
@@ -182,10 +185,10 @@ fmt_float(char *buf, size_t buf_size, char fmt, int flags, int width, int prec, 
   int zero_pad = 0;
 
   if (flags & FSHARP) fmt |= 0x80;
-  if (flags & FPLUS)  sign = '+';
+  if (flags & FSPACE) sign = ' ';
+  if (flags & FPLUS)  sign = '+';  /* with both, the space is ignored */
   if (flags & FMINUS) left_align = 1;
   if (flags & FZERO)  zero_pad = 1;
-  if (flags & FSPACE) sign = ' ';
 
   int len = mrb_format_float(f, buf, buf_size, fmt, prec, sign);
   int sign_len = 0;
@@ -376,6 +379,20 @@ get_hash(mrb_state *mrb, mrb_value *hash, mrb_int argc, const mrb_value *argv)
   *hash = tmp;
 }
 
+/* Raises the KeyError of a name that `hash` lacks. `name` is spelled with the
+   brackets around it, as the message has it. */
+static mrb_noreturn void
+raise_key_error(mrb_state *mrb, mrb_value hash, const char *name, size_t len)
+{
+  mrb_value msg = mrb_format(mrb, "key%l not found", name, len);
+  mrb_value exc = mrb_exc_new_str(mrb, E_KEY_ERROR, msg);
+
+  /* for KeyError#receiver and #key */
+  mrb_iv_set(mrb, exc, MRB_IVSYM(receiver), hash);
+  mrb_iv_set(mrb, exc, MRB_IVSYM(key), mrb_symbol_value(mrb_intern(mrb, name + 1, len - 2)));
+  mrb_exc_raise(mrb, exc);
+}
+
 /* Bytes that were read as bytes and go above ASCII spell no character in the
    string they are written into, so they hand it the byte reading along with
    themselves, the same as an append through mrb_str_cat_str(). ASCII bytes
@@ -508,6 +525,9 @@ retry:
 
           for (; p < end && *p != term; )
             p++;
+          if (p >= end) {
+            mrb_raise(mrb, E_ARGUMENT_ERROR, "malformed name - unmatched parenthesis");
+          }
           if (id) {
             mrb_raisef(mrb, E_ARGUMENT_ERROR, "name%l after <%n>",
                        start, p - start + 1, id);
@@ -519,7 +539,7 @@ retry:
             nextvalue = mrb_hash_fetch(mrb, hash, mrb_symbol_value(id), mrb_undef_value());
           }
           if (!id || mrb_undef_p(nextvalue)) {
-            mrb_raisef(mrb, E_KEY_ERROR, "key%l not found", start, p - start + 1);
+            raise_key_error(mrb, hash, start, p - start + 1);
           }
           if (term == '}') goto format_s;
           p++;
@@ -588,7 +608,16 @@ retry:
               mrb_raise(mrb, E_ARGUMENT_ERROR, "invalid character");
             }
 #else
-            cbuf[0] = (char)(code & 0xff);
+            /* As CRuby does for a binary format string: a negative value
+               is an invalid character, and one past a byte is out of range
+               rather than cut down to its low byte. */
+            if (code < 0) {
+              mrb_raise(mrb, E_ARGUMENT_ERROR, "invalid character");
+            }
+            if (code > 0xff) {
+              mrb_raisef(mrb, E_RANGE_ERROR, "%i out of char range", code);
+            }
+            cbuf[0] = (char)code;
             clen = 1;
 #endif
             c = cbuf;
@@ -599,25 +628,25 @@ retry:
             if (mrb_nil_p(tmp)) {
               mrb_raise(mrb, E_ARGUMENT_ERROR, "invalid character");
             }
-            if (RSTRING_LEN(tmp) != 1) {
-              mrb_raise(mrb, E_ARGUMENT_ERROR, "%c requires a character");
-            }
+            /* The first character, as in CRuby: under MRB_UTF8_STRING it
+               can be more than one byte, and an empty string has none */
             mark_written_bytes(&enc, tmp);
             c = RSTRING_PTR(tmp);
-            clen = (int)RSTRING_LEN(tmp);
+            clen = RSTRING_LEN(tmp) > 0 ? (int)mrb_str_char_to_byte(mrb, tmp, 0, 1) : 0;
           }
 
           /* Format and output the character with width/alignment */
           n = clen;
+          if (clen > 0) width--;
           if (!(flags & FWIDTH)) {
             PUSH(c, n);
           }
           else if ((flags & FMINUS)) {
             PUSH(c, n);
-            if (width>0) FILL(' ', width-1);
+            if (width>0) FILL(' ', width);
           }
           else {
-            if (width>0) FILL(' ', width-1);
+            if (width>0) FILL(' ', width);
             PUSH(c, n);
           }
         }
@@ -640,16 +669,17 @@ retry:
           mark_written_bytes(&enc, str);
           len = RSTRING_LEN(str);
 
-          /* Handle precision and width formatting */
+          /* Handle precision and width formatting. Both count characters,
+             as CRuby does: under MRB_UTF8_STRING a character can be more
+             than one byte, unless the string is read as bytes. */
           if (flags&(FPREC|FWIDTH)) {
-            slen = RSTRING_LEN(str);
+            slen = mrb_str_char_len(mrb, str);
             if (slen < 0) {
               mrb_raise(mrb, E_ARGUMENT_ERROR, "invalid mbstring sequence");
             }
             if ((flags&FPREC) && (prec < slen)) {
-              char *p = RSTRING_PTR(str) + prec;
               slen = prec;
-              len = (mrb_int)(p - RSTRING_PTR(str));
+              len = mrb_str_char_to_byte(mrb, str, 0, prec);
             }
             /* Apply width formatting with padding */
             if ((flags&FWIDTH) && (width > slen)) {
@@ -896,7 +926,13 @@ retry:
         double fval;
         mrb_int need = 6;
 
-        fval = mrb_as_float(mrb, val);
+        if (mrb_string_p(val)) {
+          /* a string is read as Float() reads it */
+          fval = (mrb_float)mrb_str_to_dbl(mrb, val, TRUE);
+        }
+        else {
+          fval = mrb_as_float(mrb, val);
+        }
         if (!isfinite(fval)) {
           const char *expr;
           const int elen = 3;

@@ -71,6 +71,34 @@ assert('Module#alias_method super in an alias of a module method') do
   assert_equal("MA", Class.new(base) { include n }.new.m4)
 end
 
+assert('Module#public and #private of an inherited method that calls super') do
+  a = Class.new { def m(x = 0); [:a, x]; end }
+  b = Class.new(a) { def m(x = 0); [:b, *super(x + 1)]; end }
+  hidden = Class.new(b) { private :m; def call_m; m; end }
+  assert_equal([:b, :a, 1], hidden.new.call_m)
+  assert_raise(NoMethodError) { hidden.new.m }
+  assert_equal([:b, :a, 1], Class.new(hidden) { public :m }.new.m)
+
+  # a method of a module
+  k = Module.new { def m(x = 0); [:k, *super]; end }
+  hidden = Class.new(b) { include k; private :m; def call_m; m; end }
+  assert_equal([:k, :b, :a, 1], hidden.new.call_m)
+
+  # a class method
+  c = Class.new { def self.make; [:c]; end }
+  d = Class.new(c) { def self.make; [:d, *super]; end }
+  e = Class.new(d) { private_class_method :make; def self.call_make; make; end }
+  assert_equal([:d, :c], e.call_make)
+  assert_equal([:d, :c], Class.new(e) { public_class_method :make }.make)
+end
+
+assert('Module#public of an inherited method that is public already') do
+  a = Class.new { def m; :old; end }
+  b = Class.new(a) { public :m }
+  a.class_eval { def m; :new; end }
+  assert_equal(:new, b.new.m)
+end
+
 # TODO not implemented ATM assert('Module.constants', '15.2.2.3.1') do
 
 assert('Module#ancestors', '15.2.2.4.9') do
@@ -363,6 +391,19 @@ assert('Module#const_get', '15.2.2.4.21') do
   assert_uninitialized_const{ Test4ConstGet.const_get("I_DO_NOT_EXIST::ME_NEITHER") }
   assert_wrong_const_name{ Test4ConstGet.const_get(:wrong_name) }
 
+  # from Object, whatever the receiver
+  assert_equal 42, Object.const_get("::Test4ConstGet::Const4Test4ConstGet")
+  assert_same Test4ConstGet, Test4ConstGet.const_get("::Test4ConstGet")
+  assert_uninitialized_const{ Test4ConstGet.const_get("::Const4Test4ConstGet") }
+
+  ["", "::", "::Test4ConstGet::", ":::Test4ConstGet"].each do |path|
+    assert_wrong_const_name{ Object.const_get(path) }
+  end
+
+  # refused before the name in front of the "::" is looked up
+  c = Class.new { def self.const_missing(name) = raise("looked up #{name}") }
+  assert_wrong_const_name{ c.const_get("NotExisting::") }
+
   # shared empty iv_tbl (include)
   m = Module.new
   c = Class.new{include m}
@@ -386,6 +427,18 @@ assert('Module#const_set', '15.2.2.4.23') do
   ["", "wrongNAME", "Wrong-Name"].each do |n|
     assert_wrong_const_name { Test4ConstSet.const_set(n, 1) }
   end
+end
+
+assert('Module#remove_const takes the constant from a site that has read it') do
+  module Test4RemoveConstCache
+    Cached = 1
+    def self.get; Cached; end
+  end
+  assert_equal 1, Test4RemoveConstCache.get
+  Test4RemoveConstCache.__send__(:remove_const, :Cached)
+  assert_raise(NameError) { Test4RemoveConstCache.get }
+  Test4RemoveConstCache.const_set(:Cached, 2)
+  assert_equal 2, Test4RemoveConstCache.get
 end
 
 assert('Module#remove_const', '15.2.2.4.40') do
@@ -467,6 +520,32 @@ assert('Module#include calls append_features') do
   assert_false d.include?(skip)
 end
 
+assert('Module#append_features and #prepend_features take a singleton class') do
+  m = Module.new do
+    def self.append_features(base); super; end
+    def hi; :inc; end
+  end
+  n = Module.new do
+    def self.prepend_features(base); super; end
+    def ho; :pre; end
+  end
+  $__sc_m = m
+  $__sc_n = n
+  c = Class.new
+  class << c
+    include $__sc_m
+    prepend $__sc_n
+  end
+  assert_equal :inc, c.hi
+  assert_equal :pre, c.ho
+  o = Object.new
+  class << o
+    include $__sc_m
+  end
+  assert_equal :inc, o.hi
+  assert_raise(TypeError) { m.__send__(:append_features, 1) }
+end
+
 assert('Module#prepend calls prepend_features') do
   log = []
   m = Module.new do
@@ -506,6 +585,22 @@ assert('Kernel#extend calls extend_object') do
   o.extend(m)
   assert_equal [:extend_object, :extended], log
   assert_equal :ext, o.hi
+end
+
+assert('include, prepend and extend check all their arguments first') do
+  m = Module.new
+  [:include, :prepend, :extend].each do |name|
+    c = Class.new
+    assert_raise(ArgumentError) { c.__send__(name) }
+    # none takes effect when one is refused
+    [[1, m], [m, 1], [String, m], [nil, m]].each do |args|
+      assert_raise(TypeError) { c.__send__(name, *args) }
+      assert_false c.include?(m)
+      assert_false m === c
+    end
+    assert_same c, c.__send__(name, m, Module.new)
+  end
+  assert_raise(ArgumentError) { :sym.extend }
 end
 
 assert('Module#include?', '15.2.2.4.28') do
@@ -985,6 +1080,28 @@ end
     assert_equal(expected, obj.m1)
   end
 
+  assert('Module#prepend and constants') do
+    m = Module.new
+    m.const_set(:X, :m)
+    m.const_set(:Y, :m)
+    c = Class.new { prepend m }
+    c.const_set(:X, :c)
+    # the constants of the class itself come first
+    assert_equal :c, c::X
+    assert_equal :c, c.const_get(:X)
+    assert_equal :m, c::Y
+    # from a subclass the ones of the prepended module do
+    assert_equal :m, Class.new(c)::X
+
+    n = Module.new { prepend m }
+    n.const_set(:X, :n)
+    assert_equal :n, n::X
+    assert_equal :m, Class.new { include n }::X
+
+    c.__send__(:remove_const, :X)
+    assert_equal :m, c::X
+  end
+
   assert('Module#prepend result') do
     module TestPrepended; end
     module TestPrependResult
@@ -1031,6 +1148,69 @@ end
     assert_kind_of(b, c.new, bug8357)
   end
 
+  assert('Module#prepend a module that is already included') do
+    m = Module.new { def foo; [:m] + (defined?(super) ? super : []); end }
+    c = Class.new {
+      include m
+      def foo; [:c] + super; end
+    }
+    assert_equal [:c, :m], c.new.foo
+    c.prepend m
+    assert_equal [m, c, m], c.ancestors.first(3)
+    assert_equal [:m, :c, :m], c.new.foo
+    # but not twice
+    c.prepend m
+    assert_equal [m, c, m, Object], c.ancestors.first(4)
+  end
+
+  assert('Module#prepend to a module that is already in use') do
+    a = labeled_module('a') { def x; [:a, *super]; end }
+    b = labeled_module('b') { def x; [:b, *super]; end }
+    m = labeled_module('m') { def x; [:m]; end }
+    n = labeled_module('n') { def x; [:n, *super]; end }
+    c = labeled_class('c') { def x; [:c, *super]; end; include m; include n }
+    d = labeled_class('d') { def x; [:d, *super]; end; include m; prepend n }
+    e = labeled_class('e') { extend m }
+    f = labeled_class('f', e) { def self.x; [:f, *super]; end }
+    o = Object.new.extend(m)
+
+    # right in front of the module, wherever it is
+    m.prepend a
+    assert_equal [c, n, a, m], c.ancestors.first(4)
+    assert_equal [:c, :n, :a, :m], c.new.x
+    assert_equal [n, d, a, m], d.ancestors.first(4)
+    assert_equal [:n, :d, :a, :m], d.new.x
+
+    # and in singleton classes, once for a class and its subclass
+    assert_equal [:a, :m], o.x
+    assert_equal [:a, :m], e.x
+    assert_equal [:f, :a, :m], f.x
+
+    # in front of what was prepended before
+    m.prepend b
+    assert_equal [b, a, m], m.ancestors
+    assert_equal [:c, :n, :b, :a, :m], c.new.x
+    assert_equal [:n, :d, :b, :a, :m], d.new.x
+    assert_equal [:b, :a, :m], o.x
+    assert_equal [:f, :b, :a, :m], f.x
+
+    # not again when the class has them in another order
+    i = labeled_module('i') { def x; [:i, *super]; end }
+    j = labeled_module('j')
+    k = labeled_module('k') { def x; [:k]; end; prepend i; prepend j }
+    l = labeled_class('l') { prepend i }
+    j.prepend i
+    l.include k
+    2.times { k.prepend j }
+    assert_equal [:i, :i, :k], l.new.x
+
+    # a superclass that has one of them doesn't get the module itself
+    g = labeled_class('g') { extend b }
+    h = labeled_class('h', g) { extend m }
+    assert_true h.kind_of?(m)
+    assert_false g.kind_of?(m)
+  end
+
   assert 'Module#prepend + Class#ancestors' do
     bug6658 = '[ruby-core:45919]'
     m = labeled_module("m")
@@ -1061,8 +1241,9 @@ end
     assert_equal([c2, m0, m1, m2, c0], c2.ancestors[0, 5], bug6662)
     assert_equal([:c2, :m0, :m1, :m2, :c0], c2.new.x)
     #
+    # as of CRuby 3.1 [Bug #17423]
     m3 = labeled_module("m3") { include m1; prepend m1 }
-    assert_equal([m3, m0, m1], m3.ancestors)
+    assert_equal([m0, m1, m3, m0, m1], m3.ancestors)
     m3 = labeled_module("m3") { prepend m1; include m1 }
     assert_equal([m0, m1, m3], m3.ancestors)
     m3 = labeled_module("m3") { prepend m1; prepend m1 }
@@ -1230,6 +1411,16 @@ end
       m.module_eval { remove_method :foo }
       assert_raise(NoMethodError) { c.new.foo }
     end
+  end
+
+  assert 'Module#private keeps the method of a class a module is prepended to' do
+    m = Module.new { def foo; [:prepended, *super]; end }
+    a = Class.new { def foo; [:base]; end }
+    c = Class.new(a) { def foo; [:own, *super]; end; prepend m; private :foo }
+    assert_equal [:prepended, :own, :base], c.new.foo
+
+    d = Class.new(a) { prepend m; private :foo }
+    assert_equal [:prepended, :base], d.new.foo
   end
 # @!endgroup prepend
 
@@ -1411,8 +1602,46 @@ assert('method_missing is dispatched regardless of its visibility') do
   end
   assert_equal [:baz, [3]], ProtMissingTest.new.baz(3)
 
-  # an explicit call to `method_missing` itself is still checked
-  assert_raise(NoMethodError) { PrivMissingTest.new.method_missing(:x) }
+  # an explicit call to `method_missing` is itself out of reach, and is handed to it
+  assert_equal [:method_missing, [:x]], PrivMissingTest.new.method_missing(:x)
+end
+
+assert('method_missing is given a call that visibility rejects') do
+  class VisMissingTest
+    def method_missing(name, *args, **opts, &blk)
+      [name, args, opts, blk ? blk.call : nil]
+    end
+
+    def own; [priv, self.priv]; end
+    def prot_of(o); o.prot; end
+
+    protected def prot; :prot; end
+    private def priv(*a); :priv; end
+    private def +(o); :plus; end
+    private def []=(i, v); :aset; end
+  end
+
+  o = VisMissingTest.new
+  assert_equal [:priv, [1], {a: 2}, 3], o.priv(1, a: 2) { 3 }
+  assert_equal [:priv, (1..20).to_a, {}, nil], o.priv(*(1..20))
+  assert_equal [:prot, [], {}, nil], o.prot
+  assert_equal [:+, [1], {}, nil], o + 1
+  assert_equal 2, (o[1] = 2)
+
+  # one that is within reach is called
+  assert_equal [:priv, :priv], o.own
+  assert_equal :prot, o.prot_of(VisMissingTest.new)
+  assert_equal :priv, o.__send__(:priv)
+
+  class VisMissingSuperTest
+    def method_missing(name, *args); super; end
+    protected def prot; end
+    private def priv; end
+  end
+  o = VisMissingSuperTest.new
+  assert_raise_with_message(NoMethodError, "private method 'priv' called for VisMissingSuperTest") { o.priv }
+  assert_raise_with_message(NoMethodError, "protected method 'prot' called for VisMissingSuperTest") { o.prot }
+  assert_raise_with_message(NoMethodError, "undefined method 'none' for VisMissingSuperTest") { o.none }
 end
 
 assert('method visibility with meta programming') do
@@ -1576,6 +1805,38 @@ assert('shared empty iv_tbl (prepend)') do
   assert_equal 1, c::CONST1
   m2::CONST2 = 2
   assert_equal 2, c::CONST2
+end
+
+assert('constant lookup: the body of a singleton class run for several objects') do
+  mod = Module.new do
+    def self.included(base)
+      class << base
+        LIST = []
+        def list; LIST; end
+        def list_in_block; [1].map { [1].map { LIST } }[0][0]; end
+      end
+    end
+  end
+  a = Class.new { include mod }
+  b = Class.new { include mod }
+  a.list << 1
+  assert_equal [[1], []], [a.list, b.list]
+  assert_equal [[1], []], [a.list_in_block, b.list_in_block]
+  assert_same a.list, a.list_in_block
+
+  # the constants of the object's class
+  c1 = Class.new
+  c2 = Class.new
+  c1.const_set(:NAME, 1)
+  c2.const_set(:NAME, 2)
+  objs = [c1, c2, c1].map do |c|
+    o = c.new
+    class << o
+      def name; NAME; end
+    end
+    o
+  end
+  2.times { assert_equal [1, 2, 1], objs.map(&:name) }
 end
 
 assert('constant lookup #6506') do
@@ -2108,4 +2369,42 @@ assert('Module#private_constant on a frozen module') do
   assert_raise(FrozenError) { c.__send__(:public_constant, :X) }
   assert_raise(FrozenError) { c.__send__(:deprecate_constant, :X) }
   assert_equal 1, c::X
+end
+
+assert('Module#to_s of a class nested two levels in a module named later') do
+  n = Module.new
+  n::A = Module.new
+  n::A::B = Class.new
+  n::A::B::C = Class.new
+  assert_equal "#<Module:", n::A::B.to_s[0, 9]
+  assert_equal "::A::B::C", n::A::B::C.to_s[-9, 9]
+  ModuleNamedLater = n
+  assert_equal "ModuleNamedLater::A", n::A.to_s
+  assert_equal "ModuleNamedLater::A::B", n::A::B.to_s
+  assert_equal "ModuleNamedLater::A::B::C", n::A::B::C.to_s
+end
+
+assert('a module whose initialize does not call super') do
+  c = Class.new(Module) { def initialize(x); @x = x; end }
+
+  # methods defined after the module went into a class
+  m = c.new(1)
+  included = Class.new { include m }
+  m.define_method(:a) { :ok }
+  assert_equal :ok, included.new.a
+
+  m = c.new(1)
+  prepended = Class.new { prepend m; def a; :orig; end }
+  m.define_method(:a) { :ok }
+  assert_equal :ok, prepended.new.a
+
+  m = c.new(1)
+  o = Object.new.extend(m)
+  m.define_method(:a) { :ok }
+  assert_equal :ok, o.a
+
+  m = Module.allocate
+  included = Class.new { include m }
+  m.define_method(:a) { :ok }
+  assert_equal :ok, included.new.a
 end

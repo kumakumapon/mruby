@@ -19,6 +19,7 @@ class Thread
   @finished = []
   @main = nil
   @main_on_task = false
+  @child_main = nil             # in a child a thread forked, that thread
   @watchdog = nil
   @watchdog_main = nil
   @old_dogs = []
@@ -65,6 +66,42 @@ class Thread
       m.include?("C function boundary") || m.include?("synchronous execution")
     end
 
+    # Root context: one scheduler step (Thread.__step). The task it ran may
+    # have forked, and this may be the child now.
+    def __root_step
+      ran = __step
+      Thread.__end_with_child_main
+      ran
+    end
+
+    # In a child, called by Thread.__fork (C) before any task switch: when a
+    # thread forked, the program on the root context is not to go on here.
+    # There is none when the main program is a task: what runs on the root
+    # context then is the at_exit blocks of the child itself.
+    def __note_child_main
+      @child_main = current if __on_task? && (@child_main || !@main_on_task)
+    end
+
+    # Root context: nothing, but in a child that a thread forked. There the
+    # program here is the parent's main thread, which the child does not
+    # have, so it goes no further. It runs the forking thread, the child's
+    # main thread, to its end, and the process ends with it. Any step may
+    # fork again, and the child of that has another main thread.
+    def __end_with_child_main
+      return unless @child_main
+      failure = nil
+      until @child_main.__task_done?
+        next if __step
+        # as in __wait_until: a false step may have ended a task
+        next if @child_main.__task_done? || __live_tasks?
+        failure = ThreadError.new("No live threads left. Deadlock?")
+        break
+      end
+      failure ||= @child_main.__failure
+      @child_main = nil          # an at_exit block may wait
+      __end_process(failure)
+    end
+
     # Root context: step the scheduler until the block answers truthy, or
     # until the deadline (from __deadline) passes. With no deadline and no
     # task left that could change anything, the wait would never end.
@@ -74,7 +111,7 @@ class Thread
         v = yield
         return v if v
         return nil if deadline && __expired?(deadline)
-        next if __step
+        next if __root_step
         # Nothing ran, or a task ran and ended with nil (the scheduler answers
         # both the same): ask again before calling it a deadlock.
         v = yield
@@ -106,7 +143,7 @@ class Thread
         @root_woken = false      # before the step: a wakeup made in it counts
         main.__sleeping = true   # so other threads see it as stopped
         begin
-          __step                 # sleep(0) gives way once, as it does on a task
+          __root_step            # sleep(0) gives way once, as it does on a task
           __wait_until(ms ? [Task.tick, ms] : nil) { @root_woken }
         ensure
           main.__sleeping = false
@@ -192,16 +229,32 @@ class Thread
 
     # The main thread is the program's own task, adopted on first use. When
     # it was a task and that task ended, the next program in this VM is the
-    # main thread now.
+    # main thread now. The root context is not another program but what that
+    # one left to run after it, its at_exit blocks: the same thread goes on.
     def __main!
       main = @main
-      if main.nil? || (@main_on_task && main.__ended_task?)
+      if main && __main_task_left? && main.__ended_task?
+        @by_task.delete(main.__task)
+        @main_on_task = false
+        main.__go_on_at_root
+        @by_task[main.__task] = main
+        # the threads made so far end with the task, which its watchdog may
+        # not have seen to yet; __kill_all passes over those made from here on
+        __kill_all(main)
+      elsif main.nil? || (@main_on_task && main.__ended_task?)
         @by_task.delete(main.__task) if main
         @main_on_task = __on_task?
         task = Task.current
         main = @main = (@by_task[task] || __adopt(task))
       end
       main
+    end
+
+    # On the root context, whether the main thread was last a task's and is
+    # to go on here once that ended. In a child that a thread forked, the
+    # program here is another one.
+    def __main_task_left?
+      @main_on_task && !@child_main && !__on_task?
     end
 
     # the main thread as recorded, without adopting one
@@ -272,9 +325,20 @@ class Thread
       main_task = main.__task
       @watchdog_main = main
       @watchdog = Task.new(name: "Thread watchdog", priority: 0) do
+        Thread.__note_watchdog(main)
         main_task.join
         Thread.__kill_all(main)
       end
+    end
+
+    # The watchdog itself, first of all. It runs as soon as it is made, and
+    # another thread may run next and fork before __watch has stored it. The
+    # child must know of the watchdog then, to end it: the copy would take
+    # the end of the main thread there for that of the program, and kill the
+    # forking thread. One retired before it first ran has a successor there
+    # already, for another main thread.
+    def __note_watchdog(main)
+      @watchdog = Task.current if @watchdog_main.equal?(main)
     end
 
     # A watchdog no longer current is closed once dormant; one still ending
@@ -300,14 +364,143 @@ class Thread
       end
     end
 
-    # End the threads a main program made
+    # The tasks a child of fork must not run, which Thread.__fork (C)
+    # suspends there: every thread's but the current one's, and the
+    # watchdogs, as __after_fork_child ends them; not those that ended.
+    # Thread.__fork asks for them just before the fork, under its C call,
+    # where no other thread can run and make another.
+    def __tasks_to_hold
+      me = current
+      tasks = [] #: Array[Task]
+      threads = @by_task.values
+      i = 0
+      n = threads.size
+      while i < n
+        th = threads[i]
+        __hold_task(tasks, th.__task) unless th.equal?(me)
+        i += 1
+      end
+      dogs = @old_dogs
+      i = 0
+      n = dogs.size
+      while i < n
+        __hold_task(tasks, dogs[i])
+        i += 1
+      end
+      dog = @watchdog
+      __hold_task(tasks, dog) if dog
+      tasks
+    end
+
+    def __hold_task(tasks, task)
+      return unless task
+      begin
+        tasks.push(task) unless task.status == :DORMANT
+      rescue ArgumentError
+        # gone already
+      end
+    end
+
+    # After fork(2), in the child: only the forking thread lives on, as in
+    # CRuby. The other threads' tasks are the parent's, copied with the
+    # process, and never run here: each ends now, without its ensure
+    # clauses (the parent's thread runs those), and reads as killed. The
+    # forking thread is the child's main thread.
+    #
+    # Ending a task wakes the tasks joined on it, and a woken task of a
+    # higher priority would run before this method returns: the old main
+    # thread's watchdog, which ends that program's threads, the forking
+    # one among them. So every task is first taken out of its wait queue
+    # (suspended), the watchdogs included, and only then ended; nothing is
+    # left to wake. Inside a synchronous execution the scheduler is locked
+    # and refuses both: the threads then only read as killed, and their
+    # tasks stay until the process ends.
+    def __after_fork_child
+      me = current
+      others = [] #: Array[Thread]
+      threads = @by_task.values
+      i = 0
+      n = threads.size
+      while i < n
+        th = threads[i]
+        others.push(th) unless th.equal?(me)
+        i += 1
+      end
+      dogs = @old_dogs
+      dog = @watchdog
+      dogs.push(dog) if dog
+      @old_dogs = []
+      @watchdog = nil
+      @watchdog_main = nil
+      tasks = [] #: Array[Task]
+      i = 0
+      n = others.size
+      while i < n
+        task = others[i].__task
+        tasks.push(task) if task
+        i += 1
+      end
+      i = 0
+      n = dogs.size
+      while i < n
+        tasks.push(dogs[i])
+        i += 1
+      end
+      schedulable = true
+      i = 0
+      n = tasks.size
+      while i < n
+        task = tasks[i]
+        begin
+          task.suspend unless task.status == :DORMANT
+        rescue ArgumentError
+          # gone already
+        rescue RuntimeError => e
+          raise e unless __unschedulable?(e)
+          schedulable = false
+        end
+        i += 1
+      end
+      if schedulable
+        i = 0
+        while i < n
+          task = tasks[i]
+          begin
+            task.terminate unless task.status == :DORMANT
+          rescue ArgumentError
+          end
+          i += 1
+        end
+        i = 0
+        n = dogs.size
+        while i < n
+          __retire_dog(dogs[i])
+          i += 1
+        end
+      end
+      i = 0
+      n = others.size
+      while i < n
+        others[i].__ended_in_child
+        i += 1
+      end
+      unless me.equal?(@main)
+        __set_main(me)
+        @main_on_task = __on_task?
+      end
+      nil
+    end
+
+    # End the threads a main program made while its task ran. The watchdog
+    # may get here late, when that program has gone on on the root context
+    # and made others.
     def __kill_all(program)
       threads = @by_task.values
       i = 0
       n = threads.size
       while i < n
         th = threads[i]
-        th.kill if th.__program.equal?(program)
+        th.kill if th.__program.equal?(program) && !th.__made_at_root?
         i += 1
       end
     end
@@ -349,7 +542,10 @@ class Thread
       rescue RuntimeError
         nil
       end
-      __check_root(0) unless __on_task?
+      unless __on_task?
+        Thread.__end_with_child_main
+        __check_root(0)
+      end
       nil
     end
 
@@ -431,7 +627,9 @@ class Thread
       end
       # the main thread is adopted once a task could be made: a synchronous
       # execution's temporary task must not become it
-      @program = Thread.__main!
+      program = Thread.__main!
+      @made_at_root = program.__at_root?   # first: __kill_all asks for both
+      @program = program
       # the new task may have run and ended before this line (a timeslice tick)
       Thread.__by_task[@task] = self unless @done
       Thread.__watch
@@ -444,7 +642,9 @@ class Thread
     @task = task
     @owned = false        # a Task this gem did not make is never closed by it
     @program = nil
-    @fiber = task ? Fiber.current : nil   # an adopted task is the current one
+    @at_root = false      # the main thread, moved there: __go_on_at_root
+    @made_at_root = false # a thread that one made since
+    @fiber = task ? Thread.__own_fiber : nil   # an adopted task is the current one
     @done_q = Task::Queue.new
     @wake_q = Task::Queue.new
     @sleeping = false
@@ -468,6 +668,29 @@ class Thread
     @program
   end
 
+  # The main thread, on the root context once its task has ended: alive
+  # again, with its variables, and the locals of its own fiber
+  def __go_on_at_root
+    locals = @locals.delete(@fiber)
+    @task = Task.current
+    @fiber = Thread.__own_fiber
+    @locals[@fiber] = locals if locals
+    @at_root = true
+    @sleeping = false     # a task terminated in its sleep leaves it set
+    @done_q = Task::Queue.new
+    @done = false
+    @killed = false
+    @exception = nil
+  end
+
+  def __at_root?
+    @at_root
+  end
+
+  def __made_at_root?
+    @made_at_root
+  end
+
   # The block runs at the raise mode a new thread has, and the rest holds
   # raises back: the bookkeeping on either side is not cut in half. A raise
   # that comes before the first line ends the task before any of it, which
@@ -479,6 +702,7 @@ class Thread
     Thread.__by_task[task] = self
     fiber = Fiber.current
     fiber.storage = storage if storage
+    Thread.__own_svars(block)
     # locals set on this thread before it ran belong to its own fiber
     @fiber = fiber
     pending = @locals.delete(:pending)
@@ -532,7 +756,14 @@ class Thread
     true
   end
 
+  # Whether the thread has ended. The main thread whose task did goes on on
+  # the root context (Thread.__main!), so for a caller there it has not.
   def __done?
+    Thread.__main! if equal?(Thread.__main) && Thread.__main_task_left?
+    __task_done?
+  end
+
+  def __task_done?
     task = @task
     return @done unless task
     unless @done
@@ -690,6 +921,20 @@ class Thread
   alias terminate kill
   alias exit kill
 
+  # The exception that ended this thread, nil when none did or it was killed
+  def __failure
+    @killed ? nil : @exception
+  end
+
+  # In a forked child, once Thread.__after_fork_child ended this thread's
+  # task (the parent's copy, which never runs here): it reads as killed,
+  # and a join returns
+  def __ended_in_child
+    @killed = true
+    __done?
+    nil
+  end
+
   # set by Thread.__sleep around a root-context sleep, which has no task status
   def __sleeping=(flag)
     @sleeping = flag
@@ -784,6 +1029,7 @@ class Thread
   end
 
   def __locals!
+    key = __locals_key   # first: it may move the entry of a fiber that ended
     locals = @locals
     fibers = locals.keys
     i = 0
@@ -793,7 +1039,7 @@ class Thread
       locals.delete(f) if f.is_a?(Fiber) && !f.alive?
       i += 1
     end
-    locals[__locals_key] ||= {}
+    locals[key] ||= {}
   end
 
   def [](key)
@@ -821,7 +1067,7 @@ class Thread
     return locals[k] if locals.key?(k)
     return yield(key) if block_given?
     return default[0] unless default.empty?
-    Kernel.raise KeyError, "key not found: #{key.inspect}"
+    Kernel.raise KeyError.new("key not found: #{key.inspect}", receiver: self, key: key)
   end
 
   def thread_variable_get(key)

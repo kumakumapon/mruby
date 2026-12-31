@@ -279,7 +279,35 @@ mrb_static_assert(MRB_GC_RED <= GC_COLOR_MASK);
 #define is_dead(s, o) (((o)->gc_color & other_white_part(s) & GC_WHITES) || (o)->tt == MRB_TT_FREE)
 
 static size_t incremental_gc_finish(mrb_state *mrb, mrb_gc *gc);
+static void gc_cycle_reset(mrb_state *mrb, mrb_gc *gc);
 static size_t incremental_gc_run(mrb_state *mrb, mrb_gc *gc);
+static void gc_malloc_step(mrb_state *mrb, mrb_gc *gc, size_t len);
+
+#if MRB_INT_MAX > SIZE_MAX
+# define GC_MALLOC_INCREASE_MAX SIZE_MAX
+#else
+# define GC_MALLOC_INCREASE_MAX ((size_t)MRB_INT_MAX)
+#endif
+
+static inline void
+gc_malloc_charge(mrb_gc *gc, size_t bytes)
+{
+  if (bytes >= GC_MALLOC_INCREASE_MAX ||
+      gc->malloc_increase > GC_MALLOC_INCREASE_MAX - bytes) {
+    gc->malloc_increase = GC_MALLOC_INCREASE_MAX;
+  }
+  else {
+    gc->malloc_increase += bytes;
+  }
+}
+
+/* A collection has answered the pressure of malloc_increase */
+static inline void
+gc_malloc_clear(mrb_gc *gc)
+{
+  gc->malloc_since_major += gc->malloc_increase;
+  gc->malloc_increase = 0;
+}
 
 MRB_API void*
 mrb_realloc_simple(mrb_state *mrb, void *p,  size_t len)
@@ -310,21 +338,31 @@ mrb_realloc_simple(mrb_state *mrb, void *p,  size_t len)
          Without this an allocation failure while parked in SWEEP raised
          NoMemoryError even though free slots were about to be produced.
          Also matters when GC steps are driven off the allocation path
-         (auto_step off) and the heap can be parked in SWEEP for a while. */
+         (auto_step off) and the heap can be parked in SWEEP for a while.
+
+         The cycle ends here, so its bookkeeping is due as well. With `full`
+         left set, the next cycle would be another major one over a heap that
+         is still black: its root scan drops the gray stack, and an object a
+         write barrier had put there survives while what it refers to is
+         freed. */
       incremental_gc_finish(mrb, &mrb->gc);
+      gc_cycle_reset(mrb, &mrb->gc);
+      p2 = mrb_basic_alloc_func(p, len);
     }
-    else {
+    if (!p2) {
+      /* The sweep, if there was one, has left what became garbage since its
+         mark phase; a new cycle is safe now. */
       mrb_full_gc(mrb);
+      p2 = mrb_basic_alloc_func(p, len);
     }
-    p2 = mrb_basic_alloc_func(p, len);
   }
 
   if (p2 && len > 0) {
-    mrb->gc.malloc_increase += len;
+    gc_malloc_charge(&mrb->gc, len);
     if (p == NULL &&
         mrb->gc.malloc_threshold > 0 &&
         mrb->gc.malloc_increase >= mrb->gc.malloc_threshold &&
-        !mrb->gc.collecting &&
+        !mrb->gc.collecting && mrb->c && /* there are roots to mark */
         !mrb->gc.disabled && !mrb->gc.iterating && mrb->gc.auto_step) {
       /* Only a fresh allocation (p == NULL) may drive the collector here. A
          realloc (p != NULL) has just freed the caller's old block, but the
@@ -357,8 +395,7 @@ mrb_realloc_simple(mrb_state *mrb, void *p,  size_t len)
          mrb_incremental_gc) so malloc_increase is not cleared for a call
          that would no-op -- the GC task reads malloc_increase as a byte
          pressure signal. */
-      mrb->gc.malloc_increase = 0;
-      mrb_incremental_gc(mrb);
+      gc_malloc_step(mrb, &mrb->gc, len);
     }
   }
 
@@ -616,6 +653,28 @@ mrb_static_assert((intmax_t)(MRB_GC_MALLOC_THRESHOLD) >= 0
 #define is_major_gc(gc) (is_generational(gc) && (gc)->full)
 #define is_minor_gc(gc) (is_generational(gc) && !(gc)->full)
 
+/* Live external-memory threshold for triggering a full GC: max(floor, 2 *
+   ext_survived).  The floor is 4 * malloc_threshold (64 MiB by default),
+   scaling by one malloc_threshold per 12 heap pages on large heaps up to a cap
+   of 16 * malloc_threshold (256 MiB by default) so scan cost stays bounded
+   without letting the floor itself exceed an embedded device's memory. */
+#define GC_EXT_LIVE_UNIT ((size_t)12 * MRB_HEAP_PAGE_SIZE)
+
+static size_t
+gc_ext_threshold(const mrb_gc *gc)
+{
+  size_t thresh = gc->malloc_threshold;
+  size_t ref_live = gc->live_after_mark ? gc->live_after_mark : gc->live;
+  size_t units = ref_live / GC_EXT_LIVE_UNIT;
+  size_t floor_bytes, doubled;
+
+  if (units < 4) units = 4;
+  else if (units > 16) units = 16;
+  floor_bytes = (thresh > SIZE_MAX / units) ? SIZE_MAX : thresh * units;
+  doubled = (gc->ext_survived > SIZE_MAX / 2) ? SIZE_MAX : gc->ext_survived * 2;
+  return (doubled > floor_bytes) ? doubled : floor_bytes;
+}
+
 void
 mrb_gc_init(mrb_state *mrb, mrb_gc *gc)
 {
@@ -821,6 +880,24 @@ gc_defer_step(mrb_state *mrb, mrb_gc *gc)
 #define gc_defer_step(mrb, gc) FALSE
 #endif
 
+/* Reclaim for an allocation that found no free slot, by a minor collection
+   where the collector is between minor cycles. FALSE, with nothing done, where
+   it is not: the caller then runs a full collection. */
+static mrb_bool
+gc_reclaim_minor(mrb_state *mrb, mrb_gc *gc)
+{
+  if (!mrb->c || gc->disabled || gc->iterating) return FALSE;
+  if (!is_minor_gc(gc) || gc->state != MRB_GC_STATE_ROOT) return FALSE;
+#ifdef MRB_GC_PROFILE
+  uint64_t prof_t0 = gc_prof_enter(gc, &gc->prof_sync);
+#endif
+  incremental_gc_run(mrb, gc);
+#ifdef MRB_GC_PROFILE
+  gc_prof_leave(gc, prof_t0);
+#endif
+  return TRUE;
+}
+
 /* Core allocation without type validation.
    Used internally by mrb_proc_new, mrb_env_new, etc. */
 struct RBasic*
@@ -916,9 +993,28 @@ mrb_obj_alloc_core(mrb_state *mrb, enum mrb_vtype ttype, struct RClass *cls)
       if (gc->live_after_mark + slack < capacity &&
           (gc->reclaim_hold == 0 || capacity >= gc->reclaim_hold + gc->reclaim_hold/2)) {
         size_t before = gc->live;
-        mrb_full_gc(mrb);
+        size_t enough = slack;
+        /* What fills the heap between two collections is mostly young, and a
+           minor collection frees that for the price of marking the young
+           objects alone. A full one here marks every live object each time
+           the slack, a tenth of the heap, is used up: once the live set is
+           past a few pages the slots run out long before gc_debt asks for a
+           collection, so every collection would be this one and the
+           generational mode would never get to run a minor cycle. The major
+           collections still come from oldgen_threshold, which
+           incremental_gc_run() checks after the minor cycle.
+
+           The free space a minor collection is asked to refill is about the
+           slack itself, and what it frees is that less what survived, so it
+           is held to half of the slack, not all of it. */
+        if (gc_reclaim_minor(mrb, gc)) {
+          enough = slack/2;
+        }
+        else {
+          mrb_full_gc(mrb);
+        }
         size_t freed = before > gc->live ? before - gc->live : 0;
-        gc->reclaim_hold = freed < slack ? capacity : 0;
+        gc->reclaim_hold = freed < enough ? capacity : 0;
       }
     }
     if (gc->free_heaps == NULL) {
@@ -975,6 +1071,19 @@ mrb_obj_alloc(mrb_state *mrb, enum mrb_vtype ttype, struct RClass *cls)
   return mrb_obj_alloc_core(mrb, ttype, cls);
 }
 
+/* A white string or array gets marked, see gc_old_buffers_p() */
+static inline void
+gc_count_buffer(mrb_gc *gc, struct RBasic *obj)
+{
+  if (obj->tt == MRB_TT_STRING) {
+    struct RString *s = (struct RString*)obj;
+    if (!RSTR_NOFREE_P(s) && !RSTR_FSHARED_P(s)) gc->marked_bytes += RSTR_LEN(s);
+  }
+  else if (obj->tt == MRB_TT_ARRAY) {
+    gc->marked_bytes += ARY_LEN((struct RArray*)obj) * sizeof(mrb_value);
+  }
+}
+
 static inline void
 add_gray_list(mrb_gc *gc, struct RBasic *obj)
 {
@@ -983,6 +1092,7 @@ add_gray_list(mrb_gc *gc, struct RBasic *obj)
     abort();
   }
 #endif
+  gc_count_buffer(gc, obj);
   paint_gray(obj);
   if (gc->gray_stack_top < MRB_GRAY_STACK_SIZE) {
     gc->gray_stack[gc->gray_stack_top++] = obj;
@@ -1044,6 +1154,7 @@ mark_context(mrb_state *mrb, struct mrb_context *c)
       }
     }
   }
+  mrb_gc_mark(mrb, (struct RBasic*)c->errinfo);
   /* mark fibers */
   mrb_gc_mark(mrb, (struct RBasic*)c->fib);
   if (c->prev) {
@@ -1303,6 +1414,7 @@ mrb_gc_mark(mrb_state *mrb, struct RBasic *obj)
        recurse to, so this one goes by the gray list */
     if (MRB_FLAG_TEST(obj, MRB_FL_HAS_GIV)) break;
     /* most strings have no children; handle fshared inline */
+    gc_count_buffer(&mrb->gc, obj);
     paint_black(obj);
     mrb_gc_mark(mrb, (struct RBasic*)obj->c);
     if (RSTR_FSHARED_P(obj)) {
@@ -1350,8 +1462,10 @@ obj_free(mrb_state *mrb, struct RBasic *obj, mrb_bool end)
   case MRB_TT_SCLASS:
     mrb_gc_free_mt(mrb, (struct RClass*)obj);
     mrb_gc_free_iv(mrb, (struct RObject*)obj);
-    if (!end)
+    if (!end) {
       mrb_mc_clear_by_class(mrb, (struct RClass*)obj);
+      mrb_const_cache_forget_class(mrb, (struct RClass*)obj);
+    }
     break;
   case MRB_TT_ICLASS:
     if (MRB_FLAG_TEST(obj, MRB_FL_CLASS_IS_ORIGIN))
@@ -1502,6 +1616,7 @@ root_scan_phase(mrb_state *mrb, mrb_gc *gc)
   if (!is_minor_gc(gc)) {
     gc->gray_stack_top = 0;
     gc->gray_overflow = FALSE;
+    gc->gray_rescan = NULL;
   }
 
   mrb_gc_mark_gv(mrb);
@@ -1554,19 +1669,30 @@ root_scan_phase(mrb_state *mrb, mrb_gc *gc)
 #endif
 }
 
+/* gray objects may be left in the heap, off the gray stack */
+#define gray_pending(gc) ((gc)->gray_overflow || (gc)->gray_rescan)
+
+/* Refills the empty gray stack from the heap.  A pass that fills the stack
+   stops there, and the next call resumes at that page instead of the first
+   one, so a pass walks the heap once however small the stack is.  An
+   overflow during a pass starts another pass after it. */
 static void
 gc_gray_rescan(mrb_state *mrb, mrb_gc *gc)
 {
-  mrb_heap_page *page = gc->heaps;
+  mrb_heap_page *page = gc->gray_rescan;
 
-  gc->gray_overflow = FALSE;
+  if (page == NULL) {
+    if (!gc->gray_overflow) return;
+    gc->gray_overflow = FALSE;
+    page = gc->heaps;
+  }
   while (page) {
     RVALUE *p = page->objects;
     RVALUE *e = p + MRB_HEAP_PAGE_SIZE;
     for (; p < e; p++) {
       if (is_gray(&p->as.basic) && p->as.basic.tt != MRB_TT_FREE) {
         if (gc->gray_stack_top >= MRB_GRAY_STACK_SIZE) {
-          gc->gray_overflow = TRUE;
+          gc->gray_rescan = page;
           return;
         }
         gc->gray_stack[gc->gray_stack_top++] = &p->as.basic;
@@ -1574,6 +1700,7 @@ gc_gray_rescan(mrb_state *mrb, mrb_gc *gc)
     }
     page = page->next;
   }
+  gc->gray_rescan = NULL;
 }
 
 static void
@@ -1583,7 +1710,7 @@ gc_mark_gray_list(mrb_state *mrb, mrb_gc *gc) {
       struct RBasic *obj = gc->gray_stack[--gc->gray_stack_top];
       gc_mark_children(mrb, gc, obj);
     }
-    if (!gc->gray_overflow) break;
+    if (!gray_pending(gc)) break;
     gc_gray_rescan(mrb, gc);
   }
 }
@@ -1598,7 +1725,7 @@ incremental_marking_phase(mrb_state *mrb, mrb_gc *gc, size_t limit)
       struct RBasic *obj = gc->gray_stack[--gc->gray_stack_top];
       tried_marks += gc_mark_children(mrb, gc, obj);
     }
-    else if (gc->gray_overflow) {
+    else if (gray_pending(gc)) {
       gc_gray_rescan(mrb, gc);
       if (gc->gray_stack_top == 0) break;
     }
@@ -1620,7 +1747,7 @@ clear_error_object(mrb_state *mrb, struct RObject *obj)
   mrb_gc_free_iv(mrb, obj);
   struct RException *err = (struct RException*)obj;
   err->iv = NULL;
-  err->mesg = NULL;
+  mrb_gc_mark(mrb, err->mesg); /* set once in mrb_init_exception(); keep it */
   err->backtrace = NULL;
 }
 
@@ -1656,6 +1783,12 @@ final_marking_phase(mrb_state *mrb, mrb_gc *gc)
   /* replaced without a write barrier, as mrb->exc is */
   mrb_gc_mark(mrb, (struct RBasic*)mrb->bint_temps);
 #endif
+
+  /* Drain what the re-scan above found before deciding whether the
+     pre-allocated exceptions are unreachable: one held only inside a
+     container first reached by that re-scan is still white here, and
+     would have its live backtrace and instance variables wiped. */
+  gc_mark_gray_list(mrb, gc);
 
   /* mark pre-allocated exception */
   clear_error_object(mrb, mrb->nomem_err);
@@ -1720,6 +1853,8 @@ incremental_sweep_phase(mrb_state *mrb, mrb_gc *gc, size_t limit)
       if (prev) prev->next = next;
       if (gc->heaps == page)
         gc->heaps = page->next;
+      if (gc->gray_rescan == page)
+        gc->gray_rescan = next;
 
       mrb_free(mrb, page);
       page = next;
@@ -1760,7 +1895,7 @@ incremental_gc(mrb_state *mrb, mrb_gc *gc, size_t limit)
     flip_white_part(gc);
     return 0;
   case MRB_GC_STATE_MARK:
-    if (gc->gray_stack_top > 0 || gc->gray_overflow) {
+    if (gc->gray_stack_top > 0 || gray_pending(gc)) {
       size_t tried_marks = incremental_marking_phase(mrb, gc, limit);
 #ifdef MRB_GC_PROFILE
       gc->prof_mark_work_total += tried_marks;
@@ -1931,6 +2066,57 @@ clear_all_old(mrb_state *mrb, mrb_gc *gc)
   /* The gray objects have already been painted as white */
   gc->gray_stack_top = 0;
   gc->gray_overflow = FALSE;
+  gc->gray_rescan = NULL;
+}
+
+/* Whether the old generation may hold enough dead buffers for a major cycle.
+   A minor collection makes the buffer in use at the moment old, however soon
+   that is dropped, and one such object for 16 MiB is too few for
+   oldgen_threshold to notice, so their bytes are counted. A large heap takes
+   long to mark, and waits for 64 bytes per object as well. */
+static mrb_bool
+gc_old_buffers_p(const mrb_gc *gc)
+{
+  return gc->malloc_threshold > 0 &&
+         gc->marked_bytes >= gc->malloc_threshold &&
+         gc->marked_bytes / 64 >= gc->live;
+}
+
+static void
+gc_cycle_reset(mrb_state *mrb, mrb_gc *gc)
+{
+  gc_malloc_clear(gc);
+  mrb_assert(gc->live >= gc->live_after_mark);
+  {
+    mrb_int credit = (mrb_int)((gc->live_after_mark/100) * gc->interval_ratio)
+                   - (mrb_int)gc->live_after_mark;
+    if (credit < (mrb_int)GC_STEP_SIZE) credit = (mrb_int)GC_STEP_SIZE;
+    gc->gc_debt = -credit;
+  }
+
+  if (is_minor_gc(gc) && gc->live <= gc->oldgen_threshold && !gc_old_buffers_p(gc)) {
+    return;                     /* the next cycle is a minor one, too */
+  }
+  gc->malloc_since_major = 0;
+  gc->marked_bytes = 0;
+
+  if (is_major_gc(gc)) {
+    size_t threshold = gc->live_after_mark/100 * MAJOR_GC_INC_RATIO;
+
+    gc->full = FALSE;
+    if (threshold < MAJOR_GC_TOOMANY) {
+      gc->oldgen_threshold = threshold;
+    }
+    else {
+      /* too many objects allocated during incremental GC, */
+      /* instead of increasing threshold, invoke full GC. */
+      mrb_full_gc(mrb);
+    }
+  }
+  else if (is_minor_gc(gc)) {
+    clear_all_old(mrb, gc);
+    gc->full = TRUE;
+  }
 }
 
 /* One unit of incremental GC progress plus the end-of-cycle bookkeeping.
@@ -1961,32 +2147,7 @@ incremental_gc_run(mrb_state *mrb, mrb_gc *gc)
   }
 
   if (gc->state == MRB_GC_STATE_ROOT) {
-    gc->malloc_increase = 0;
-    mrb_assert(gc->live >= gc->live_after_mark);
-    {
-      mrb_int credit = (mrb_int)((gc->live_after_mark/100) * gc->interval_ratio)
-                     - (mrb_int)gc->live_after_mark;
-      if (credit < (mrb_int)GC_STEP_SIZE) credit = (mrb_int)GC_STEP_SIZE;
-      gc->gc_debt = -credit;
-    }
-
-    if (is_major_gc(gc)) {
-      size_t threshold = gc->live_after_mark/100 * MAJOR_GC_INC_RATIO;
-
-      gc->full = FALSE;
-      if (threshold < MAJOR_GC_TOOMANY) {
-        gc->oldgen_threshold = threshold;
-      }
-      else {
-        /* too many objects allocated during incremental GC, */
-        /* instead of increasing threshold, invoke full GC. */
-        mrb_full_gc(mrb);
-      }
-    }
-    else if (is_minor_gc(gc) && gc->live > gc->oldgen_threshold) {
-      clear_all_old(mrb, gc);
-      gc->full = TRUE;
-    }
+    gc_cycle_reset(mrb, gc);
   }
 
   return work;
@@ -2009,6 +2170,35 @@ mrb_incremental_gc(mrb_state *mrb)
   uint64_t prof_t0 = gc_prof_enter(gc, &gc->prof_sync);
 #endif
   incremental_gc_run(mrb, gc);
+#ifdef MRB_GC_PROFILE
+  gc_prof_leave(gc, prof_t0);
+#endif
+}
+
+/* Byte pressure crossed malloc_threshold: collect. One step for that would
+   make the number of dead buffers that wait for the end of a cycle depend on
+   the size of the heap: with 200,000 live objects it takes nearly 300 steps,
+   which is more than 4 GiB of buffers. So each threshold crossed since the
+   cycle began doubles the steps to take, and that one ends at the eighth.
+   `len` is the size of the buffer that crossed it: the object the buffer is
+   for has none yet when it is marked. */
+static void
+gc_malloc_step(mrb_state *mrb, mrb_gc *gc, size_t len)
+{
+  size_t steps = 1;
+
+  gc_malloc_clear(gc);
+  gc->marked_bytes += len;
+  if (gc->step_limit == 0) {    /* else the pause is to be a short one */
+    size_t crossed = gc->malloc_since_major / gc->malloc_threshold;
+    steps <<= crossed < 10 ? crossed : 10;
+  }
+#ifdef MRB_GC_PROFILE
+  uint64_t prof_t0 = gc_prof_enter(gc, &gc->prof_sync);
+#endif
+  do {
+    incremental_gc_run(mrb, gc);
+  } while (--steps > 0 && gc->state != MRB_GC_STATE_ROOT);
 #ifdef MRB_GC_PROFILE
   gc_prof_leave(gc, prof_t0);
 #endif
@@ -2065,6 +2255,9 @@ mrb_full_gc(mrb_state *mrb)
      just reclaimed still charged, and the next fresh allocation could cross
      the threshold on pressure that no longer exists. */
   gc->malloc_increase = 0;
+  gc->malloc_since_major = 0;
+  gc->marked_bytes = 0;
+  gc->ext_survived = gc->ext_bytes;
   {
     mrb_int credit = (mrb_int)((gc->live_after_mark/100) * gc->interval_ratio)
                    - (mrb_int)gc->live_after_mark;
@@ -2090,6 +2283,91 @@ MRB_API void
 mrb_garbage_collect(mrb_state *mrb)
 {
   mrb_full_gc(mrb);
+}
+
+MRB_API void
+mrb_gc_adjust_memory_usage(mrb_state *mrb, ptrdiff_t diff)
+{
+  mrb_gc *gc = &mrb->gc;
+  size_t bytes, ext_thresh;
+
+  if (diff == 0) return;
+  if (diff < 0) {
+    bytes = (size_t)-(diff + 1) + 1;
+    gc->ext_bytes = (bytes >= gc->ext_bytes) ? 0 : gc->ext_bytes - bytes;
+    /* Follow live bytes down so a rolled-back reservation or released spike
+       does not leave the full-GC ceiling elevated. */
+    if (gc->ext_bytes < gc->ext_survived) {
+      gc->ext_survived = gc->ext_bytes;
+    }
+    return;
+  }
+
+  bytes = (size_t)diff;
+
+#if defined(MRB_GC_STRESS) && defined(MRB_DEBUG)
+  if (gc->heaps && !gc->collecting && gc->state != MRB_GC_STATE_SWEEP) {
+    mrb_full_gc(mrb);
+  }
+#endif
+
+  gc->ext_bytes = (gc->ext_bytes > SIZE_MAX - bytes) ? SIZE_MAX : gc->ext_bytes + bytes;
+
+  if (!gc->heaps || gc->collecting || gc->disabled || gc->iterating || !gc->auto_step) {
+    gc_malloc_charge(gc, bytes);
+    return;
+  }
+  if (gc->malloc_threshold == 0) {
+    return;
+  }
+
+  ext_thresh = gc_ext_threshold(gc);
+
+  if (is_minor_gc(gc)) {
+    mrb_bool ran_minor = FALSE;
+    gc_malloc_charge(gc, bytes);
+    if (gc->malloc_increase >= gc->malloc_threshold) {
+      gc->malloc_increase = 0;
+      mrb_incremental_gc(mrb);
+      ran_minor = TRUE;
+    }
+    if (gc->ext_bytes >= ext_thresh) {
+      if (!ran_minor && is_minor_gc(gc) && gc->state == MRB_GC_STATE_ROOT) {
+        gc->malloc_increase = 0;
+        mrb_incremental_gc(mrb);
+      }
+      if (gc->ext_bytes >= gc_ext_threshold(gc)) {
+        mrb_full_gc(mrb);
+      }
+    }
+  }
+  else {
+    /* Advance an active cycle or a small heap at malloc_threshold; on a large
+       heap at ROOT, let ext_bytes drive collection at ext_thresh without
+       leaving malloc_increase primed for the next small mrb_malloc(). */
+    if (gc->state != MRB_GC_STATE_ROOT || gc->live <= GC_EXT_LIVE_UNIT) {
+      gc_malloc_charge(gc, bytes);
+      if (gc->malloc_increase >= gc->malloc_threshold) {
+        gc->malloc_increase = 0;
+        mrb_incremental_gc(mrb);
+      }
+    }
+    if (gc->ext_bytes >= gc_ext_threshold(gc)) {
+      if (gc->state != MRB_GC_STATE_ROOT) {
+#ifdef MRB_GC_PROFILE
+        uint64_t prof_t0 = gc_prof_enter(gc, &gc->prof_sync);
+#endif
+        incremental_gc_finish(mrb, gc);
+        gc_cycle_reset(mrb, gc);
+#ifdef MRB_GC_PROFILE
+        gc_prof_leave(gc, prof_t0);
+#endif
+      }
+      if (gc->ext_bytes >= gc_ext_threshold(gc)) {
+        mrb_full_gc(mrb);
+      }
+    }
+  }
 }
 
 /*
@@ -2330,12 +2608,13 @@ gc_step_limit_set(mrb_state *mrb, mrb_value obj)
  *  incremental GC cycle (0 = disabled, default MRB_GC_MALLOC_THRESHOLD).
  *  Unlike GC.debt (which counts objects), this catches workloads that
  *  allocate few but large malloc-backed payloads (long String/Array
- *  buffers). The ordinary allocation path triggers GC.start's incremental
- *  counterpart once malloc growth reaches this threshold, even in stock
- *  auto_step mode. mruby-task's GC.scheduler_driven does not read the
- *  threshold at all: any byte growth is reason enough to spend idle time
- *  stepping, so 0 stops byte growth from driving collection here but not
- *  there.
+ *  buffers) or report external memory via mrb_gc_adjust_memory_usage().
+ *  The ordinary allocation path triggers GC once byte growth reaches this
+ *  threshold (and scales the full-GC floor for external memory from it),
+ *  even in stock auto_step mode. Setting 0 stops byte growth (including
+ *  mrb_gc_adjust_memory_usage()) from driving collection on the allocation
+ *  path, while mruby-task's GC.scheduler_driven still steps on any byte
+ *  growth during idle time.
  */
 static mrb_value
 gc_malloc_threshold_get(mrb_state *mrb, mrb_value obj)

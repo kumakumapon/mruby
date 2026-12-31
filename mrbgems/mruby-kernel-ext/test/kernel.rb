@@ -1,5 +1,12 @@
 assert('Kernel#fail') do
   assert_raise(RuntimeError) { fail }
+  begin
+    fail RuntimeError, "message", ["line 1", "line 2"]
+  rescue => e
+    assert_equal RuntimeError, e.class
+    assert_equal "message", e.message
+    assert_equal ["line 1", "line 2"], e.backtrace
+  end
 end
 
 assert('Kernel.caller, Kernel#caller') do
@@ -205,6 +212,75 @@ assert('Exception#backtrace_locations') do
   # the locations stay once the backtrace is read
   assert_same e.backtrace, e.backtrace
   assert_equal e.backtrace, e.backtrace_locations.map { |l| l.to_s }
+
+  # the array is the same one each time, as that of backtrace is
+  assert_same locs, e.backtrace_locations
+  loc = e.backtrace_locations.shift
+  assert_not_same loc, e.backtrace_locations.first
+  assert_equal e.backtrace.size - 1, e.backtrace_locations.size
+  (raise e) rescue nil
+  assert_same locs, e.backtrace_locations
+  e.set_backtrace(["a"])
+  assert_nil e.backtrace_locations
+end
+
+assert('Exception#set_backtrace with locations') do
+  skip "backtrace isn't available" if caller(0).empty?
+
+  locs = caller_locations(0)
+  strs = locs.map { |l| l.to_s }
+  e = RuntimeError.new("x")
+  assert_same locs, e.set_backtrace(locs)
+  assert_equal strs, e.backtrace
+  assert_equal strs, e.backtrace_locations.map { |l| l.to_s }
+  assert_same e.backtrace, e.backtrace
+  assert_same e.backtrace_locations, e.backtrace_locations
+  assert_not_same locs, e.backtrace_locations
+
+  # raising it keeps them
+  (raise e) rescue nil
+  assert_equal strs, e.backtrace
+
+  # a part of them, in another order
+  e.set_backtrace([locs[-1], locs[0]])
+  assert_equal [strs[-1], strs[0]], e.backtrace
+  assert_equal [strs[-1], strs[0]], e.backtrace_locations.map { |l| l.to_s }
+
+  # as the third argument of raise
+  e = (raise ArgumentError, "x", locs rescue $!)
+  assert_equal ArgumentError, e.class
+  assert_equal strs, e.backtrace
+
+  # in place of one that has been read
+  e = (raise "x" rescue $!)
+  e.backtrace
+  e.backtrace_locations
+  e.set_backtrace(locs)
+  assert_equal strs, e.backtrace
+  assert_equal strs, e.backtrace_locations.map { |l| l.to_s }
+  e.set_backtrace(["a"])
+  assert_equal ["a"], e.backtrace
+  assert_nil e.backtrace_locations
+
+  [[locs[0], "a"], ["a", locs[0]], locs[0], [1], [nil]].each do |bt|
+    assert_raise(TypeError) { e.set_backtrace(bt) }
+  end
+  assert_equal ["a"], e.backtrace
+  e.set_backtrace([])
+  assert_equal [], e.backtrace
+  assert_raise(FrozenError) { RuntimeError.new("x").freeze.set_backtrace(locs) }
+end
+
+assert('Exception#backtrace_locations once the backtrace is cleared') do
+  skip "backtrace isn't available" if caller(0).empty?
+
+  e = (raise "x" rescue $!)
+  e.backtrace_locations
+  e.set_backtrace(nil)
+  assert_nil e.backtrace_locations
+  def e.again; raise self; end
+  e.again rescue nil
+  assert_equal e.backtrace, e.backtrace_locations.map { |l| l.to_s }
 end
 
 assert('Kernel#__method__') do
@@ -235,6 +311,12 @@ assert('Kernel#__callee__') do
 #  assert_equal(:m4, c.new.m4)
 end
 
+assert('Kernel#Integer of a string that was cut short') do
+  s = "0d10"
+  s.delete_suffix!("d10")
+  assert_equal 0, Integer(s, 10)
+end
+
 assert('Kernel#Integer') do
   assert_operator(26, :eql?, Integer("0x1a"))
   assert_operator(930, :eql?, Integer("0930", 10))
@@ -258,8 +340,25 @@ assert('Kernel#Integer') do
   # most-negative mrb_int must not overflow while being negated (#6948)
   assert_operator(7, :eql?, Integer("111", -2))
   assert_raise(ArgumentError) { Integer("z", -37) }
+  assert_raise(ArgumentError) { Integer(:a, 16) }
+  as_string = Object.new
+  def as_string.to_str; "10"; end
+  assert_equal 16, Integer(as_string, 16)
   skip unless Object.const_defined?(:Float)
   assert_operator(123, :eql?, Integer(123.999))
+end
+
+assert('Kernel#Integer without digits') do
+  ["-", "- ", " + ", "-\n", "0x", "0x ", "-0b ", "+0o\t"].each do |str|
+    assert_raise(ArgumentError, str.inspect) { Integer(str) }
+    assert_nil(Integer(str, exception: false))
+    assert_equal(0, str.to_i(0))
+  end
+  assert_raise(ArgumentError) { Integer("- ", 10) }
+  assert_raise(ArgumentError) { Integer("0x ", 16) }
+  assert_equal(0, Integer("-0 "))
+  assert_equal(0, Integer("0x0 "))
+  assert_raise(ArgumentError) { Float("0x ") } if Object.const_defined?(:Float)
 end
 
 assert('Kernel#Integer with a number too big for mrb_int') do
@@ -300,6 +399,23 @@ assert('Kernel#Integer with the smallest mrb_int') do
   assert_equal(min, "-9223372036854775808x".to_i)
   assert_raise(ArgumentError) { Integer("-9223372036854775808x") }
   assert_raise(ArgumentError) { Integer("-9223372036854775808_") }
+end
+
+assert('Kernel#Float with a sign before a hexadecimal prefix') do
+  skip unless Object.const_defined?(:Float)
+  assert_equal(-16.0, Float("-0x10"))
+  assert_equal(31.0, Float(" +0X1f "))
+  assert_equal("-0.0", Float("-0x0").to_s)
+  ["-0x", "- 0x1", "--0x1", "0x-1", "-0x1g"].each do |str|
+    assert_raise(ArgumentError, str) { Float(str) }
+  end
+end
+
+assert('Kernel#Float names only the string it is given') do
+  skip unless Object.const_defined?(:Float)
+  # a long substring shares the bytes of the string it is taken from
+  e = assert_raise(ArgumentError) { Float(("x" * 128 + "yz")[0, 128]) }
+  assert_equal %[invalid string for float("#{"x" * 128}")], e.message
 end
 
 assert('Kernel#Float') do
@@ -390,6 +506,26 @@ assert('Kernel#Array') do
   assert_equal([1, 2, 3, 4, 5], Array([1, 2, 3, 4, 5]))
   assert_equal([1, 2, 3, 4, 5], Array(1..5))
   assert_equal([[:a, 1], [:b, 2], [:c, 3]], Array({a:1, b:2, c:3}))
+end
+
+assert('Kernel#Array - to_ary comes before to_a') do
+  both = Class.new { def to_ary = [:ary]; def to_a = [:a] }.new
+  assert_equal [:ary], Array(both)
+  only = Class.new { def to_ary = [:ary] }.new
+  assert_equal [:ary], Array(only)
+
+  # nil means that the object is not an array
+  declines = Class.new { def to_ary = nil; def to_a = [:a] }.new
+  assert_equal [:a], Array(declines)
+  neither = Class.new { def to_ary = nil; def to_a = nil }.new
+  assert_equal [neither], Array(neither)
+end
+
+assert('Kernel#Array - a conversion that gives something else') do
+  bad = Class.new { def to_ary = 1; def to_a = [:a] }.new
+  assert_raise(TypeError) { Array(bad) }
+  bad = Class.new { def to_a = 1 }.new
+  assert_raise(TypeError) { Array(bad) }
 end
 
 assert('Kernel#Hash') do

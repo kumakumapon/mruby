@@ -93,6 +93,92 @@ assert('IO#binmode reads line endings as they are') do
   File.open($mrbtest_io_wfname, "w") {}  # other tests expect it empty
 end
 
+assert('the streams of IO.pipe start out of binary mode') do
+  r, w = IO.pipe
+  assert_false r.binmode?
+  assert_false w.binmode?
+  r.close
+  w.close
+end
+
+assert('IO#external_encoding and IO#internal_encoding') do
+  # nil from both without mruby-encoding
+  enc = Object.const_defined?(:Encoding)
+  utf8 = enc ? Encoding::UTF_8 : nil
+  binary = enc ? Encoding::BINARY : nil
+  File.open($mrbtest_io_rfname) do |f|
+    assert_equal utf8, f.external_encoding
+    assert_nil f.internal_encoding
+  end
+  File.open($mrbtest_io_rfname, "rb") { |f| assert_equal binary, f.external_encoding }
+  File.open($mrbtest_io_rfname, "rb:UTF-8") { |f| assert_equal utf8, f.external_encoding }
+  # a stream that can be written and names no encoding: nil, as in CRuby
+  File.open($mrbtest_io_wfname, "w") { |f| assert_nil f.external_encoding }
+  File.open($mrbtest_io_wfname, "r+") { |f| assert_nil f.external_encoding }
+  File.open($mrbtest_io_wfname, "w:UTF-8") { |f| assert_equal utf8, f.external_encoding }
+  File.open($mrbtest_io_wfname, "w") { |f| f.binmode; assert_equal binary, f.external_encoding }
+  r, w = IO.pipe
+  assert_equal utf8, r.external_encoding
+  assert_nil w.external_encoding
+  r.close
+  w.close
+  # a closed stream answers too, as in CRuby
+  f = File.open($mrbtest_io_rfname)
+  f.close
+  assert_equal utf8, f.external_encoding
+  assert_nil f.internal_encoding
+end
+
+assert('IO#set_encoding') do
+  enc = Object.const_defined?(:Encoding)
+  File.open($mrbtest_io_rfname) do |f|
+    assert_same f, f.set_encoding("BINARY")
+    assert_true f.binmode?
+    assert_equal Encoding::BINARY, f.external_encoding if enc
+    # out of binary mode again, as the mode "rb:UTF-8" leaves it
+    f.set_encoding("UTF-8")
+    assert_false f.binmode?
+    # the internal encoding and the options are ignored
+    f.set_encoding("ASCII-8BIT:UTF-8")
+    assert_true f.binmode?
+    assert_nil f.internal_encoding
+    f.set_encoding("utf-8", "UTF-8", invalid: :replace)
+    assert_false f.binmode?
+    f.set_encoding("BOM|UTF-8")
+    assert_false f.binmode?
+    f.set_encoding("US-ASCII")
+    assert_false f.binmode?
+    # a name mruby does not read is ignored, with a warning
+    f.set_encoding("BINARY")
+    f.set_encoding("EUC-JP")
+    assert_true f.binmode?
+    f.set_encoding(nil)
+    assert_false f.binmode?
+    assert_raise(TypeError) { f.set_encoding(1) }
+    f.set_encoding("BINARY")
+    s = f.read
+    assert_equal $mrbtest_io_msg, s
+    assert_equal Encoding::BINARY, s.encoding if enc
+  end
+  File.open($mrbtest_io_wfname, "w") do |f|
+    f.set_encoding("UTF-8")
+    assert_equal Encoding::UTF_8, f.external_encoding if enc
+    f.set_encoding(nil)
+    assert_nil f.external_encoding
+  end
+  # as in CRuby, "BOM|" skips no byte order mark here: only an open does
+  File.open($mrbtest_io_wfname, "wb") { |f| f.write "\xEF\xBB\xBFA" }
+  File.open($mrbtest_io_wfname) do |f|
+    f.set_encoding("BOM|UTF-8")
+    assert_equal 4, f.read.bytesize
+  end
+  File.open($mrbtest_io_wfname, "r:BOM|UTF-8") { |f| assert_equal "A", f.read }
+  File.open($mrbtest_io_wfname, "w") {}  # other tests expect it empty
+  f = File.open($mrbtest_io_rfname)
+  f.close
+  assert_raise(IOError) { f.set_encoding("UTF-8") }
+end
+
 assert('IO reads return byte strings in binary mode and by length') do
   skip unless "\u3042".length == 1   # a UTF-8 build tells the two apart
   data = "a\u00e9\nb\u00e9\n"           # each \u00e9 is two bytes
@@ -438,6 +524,15 @@ assert "IO#read(n, buf)" do
   end
 end
 
+assert('IO#read with nil for a buffer') do
+  IO.open(IO.sysopen($mrbtest_io_rfname)) do |io|
+    assert_equal $mrbtest_io_msg[0, 5], io.read(5, nil)
+    assert_equal '', io.read(0, nil)
+    assert_equal $mrbtest_io_msg[5..-1], io.read(nil, nil)
+    assert_nil io.read(5, nil)
+  end
+end
+
 assert('IO#readchar', '15.2.20.5.15') do
   # almost same as IO#getc
   IO.open(IO.sysopen($mrbtest_io_rfname)) do |io|
@@ -447,6 +542,108 @@ assert('IO#readchar', '15.2.20.5.15') do
     assert_raise(EOFError) do
       io.readchar
     end
+  end
+end
+
+assert('IO#gets, #readline, #readlines and #each with chomp') do
+  path = "#{$mrbtest_io_wfname}.chomp"
+  File.open(path, "wb") { |f| f.write "a\nb\r\n\nc\r" }
+  begin
+    # a "\r" with no "\n" after it is no part of a separator
+    lines = ["a", "b", "", "c\r"]
+    File.open(path, "rb") do |f|
+      assert_equal lines, Array.new(4) { f.gets(chomp: true) }
+      assert_nil f.gets(chomp: true)
+    end
+    File.open(path, "rb") do |f|
+      assert_equal "a\n", f.gets(chomp: false)
+      assert_equal "b", f.readline(chomp: true)
+      assert_equal ["", "c\r"], f.readlines(chomp: true)
+      assert_raise(EOFError) { f.readline(chomp: true) }
+    end
+    File.open(path, "rb") do |f|
+      got = []
+      assert_same f, f.each(chomp: true) { |line| got << line }
+      assert_equal lines, got
+    end
+    if Object.const_defined?(:Enumerator)
+      File.open(path, "rb") { |f| assert_equal lines, f.each_line(chomp: true).to_a }
+    end
+    got = []
+    File.foreach(path, chomp: true, mode: "rb") { |line| got << line }
+    assert_equal lines, got
+    assert_equal lines, IO.readlines(path, chomp: true, mode: "rb")
+
+    # a #gets that takes no option is not handed one unasked
+    klass = Class.new(File) { def gets(sep="\n"); super(sep); end }
+    got = []
+    klass.foreach(path, mode: "rb") { |line| got << line }
+    assert_equal ["a\n", "b\r\n", "\n", "c\r"], got
+
+    # with a separator, only that is taken off
+    File.open(path, "wb") { |f| f.write "aXYb\r\nXYc" }
+    File.open(path, "rb") do |f|
+      assert_equal ["a", "b\r\n", "c"], f.readlines("XY", chomp: true)
+    end
+    File.open(path, "rb") do |f|
+      assert_equal "aXYb\r\nXYc", f.gets(nil, chomp: true)
+    end
+    # and only when the limit leaves room for the whole of it
+    File.open(path, "rb") do |f|
+      assert_equal "aX", f.gets("XY", 2, chomp: true)
+      assert_equal "Yb", f.gets("\n", 2, chomp: true)
+      assert_equal "", f.gets("\n", 2, chomp: true)
+    end
+    File.open(path, "rb") { |f| assert_equal "a", f.gets("XY", 3, chomp: true) }
+
+    # the "\r" and the "\n" on two sides of a buffer boundary (4096 in io.c)
+    File.open(path, "wb") { |f| f.write "#{"x" * 4095}\r\ny" }
+    File.open(path, "rb") do |f|
+      assert_equal "x" * 4095, f.gets(chomp: true)
+      assert_equal "y", f.gets(chomp: true)
+    end
+  ensure
+    File.delete(path)
+  end
+end
+
+assert('IO#gets, #readlines and #each with an empty separator') do
+  path = "#{$mrbtest_io_wfname}.paragraph"
+  begin
+    # any number of empty lines part two paragraphs, over a buffer boundary too
+    File.open(path, "wb") { |f| f.write "\n\na\nb\n\n\n\nc\n#{"\n" * 5000}d" }
+    File.open(path, "rb") do |f|
+      assert_equal "a\nb\n\n", f.gets("")
+      assert_equal "c", f.gets("", chomp: true)
+      assert_equal "d", f.read
+    end
+    File.open(path, "rb") { |f| assert_equal ["a\nb\n\n", "c\n\n", "d"], f.readlines("") }
+    # "\n\n" itself is a separator as any other
+    File.open(path, "wb") { |f| f.write "a\n\n\n\nb" }
+    File.open(path, "rb") { |f| assert_equal ["a\n\n", "\n\n", "b"], f.readlines("\n\n") }
+  ensure
+    File.delete(path)
+  end
+end
+
+assert('IO#readlines and #each with a limit of 0') do
+  File.open($mrbtest_io_rfname) do |f|
+    assert_equal "", f.gets(0)
+    assert_raise(ArgumentError) { f.readlines(0) }
+    assert_raise(ArgumentError) { f.readlines("\n", 0) }
+    assert_raise(ArgumentError) { f.each(0) { break } }
+    assert_raise(ArgumentError) { f.each("\n", 0) { break } }
+  end
+end
+
+assert('IO#readlines with many lines') do
+  # used to overflow the arena under MRB_GC_FIXED_ARENA
+  path = "#{$mrbtest_io_wfname}.lines"
+  File.open(path, "wb") { |f| f.write "x\n" * 200 }
+  begin
+    assert_equal 200, File.open(path) { |f| f.readlines.size }
+  ensure
+    File.delete(path)
   end
 end
 
@@ -510,6 +707,43 @@ assert('IO#<<') do
   io << "a" << "b"
   assert_equal 2, io.pos
   io.close
+end
+
+assert('IO#initialize_copy of a frozen IO') do
+  File.open($mrbtest_io_rfname) do |source|
+    File.open($mrbtest_io_rfname) do |io|
+      io.freeze
+      assert_raise(FrozenError) { io.__send__(:initialize_copy, source) }
+    end
+  end
+end
+
+assert('changing a frozen IO') do
+  calls = [
+    ->(io) { io.sync = true },
+    ->(io) { io.binmode },
+    ->(io) { io.autoclose = false },
+    ->(io) { io.sysseek(0) },
+    ->(io) { io.seek(0) },
+    ->(io) { io.rewind },
+  ]
+  # not implemented on Windows
+  calls << ->(io) { io.close_on_exec = true } if IO.method_defined?(:close_on_exec=)
+  calls.each do |call|
+    File.open($mrbtest_io_rfname) do |io|
+      io.freeze
+      assert_raise(FrozenError) { call.call(io) }
+    end
+  end
+end
+
+assert('IO#sysread accepts an explicit nil buffer') do
+  io = IO.new(IO.sysopen($mrbtest_io_rfname))
+  begin
+    assert_equal $mrbtest_io_msg[0, 2], io.sysread(2, nil)
+  ensure
+    io.close
+  end
 end
 
 assert('IO#dup for readable') do
@@ -829,6 +1063,84 @@ assert('IO#gets(nil) on a file of many lines') do
   io = IO.new(IO.sysopen($mrbtest_io_wfname))
   assert_equal ["a\nb\n\nc"], io.readlines(nil)
   io.close
+end
+
+assert('IO#gets(limit) stops at a newline') do
+  fd = IO.sysopen $mrbtest_io_wfname, "w"
+  io = IO.new(fd, "w")
+  io.write "hello\nworld\n"
+  io.close
+
+  io = IO.new(IO.sysopen($mrbtest_io_wfname))
+  assert_equal "hel", io.gets(3)
+  assert_equal "lo\n", io.gets(10)
+  assert_equal "world\n", io.gets(10)
+  assert_equal nil, io.gets(10)
+  io.close
+
+  io = IO.new(IO.sysopen($mrbtest_io_wfname))
+  assert_equal ["hello", "\n", "world", "\n"], io.readlines(5)
+  io.close
+end
+
+assert('IO#gets with a limit of nil or 0') do
+  IO.open(IO.sysopen($mrbtest_io_wfname, "w"), "w") { |io| io.write "hello\nworld\n" }
+
+  io = IO.new(IO.sysopen($mrbtest_io_wfname))
+  assert_equal "hello\n", io.gets("\n", nil)
+  assert_equal "", io.gets(0)
+  assert_equal "world\n", io.gets(nil, nil)
+  assert_equal "", io.gets(0)
+  assert_equal nil, io.gets("\n", nil)
+  assert_raise(TypeError) { io.gets(3, nil) }
+  io.close
+end
+
+assert('IO#gets(limit) does not cut a character') do
+  skip unless __ENCODING__ == "UTF-8"
+  IO.open(IO.sysopen($mrbtest_io_wfname, "w"), "w") { |io| io.write "a\u3042\u{1f600}b\n\u00e9" }
+
+  io = IO.new(IO.sysopen($mrbtest_io_wfname))
+  assert_equal "a\u3042", io.gets(2)
+  assert_equal "\u{1f600}", io.gets(1)
+  assert_equal "b\n", io.gets(5)
+  assert_equal "", io.gets("\u00e9", 1, chomp: true)
+  assert_equal nil, io.gets(1)
+  io.close
+
+  io = IO.new(IO.sysopen($mrbtest_io_wfname, "rb"), "rb")
+  assert_equal 2, io.gets(2).bytesize   # binary mode reads bytes
+  io.close
+
+  # a character across the end of the buffer, and one that the file cuts off
+  IO.open(IO.sysopen($mrbtest_io_wfname, "w"), "w") { |io| io.write "x" * 4095 + "\u3042\xe3\x81" }
+  io = IO.new(IO.sysopen($mrbtest_io_wfname))
+  assert_equal "x" * 4095 + "\u3042", io.gets(4096)
+  assert_equal 1, io.gets(1).bytesize
+  io.close
+
+  # a separator that is a part of a character is not chomped off the whole
+  IO.open(IO.sysopen($mrbtest_io_wfname, "w"), "w") { |io| io.write "\u3042Z" }
+  io = IO.new(IO.sysopen($mrbtest_io_wfname))
+  assert_equal "\u3042", io.gets("\xe3\x81", 1, chomp: true)
+  io.close
+end
+
+assert('IO#gets(limit) does not wait for more after an invalid byte') do
+  skip unless __ENCODING__ == "UTF-8"
+  begin
+    r, w = IO.pipe
+  rescue NotImplementedError => e
+    skip e.message
+  end
+  # the pipe stays open, so waiting for another byte would never end
+  w.syswrite "\xff"
+  assert_equal 1, r.gets(1).bytesize
+  w.syswrite "\xe3a"
+  assert_equal 1, r.gets(1).bytesize
+  assert_equal "a", r.gets(1)
+  r.close
+  w.close
 end
 
 assert('IO#gets - paragraph mode') do
@@ -1640,6 +1952,388 @@ assert("IO#wait_readable answers the IO once readable, nil at the timeout") do
     r.read(1)
     assert_false r.ready?
   end
+end
+
+# IO#reopen. The two files are in one temporary directory; the block gets
+# their paths and that of a file not there yet.
+def reopen_files
+  a = "#{$mrbtest_io_wfname}.a"
+  b = "#{$mrbtest_io_wfname}.b"
+  c = "#{$mrbtest_io_wfname}.c"
+  File.open(a, "wb") { |f| f.write "aaa\nAAA\n" }
+  File.open(b, "wb") { |f| f.write "bbb\nBBB\n" }
+  yield a, b, c
+ensure
+  [a, b, c].each { |path| File.delete(path) if File.exist?(path) }
+end
+
+assert("IO#reopen with an IO") do
+  reopen_files do |a, b, c|
+    File.open(a, "rb") do |f|
+      File.open(b, "rb") do |g|
+        fd = f.fileno
+        f.gets
+        g.gets
+        assert_same f, f.reopen(g)
+        assert_equal fd, f.fileno
+        assert_equal b, f.path
+        assert_false g.closed?
+        # it reads on from where the other one was, not from its own buffer
+        assert_equal "BBB\n", f.gets
+        assert_nil f.gets
+        assert_same f, f.reopen(f)
+      end
+    end
+
+    # the access is that of the other one
+    File.open(a, "rb") do |f|
+      File.open(c, "wb") { |g| f.reopen(g) }
+      f.write "ccc"
+      assert_raise(IOError) { f.read }
+    end
+    assert_equal "ccc", File.open(c, "rb") { |f| f.read }
+    File.open(c, "wb") do |f|
+      File.open(b, "rb") { |g| f.reopen(g) }
+      assert_equal "bbb\nBBB\n", f.read
+      assert_raise(IOError) { f.write "x" }
+    end
+  end
+end
+
+assert("IO#reopen takes the sync and binary modes of the other IO") do
+  reopen_files do |a, b, c|
+    File.open(a, "r") do |f|
+      File.open(b, "rb") do |g|
+        g.sync = true
+        f.reopen(g)
+        assert_true f.binmode?
+        assert_true f.sync
+      end
+    end
+  end
+end
+
+assert("IO#reopen with a pipe") do
+  reopen_files do |a, b, c|
+    IO.pipe do |r, w|
+      File.open(a, "rb") do |f|
+        w.write "1\n2\n"
+        w.close
+        assert_equal "1\n", r.gets
+        f.reopen(r)
+        # what a pipe has read ahead cannot be given back, and stays with it
+        assert_nil f.gets
+        assert_equal "2\n", r.gets
+        assert_true r.eof?
+      end
+      # the end of the pipe is not that of the file
+      File.open(b, "rb") { |g| r.reopen(g) }
+      assert_equal "bbb\nBBB\n", r.read
+    end
+  end
+end
+
+assert("IO#reopen with a path") do
+  reopen_files do |a, b, c|
+    File.open(a, "rb") do |f|
+      fd = f.fileno
+      f.gets
+      assert_same f, f.reopen(b, "rb")
+      assert_equal fd, f.fileno
+      assert_equal b, f.path
+      assert_equal "bbb\nBBB\n", f.read
+
+      f.reopen(c, mode: "wb")
+      f.write "ccc"
+      assert_raise(IOError) { f.read }
+    end
+    assert_equal "ccc", File.open(c, "rb") { |f| f.read }
+
+    path = Object.new
+    path.define_singleton_method(:to_path) { b }
+    File.open(a, "rb") { |f| assert_equal "bbb\nBBB\n", f.reopen(path, "rb").read }
+  end
+end
+
+assert("IO#reopen with a path keeps the mode") do
+  reopen_files do |a, b, c|
+    File.open(a, "rb") { |f| assert_equal "bbb\nBBB\n", f.reopen(b).read }
+
+    File.open(c, "ab") { |f| f.reopen(b).write "c" }
+    assert_equal "bbb\nBBB\nc", File.open(b, "rb") { |f| f.read }
+
+    File.open(a, "r+b") { |f| f.reopen(b).write "c" }
+    assert_equal "cbb\nBBB\nc", File.open(b, "rb") { |f| f.read }
+
+    # "w" makes the file and empties the one there is
+    File.open(c, "wb") { |f| f.reopen(b).write "d" }
+    assert_equal "d", File.open(b, "rb") { |f| f.read }
+    File.delete(c)
+    File.open(b, "wb") { |f| f.reopen(c).write "e" }
+    assert_equal "e", File.open(c, "rb") { |f| f.read }
+  end
+end
+
+assert("IO#reopen that fails leaves the stream as it was") do
+  reopen_files do |a, b, c|
+    File.open(a, "rb") do |f|
+      assert_equal "aaa\n", f.gets
+      assert_raise(Errno::ENOENT) { f.reopen(c) }
+      closed = File.open(b, "rb")
+      closed.close
+      assert_raise(IOError) { f.reopen(closed) }
+      assert_raise(TypeError) { f.reopen(nil) }
+      assert_raise(TypeError) { f.reopen(3) }
+      assert_raise(ArgumentError) { f.reopen }
+      assert_equal a, f.path
+      assert_equal "AAA\n", f.gets
+    end
+
+    # a frozen one is refused before a file is opened, or emptied
+    File.open(a, "rb") do |f|
+      f.freeze
+      assert_raise(FrozenError) { f.reopen(b, "wb") }
+      File.open(b, "rb") { |g| assert_raise(FrozenError) { f.reopen(g) } }
+      assert_equal "aaa\nAAA\n", f.read
+    end
+    assert_equal "bbb\nBBB\n", File.open(b, "rb") { |f| f.read }
+  end
+end
+
+assert("IO#reopen of a closed stream") do
+  reopen_files do |a, b, c|
+    f = File.open(a, "rb")
+    f.close
+    File.open(b, "rb") { |g| assert_raise(IOError) { f.reopen(g) } }
+    # a path gives it a descriptor again
+    f.reopen(b, "rb")
+    assert_false f.closed?
+    assert_equal "bbb\nBBB\n", f.read
+    f.close
+    assert_true f.closed?
+
+    next if MRubyIOTestUtil.win?
+    # closed by another IO, so that the file can open on the same number
+    f = File.open(a, "rb")
+    IO.new(f.fileno).close
+    f.reopen(b, "rb")
+    assert_equal "bbb\nBBB\n", f.read
+    f.close
+  end
+end
+
+assert("IO#reopen takes what to_io answers") do
+  reopen_files do |a, b, c|
+    File.open(a, "rb") do |f|
+      File.open(b, "rb") do |g|
+        obj = Object.new
+        obj.define_singleton_method(:to_io) { g }
+        assert_equal "bbb\nBBB\n", f.reopen(obj).read
+      end
+    end
+  end
+end
+
+assert("IO#reopen of a standard stream") do
+  reopen_files do |a, b, c|
+    saved = $stdout.dup
+    begin
+      File.open(c, "wb") { |f| $stdout.reopen(f) }
+      $stdout.write "to the file"
+    ensure
+      $stdout.reopen(saved)
+      saved.close
+    end
+    assert_equal 1, $stdout.fileno
+    assert_equal "to the file", File.open(c, "rb") { |f| f.read }
+
+    # it can still be written to, whatever it is reopened with
+    File.open(a, "rb") { |f| assert_raise(ArgumentError) { $stdout.reopen(f) } }
+    assert_raise(ArgumentError) { $stdout.reopen(a, "rb") }
+
+    # and what it was given on top of that is no part of it
+    saved = $stdout.dup
+    readable = begin
+      $stdout.reopen(a, "r+b")
+      $stdout.gets
+    ensure
+      $stdout.reopen(saved)
+      saved.close
+    end
+    assert_equal "aaa\n", readable
+  end
+end
+
+assert("IO#reopen keeps what a child process inherits") do
+  skip "no close-on-exec flag on Windows" if MRubyIOTestUtil.win?
+  reopen_files do |a, b, c|
+    File.open(a) do |f|
+      File.open(b) { |g| f.reopen(g) }
+      assert_true f.close_on_exec?
+    end
+    saved = $stdin.dup
+    begin
+      File.open(b) { |g| $stdin.reopen(g) }
+      assert_false $stdin.close_on_exec?
+      if IO.respond_to?(:_popen)
+        assert_equal "bbb\nBBB\n", IO.popen($cat) { |io| io.read }
+      end
+    ensure
+      $stdin.reopen(saved)
+      saved.close
+    end
+  end
+end
+
+assert("IO#reopen of a stream with two descriptors") do
+  begin
+    io = IO.popen($cat, "r+")
+  rescue NotImplementedError => e
+    skip e.message
+  end
+  reopen_files do |a, b, c|
+    # it gives the write end up too, so the child reads to its end
+    pid = io.pid
+    File.open(b, "rb") { |g| io.reopen(g) }
+    assert_equal "bbb\nBBB\n", io.read
+    assert_raise(IOError) { io.write "x" }
+    # and is still the one that waits for the child
+    assert_equal pid, io.pid
+    io.close
+
+    # its mode is one to open a file with
+    io = IO.popen($cat, "w")
+    io.reopen(c)
+    io.write "c"
+    io.close
+    assert_equal "c", File.open(c, "rb") { |f| f.read }
+
+    # and a stream with one takes both
+    io = IO.popen($cat, "r+")
+    # except the output that a child inherits, which is one descriptor
+    assert_raise(ArgumentError) { $stdout.reopen(io) }
+    File.open(a, "rb") do |f|
+      f.reopen(io)
+      io.close_write
+      f.write "hello\n"
+      f.close_write
+      assert_equal "hello\n", f.read.sub("\r", "")
+    end
+    io.close
+  end
+end
+
+assert("IO#reopen refuses what it cannot take") do
+  reopen_files do |a, b, c|
+    File.open(a) do |f|
+      f.freeze
+      assert_raise(FrozenError) { f.reopen(f) }
+    end
+
+    o = Object.new
+    o.singleton_class.define_method(:to_path) { b }
+    o.singleton_class.define_method(:to_io) { 3 }
+    File.open(a, "r+") { |f| assert_raise(TypeError) { f.reopen(o) } }
+    o.singleton_class.define_method(:to_io) { o }
+    File.open(a, "r+") { |f| assert_raise(TypeError) { f.reopen(o) } }
+    o.singleton_class.define_method(:to_io) { nil }
+    File.open(a, "rb") { |f| assert_equal "bbb\n", f.reopen(o).gets }
+  end
+end
+
+assert("IO#reopen keeps the exclusive mode") do
+  reopen_files do |a, b, c|
+    File.delete(c) if File.exist?(c)
+    File.open(c, "wx") do |f|
+      assert_raise(SystemCallError) { f.reopen(b) }
+      g = f.dup
+      assert_raise(SystemCallError) { g.reopen(b) }
+      g.close
+      File.open(a) do |h|
+        h.reopen(f)
+        assert_raise(SystemCallError) { h.reopen(b) }
+      end
+    end
+    assert_equal "bbb\nBBB\n", File.open(b, "rb") { |f| f.read }
+  end
+end
+
+assert("IO#reopen of a stream closed by another IO with two descriptors") do
+  skip "the CRT aborts on a closed descriptor" if MRubyIOTestUtil.win?
+  begin
+    io = IO.popen($cat, "r+")
+  rescue NotImplementedError => e
+    skip e.message
+  end
+  reopen_files do |a, b, c|
+    f = File.open(a, "rb")
+    IO.new(f.fileno).close
+    f.reopen(io)
+    io.close_write
+    f.write "hello\n"
+    f.close_write
+    assert_equal "hello\n", f.read.sub("\r", "")
+    f.close
+    io.close
+  end
+end
+
+# Windows turns CRLF into LF in text mode, so the buffer holds fewer bytes than
+# the file has. Elsewhere the text is read as it is.
+assert("IO - the position in a file with CRLF") do
+  reopen_files do |a, b, c|
+    nl = MRubyIOTestUtil.win? ? "\n" : "\r\n"
+    text = "a\r\nb\nc\r\n"
+    File.open(a, "wb") { |f| f.write text }
+
+    File.open(a) do |f|
+      assert_equal "a" + nl, f.gets
+      assert_equal 3, f.pos
+      assert_equal "b\n", f.gets
+      assert_equal 5, f.pos
+      f.pos = 3
+      f.seek(0, IO::SEEK_CUR)
+      assert_equal "b\n", f.gets
+      f.seek(-2, IO::SEEK_CUR)
+      assert_equal "b\n", f.gets
+      File.open(b) do |g|
+        g.reopen(f)
+        assert_equal "c" + nl, g.gets
+      end
+    end
+
+    File.open(a, "r+") do |f|
+      f.gets
+      f.write "B"
+    end
+    assert_equal "a\r\nB\nc\r\n", File.open(a, "rb") { |f| f.read }
+
+    # more than one buffer, whose end comes between CR and LF
+    text = "x" * 4095 + "\r\n" + "yy\r\n" * 2000
+    File.open(a, "wb") { |f| f.write text }
+    File.open(a) do |f|
+      f.gets
+      assert_equal 4097, f.pos
+      1000.times { f.gets }
+      assert_equal 8097, f.pos
+    end
+  end
+end
+
+assert("IO#reopen with a path keeps the binary mode of the descriptor") do
+  reopen_files do |a, b, c|
+    File.open(b, "wb") { |f| f.write "b\r\n" }
+    File.open(a, "rb:UTF-8") do |f|
+      f.reopen(b)
+      assert_equal "b\r\n", f.gets
+    end
+  end
+end
+
+assert('IO includes File::Constants') do
+  assert_true IO.include?(File::Constants)
+  assert_equal File::NULL, IO::NULL
+  assert_equal File::RDONLY, IO::RDONLY
 end
 
 MRubyIOTestUtil.io_test_cleanup

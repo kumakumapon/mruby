@@ -212,6 +212,36 @@ parsers_outlive_each_other(mrb_state *mrb, mrb_value self)
 }
 
 /*
+ * Loads `src` with mrb_load_string() from inside this C method, then reads
+ * the method's own frame back: the receiver its register 0 holds and the
+ * arguments through the pointer mrb_get_args() handed out, which point into
+ * the same registers.  Answers [receiver, *args], or raises what the load
+ * left behind.
+ */
+static mrb_value
+load_string_keeping_frame(mrb_state *mrb, mrb_value self)
+{
+  const char *src;
+  const mrb_value *argv;
+  mrb_int argc;
+  mrb_get_args(mrb, "z*", &src, &argv, &argc);
+
+  mrb_load_string(mrb, src);
+  if (mrb->exc) {
+    mrb_value e = mrb_obj_value(mrb->exc);
+    mrb->exc = NULL;
+    mrb_exc_raise(mrb, e);
+  }
+
+  mrb_value result = mrb_ary_new_capa(mrb, argc + 1);
+  mrb_ary_push(mrb, result, mrb->c->ci->stack[0]);
+  for (mrb_int i = 0; i < argc; i++) {
+    mrb_ary_push(mrb, result, argv[i]);
+  }
+  return result;
+}
+
+/*
  * Compiles `src`, dumps it with every "lv_" in the bytes turned into "LV_",
  * so reading it back interns those local variable names anew, fills the
  * symbol table to `room` names short of MRB_SYMBOL_MAX with names nothing
@@ -311,16 +341,95 @@ ccontext_locals_after_symbol_gc(mrb_state *mrb, mrb_value self)
 #endif
 }
 
+#if defined(MRC_TARGET_MRUBY)
+#include "mrc_ccontext.h"
+#include "mrc_compile.h"
+#include "mrc_irep.h"
+
+struct ast_hook_seen {
+  int calls;
+  mrc_bool program;
+  mrc_bool answer;
+};
+
+static mrc_bool
+ast_hook(mrc_ccontext *c, const mrc_node *root, void *user_data)
+{
+  struct ast_hook_seen *seen = (struct ast_hook_seen *)user_data;
+  (void)c;
+  seen->calls++;
+  seen->program = PM_NODE_TYPE_P(root, PM_PROGRAM_NODE);
+  return seen->answer;
+}
+
+/*
+ * Loads `src` through mrc_load_string_cxt_hook() with a hook that answers
+ * `answer`.  Answers [times the hook was called, whether it saw the
+ * program node, whether an irep came back].
+ */
+static mrb_value
+load_with_ast_hook(mrb_state *mrb, mrb_value self)
+{
+  const char *src;
+  mrb_bool answer;
+  mrb_get_args(mrb, "zb", &src, &answer);
+
+  struct ast_hook_seen seen = { 0, FALSE, answer };
+  mrc_ccontext *c = mrc_ccontext_new(mrb);
+  c->quiet_errors = TRUE;
+  const uint8_t *source = (const uint8_t *)src;
+  mrc_irep *irep = mrc_load_string_cxt_hook(c, &source, strlen(src), ast_hook, &seen);
+  mrb_bool loaded = irep != NULL;
+  if (irep) mrc_irep_free(c, irep);
+  mrc_ccontext_free(c);
+
+  mrb_value result = mrb_ary_new_capa(mrb, 3);
+  mrb_ary_push(mrb, result, mrb_fixnum_value(seen.calls));
+  mrb_ary_push(mrb, result, mrb_bool_value(seen.program));
+  mrb_ary_push(mrb, result, mrb_bool_value(loaded));
+  return result;
+}
+#endif
+
+/* Whether the compiler of this build makes a call of `nil?` as a condition */
+static mrb_value
+call_nil_p_p(mrb_state *mrb, mrb_value self)
+{
+#ifdef MRC_CALL_NIL_P
+  return mrb_true_value();
+#else
+  return mrb_false_value();
+#endif
+}
+
+/* Whether the compiler of this build converts what a multiple assignment
+   takes apart */
+static mrb_value
+use_to_ary_p(mrb_state *mrb, mrb_value self)
+{
+#ifdef MRB_USE_TO_ARY
+  return mrb_true_value();
+#else
+  return mrb_false_value();
+#endif
+}
+
 void
 mrb_mruby_compiler_gem_test(mrb_state *mrb)
 {
+  mrb_define_method(mrb, mrb->object_class, "__use_to_ary?", use_to_ary_p, MRB_ARGS_NONE());
+  mrb_define_method(mrb, mrb->object_class, "__call_nil_p?", call_nil_p_p, MRB_ARGS_NONE());
 #ifndef MRB_NO_STDIO
   mrb_define_method(mrb, mrb->object_class, "load_file_exc", load_file_exc, MRB_ARGS_REQ(1));
 #endif
   mrb_define_method(mrb, mrb->object_class, "__float_pool_roundtrip", float_pool_roundtrip, MRB_ARGS_REQ(1));
   mrb_define_method(mrb, mrb->object_class, "__parsers_outlive_each_other", parsers_outlive_each_other, MRB_ARGS_REQ(2));
+  mrb_define_method(mrb, mrb->object_class, "__load_string_keeping_frame", load_string_keeping_frame, MRB_ARGS_ANY());
   mrb_define_method(mrb, mrb->object_class, "__enter_operand", enter_operand, MRB_ARGS_BLOCK());
   mrb_define_method(mrb, mrb->object_class, "__insn_walk", insn_walk, MRB_ARGS_REQ(1));
   mrb_define_method(mrb, mrb->object_class, "__lv_at_symbol_limit", lv_at_symbol_limit, MRB_ARGS_REQ(2));
   mrb_define_method(mrb, mrb->object_class, "__ccontext_locals_after_symbol_gc", ccontext_locals_after_symbol_gc, MRB_ARGS_REQ(2));
+#if defined(MRC_TARGET_MRUBY)
+  mrb_define_method(mrb, mrb->object_class, "__load_with_ast_hook", load_with_ast_hook, MRB_ARGS_REQ(2));
+#endif
 }

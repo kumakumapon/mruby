@@ -9,12 +9,15 @@
 #include <mruby/class.h>
 #include <mruby/internal.h>
 #include <mruby/data.h>
+#include <mruby/error.h>
 #include <mruby/array.h>
 #include <mruby/istruct.h>
 #include <mruby/range.h>
 #include <mruby/string.h>
 #include <mruby/internal.h>
 
+#include <errno.h>
+#include <math.h>
 #include <time.h>
 
 /*  PCG Random Number Generation
@@ -61,17 +64,10 @@ typedef struct rand_state {
 # define SET_STATE(t, val) ((t)->state = (val))
 #endif
 
-static void
-rand_init(rand_state *t)
-{
-  SET_STATE(t, 0x853c49e6748fea9bULL);
-  t->seed_value = 521288629;
-}
-
 static uint32_t rand_uint32(rand_state *state);
 
 static uint32_t
-rand_seed(rand_state *t, uint32_t seed)
+rand_seed(rand_state *t, uint64_t seed)
 {
   uint32_t old_seed = t->seed_value;
 
@@ -83,7 +79,7 @@ rand_seed(rand_state *t, uint32_t seed)
     rand_uint32(t);
   }
 
-  t->seed_value = seed;
+  t->seed_value = (uint32_t)seed;
   return old_seed;
 }
 
@@ -110,6 +106,22 @@ rand_real(rand_state *t)
 {
   uint32_t x = rand_uint32(t);
   return x*(1.0/4294967296.0);
+}
+#endif
+
+#ifndef MRB_NO_FLOAT
+/* a Float in [0, max), or in [0, 1) when max is zero */
+static mrb_value
+rand_float(mrb_state *mrb, rand_state *t, mrb_float max)
+{
+  mrb_float f;
+
+  if (max == 0) max = 1;
+  do {
+    /* the product can round up to max, which is not in the range */
+    f = (mrb_float)(rand_real(t) * max);
+  } while (f >= max);
+  return mrb_float_value(mrb, f);
 }
 #endif
 
@@ -191,7 +203,7 @@ rand_u(rand_state *t, mrb_uint span)
 static mrb_value
 rand_range_int(mrb_state *mrb, rand_state *t, mrb_int begin,
                mrb_int end, mrb_bool excl) {
-  /* Reversed or empty range -> nil (as CRuby does). Compare before
+  /* Reversed or empty range -> nil. Compare before
      subtracting so extreme bounds cannot overflow mrb_int. */
   if (begin > end || (excl && begin == end))
     return mrb_nil_value();
@@ -204,13 +216,69 @@ rand_range_int(mrb_state *mrb, rand_state *t, mrb_int begin,
   return mrb_int_value(mrb, (mrb_int)((mrb_uint)begin + r));
 }
 
+#ifdef MRB_USE_BIGINT
+/* Uniform value in [0, max) without modulo bias, for a positive max. */
+static mrb_value
+random_bigint_below(mrb_state *mrb, rand_state *t, mrb_value max)
+{
+  if (mrb_integer_p(max)) {
+    return mrb_int_value(mrb, (mrb_int)rand_u(t, (mrb_uint)mrb_integer(max)));
+  }
+
+  mrb_int size = mrb_bint_bytes_size(mrb, max);
+  mrb_int excess = size * 8 - (mrb_int)mrb_bint_abs_bit_length(max);
+  mrb_value bytes = mrb_str_new(mrb, NULL, size);
+  uint8_t *p = (uint8_t*)RSTRING_PTR(bytes);
+  int ai = mrb_gc_arena_save(mrb);
+  for (;;) {
+    for (mrb_int i = 0; i < size; i++) {
+      p[i] = (uint8_t)rand_uint32(t);
+    }
+    /* as many bits as max has, so that at least half of the draws are kept */
+    mrb_value v = mrb_as_bint(mrb, mrb_bint_new_bytes(mrb, p, size));
+    v = mrb_bint_rshift(mrb, v, excess);
+    if (mrb_bint_cmp(mrb, max, v) > 0) return v;
+    mrb_gc_arena_restore(mrb, ai);
+  }
+}
+
+static mrb_value
+rand_range_bigint(mrb_state *mrb, rand_state *t, mrb_value begin,
+                  mrb_value end, mrb_bool excl)
+{
+  int ai = mrb_gc_arena_save(mrb);
+  begin = mrb_as_bint(mrb, begin);
+  mrb_gc_protect(mrb, begin);
+  end = mrb_as_bint(mrb, end);
+  mrb_gc_protect(mrb, end);
+  mrb_int cmp = mrb_bint_cmp(mrb, begin, end);
+  if (cmp > 0 || (excl && cmp == 0)) {
+    mrb_gc_arena_restore(mrb, ai);
+    return mrb_nil_value();
+  }
+
+  mrb_value span = mrb_bint_sub(mrb, end, begin);
+  if (!excl) span = mrb_bint_add(mrb, mrb_as_bint(mrb, span), mrb_fixnum_value(1));
+  mrb_gc_protect(mrb, span);
+  mrb_value offset = random_bigint_below(mrb, t, span);
+  mrb_value result = mrb_bint_add(mrb, begin, offset);
+  mrb_gc_arena_restore(mrb, ai);
+  return result;
+}
+#endif
+
 #ifndef MRB_NO_FLOAT
 static mrb_value
 rand_range_float(mrb_state *mrb, rand_state *t,
                  mrb_float begin, mrb_float end,
                  mrb_bool excl) {
   mrb_float span = end - begin;
-  if (span <= 0.0)
+  if (!isfinite(begin) || !isfinite(end)) {
+    errno = EDOM;
+    mrb_sys_fail(mrb, NULL);
+  }
+  /* an inclusive range of one value has that value in it */
+  if (span < 0.0 || (span == 0.0 && excl))
     return mrb_nil_value();
 
   return mrb_float_value(mrb, rand_real(t) * span + begin);
@@ -231,6 +299,13 @@ random_range(mrb_state *mrb, rand_state *t, mrb_value rv)
     return rand_range_int(mrb, t, mrb_integer(RANGE_BEG(r)),
                           mrb_integer(RANGE_END(r)), RANGE_EXCL(r));
   }
+
+#ifdef MRB_USE_BIGINT
+  if ((mrb_integer_p(RANGE_BEG(r)) || mrb_bigint_p(RANGE_BEG(r))) &&
+      (mrb_integer_p(RANGE_END(r)) || mrb_bigint_p(RANGE_END(r)))) {
+    return rand_range_bigint(mrb, t, RANGE_BEG(r), RANGE_END(r), RANGE_EXCL(r));
+  }
+#endif
 
 #ifdef MRB_NO_FLOAT
   /* Without float support only integer ranges are meaningful. */
@@ -255,8 +330,11 @@ invalid_argument(mrb_state *mrb, mrb_value v)
 }
 
 /*
- * Random.rand and Random#rand reject a negative limit, as CRuby does;
- * Kernel#rand (kernel == TRUE) uses its absolute value instead.
+ * Random.rand and Random#rand reject a negative limit, an Integer limit of
+ * zero and an empty range, and draw a Float below a Float limit, as CRuby
+ * does; Kernel#rand (kernel == TRUE) uses the absolute value of a limit,
+ * truncates a Float to an Integer, takes zero as no limit, and answers nil
+ * for an empty range.
  */
 static mrb_value
 random_rand_impl(mrb_state *mrb, rand_state *t, mrb_bool kernel)
@@ -269,9 +347,11 @@ random_rand_impl(mrb_state *mrb, rand_state *t, mrb_bool kernel)
 
 #ifndef MRB_NO_FLOAT
   if (mrb_float_p(arg)) {
-    /* check the sign first: truncation would turn -0.5 into 0 */
-    if (!kernel && mrb_float(arg) < 0) {
-      invalid_argument(mrb, orig);
+    if (!kernel) {
+      mrb_float max = mrb_float(arg);
+      if (max < 0) invalid_argument(mrb, orig);
+      if (isfinite(max)) return rand_float(mrb, t, max);
+      /* Infinity and NaN are refused by the conversion below */
     }
     /* The limit is truncated through the checked conversion: a Float that
        stands for no Integer, Infinity and NaN among them, is out of range
@@ -283,14 +363,18 @@ random_rand_impl(mrb_state *mrb, rand_state *t, mrb_bool kernel)
 
   if (mrb_integer_p(arg)) {
     mrb_int max = mrb_integer(arg);
-    if (max < 0 && !kernel) {
+    if (max <= 0 && !kernel) {
       invalid_argument(mrb, orig);
     }
     return random_rand(mrb, t, max);
   }
 
   if (mrb_range_p(arg)) {
-    return random_range(mrb, t, arg);
+    mrb_value v = random_range(mrb, t, arg);
+    if (mrb_nil_p(v) && !kernel) {
+      invalid_argument(mrb, orig);
+    }
+    return v;
   }
 
 #ifdef MRB_USE_BIGINT
@@ -331,12 +415,51 @@ random_default(mrb_state *mrb)
 #define random_ptr(v) (rand_state*)mrb_istruct_ptr(v)
 #define random_default_state(mrb) random_ptr(random_default(mrb))
 
+/* The state to start from. A seed of 32 bits gives what it always has. */
+static uint64_t
+random_seed_value(mrb_state *mrb, mrb_value seed)
+{
+  seed = mrb_ensure_integer_type(mrb, seed);
+  if (mrb_integer_p(seed)) {
+    mrb_int i = mrb_integer(seed);
+#if defined(MRB_INT64)
+    if ((i < 0 && i >= INT32_MIN) ||
+        (i >= 0 && (mrb_uint)i <= UINT32_MAX)) {
+      return (uint32_t)i;
+    }
+#endif
+    return (uint64_t)(mrb_uint)i;
+  }
+#ifdef MRB_USE_BIGINT
+  if (mrb_bigint_p(seed)) {
+    int ai = mrb_gc_arena_save(mrb);
+    mrb_value magnitude = mrb_bint_abs(mrb, seed);
+    mrb_gc_protect(mrb, magnitude);
+    uint64_t value = (uint32_t)mrb_integer(mrb_bint_hash(mrb, magnitude));
+    value ^= mrb_bint_abs_bit_length(magnitude) * 0x9e3779b97f4a7c15ULL;
+    if (mrb_bint_sign(mrb, seed) < 0) value = ~value;
+    mrb_gc_arena_restore(mrb, ai);
+    return value;
+  }
+#endif
+  return 0;                     /* not reached */
+}
+
+/* A seed for a generator that is given none; the counter tells apart those
+   made at one address within a second. */
+static uint32_t
+random_system_seed(rand_state *t)
+{
+  static uint32_t counter;
+  return (uint32_t)time(NULL) ^ (uint32_t)(uintptr_t)t ^ (++counter * 0x9e3779b9U);
+}
+
 /*
  * call-seq:
  *   Random.new(seed = nil) -> random
  *
  * Creates a new random number generator. If seed is omitted or nil,
- * the generator is initialized with a default seed. Otherwise,
+ * the generator is initialized with a system-generated seed. Otherwise,
  * the generator is initialized with the given seed.
  *
  *   Random.new        #=> #<Random:0x...>
@@ -345,14 +468,15 @@ random_default(mrb_state *mrb)
 static mrb_value
 random_m_init(mrb_state *mrb, mrb_value self)
 {
-  mrb_int seed;
+  mrb_value seed;
   rand_state *t = random_ptr(self);
 
-  if (mrb_get_args(mrb, "|i", &seed) == 0) {
-    rand_init(t);
+  mrb_check_frozen_value(mrb, self);
+  if (mrb_get_args(mrb, "|o", &seed) == 0) {
+    rand_seed(t, random_system_seed(t));
   }
   else {
-    rand_seed(t, (uint32_t)seed);
+    rand_seed(t, random_seed_value(mrb, seed));
   }
 
   return self;
@@ -366,13 +490,15 @@ random_m_init(mrb_state *mrb, mrb_value self)
  *
  * Returns a random number. When called without arguments, returns a
  * random float between 0.0 and 1.0. When called with a positive integer,
- * returns a random integer between 0 and max-1. When called with a range,
- * returns a random number within that range. A negative max raises
- * ArgumentError.
+ * returns a random integer between 0 and max-1. When called with a positive
+ * float, returns a random float between 0.0 and max, max excluded. When
+ * called with a range, returns a random number within that range. An integer
+ * max that is not positive and an empty range raise ArgumentError.
  *
  *   prng = Random.new
  *   prng.rand         #=> 0.2725926052826416
  *   prng.rand(10)     #=> 7
+ *   prng.rand(1.5)    #=> 1.4600282860034115
  *   prng.rand(1..6)   #=> 4
  */
 static mrb_value
@@ -397,15 +523,15 @@ random_m_rand(mrb_state *mrb, mrb_value self)
 static mrb_value
 random_m_srand(mrb_state *mrb, mrb_value self)
 {
-  uint32_t seed;
-  mrb_int i;
+  mrb_value arg;
   rand_state *t = random_ptr(self);
+  uint64_t seed;
 
-  if (mrb_get_args(mrb, "|i", &i) == 0) {
+  if (mrb_get_args(mrb, "|o", &arg) == 0) {
     seed = (uint32_t)time(NULL) ^ rand_uint32(t) ^ (uint32_t)(uintptr_t)t;
   }
   else {
-    seed = (uint32_t)i;
+    seed = random_seed_value(mrb, arg);
   }
 
   uint32_t old_seed = rand_seed(t, seed);
@@ -429,6 +555,8 @@ random_m_bytes(mrb_state *mrb, mrb_value self)
   mrb_int i = mrb_as_int(mrb, mrb_get_arg1(mrb));
   if (i < 0) mrb_raise(mrb, E_ARGUMENT_ERROR, "negative string size");
   mrb_value bytes = mrb_str_new(mrb, NULL, i);
+  /* bytes, not the UTF-8 characters they might form */
+  RSTR_ENCODING_SET(mrb_str_ptr(bytes), MRB_STR_ENCODING_BINARY);
   uint8_t *p = (uint8_t*)RSTRING_PTR(bytes);
 
   /* write 4 bytes per PRNG call */
@@ -479,6 +607,7 @@ check_random_arg(mrb_state *mrb, mrb_value r)
 static mrb_value
 mrb_ary_shuffle_bang(mrb_state *mrb, mrb_value ary)
 {
+  mrb_check_frozen(mrb, mrb_ary_ptr(ary));
   if (RARRAY_LEN(ary) > 1) {
     mrb_sym kname = MRB_SYM(random);
     mrb_value r;
@@ -556,6 +685,21 @@ mrb_ary_sample(mrb_state *mrb, mrb_value ary)
   else {
     if (n < 0) mrb_raise(mrb, E_ARGUMENT_ERROR, "negative sample number");
     if (n > len) n = len;
+    mrb_value result = mrb_ary_new_capa(mrb, n);
+    if (n > 1 && n >= len / n) {
+      /* Below, an index is compared with all that were picked before it, n * n
+         / 2 in total. Here that is more work than to copy the elements and to
+         take each pick out of the copy. */
+      mrb_value *rest = (mrb_value*)mrb_malloc(mrb, sizeof(mrb_value) * len);
+      memcpy(rest, RARRAY_PTR(ary), sizeof(mrb_value) * len);
+      for (mrb_int i = 0; i < n; i++) {
+        mrb_int j = i + rand_i(random, len - i);
+        mrb_ary_push(mrb, result, rest[j]);
+        rest[j] = rest[i];
+      }
+      mrb_free(mrb, rest);
+      return result;
+    }
     /* collect unique indices without allocating Ruby Integers */
     mrb_int *idx = (mrb_int*)mrb_alloca(mrb, sizeof(mrb_int) * (n > 0 ? n : 1));
     for (mrb_int i = 0; i < n; i++) {
@@ -570,7 +714,6 @@ mrb_ary_sample(mrb_state *mrb, mrb_value ary)
       }
       idx[i] = v;
     }
-    mrb_value result = mrb_ary_new_capa(mrb, n);
     for (mrb_int i = 0; i < n; i++) {
       mrb_ary_push(mrb, result, RARRAY_PTR(ary)[idx[i]]);
     }
@@ -592,8 +735,9 @@ mrb_ary_sample(mrb_state *mrb, mrb_value ary)
  * Equivalent to Random.new.rand. When called without arguments, returns
  * a random float between 0.0 and 1.0. When called with a positive integer,
  * returns a random integer between 0 and max-1. When called with a range,
- * returns a random number within that range. A negative max raises
- * ArgumentError for Random.rand; Kernel#rand uses its absolute value.
+ * returns a random number within that range. A negative max, an integer max
+ * of 0 and an empty range raise ArgumentError for Random.rand; Kernel#rand
+ * uses the absolute value, takes 0 as no max, and returns nil.
  *
  *   Random.rand       #=> 0.8444218515250481
  *   Random.rand(10)   #=> 5

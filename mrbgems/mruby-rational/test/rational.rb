@@ -71,12 +71,62 @@ assert 'Kernel#Rational with a Float operand and a zero denominator' do
   assert_raise(ZeroDivisionError) { Rational(3, -0.0) }
 end
 
+assert 'Kernel#Rational with a Float operand is exact' do
+  skip 'no Float in this build' unless RATIONAL_FLOAT
+  begin
+    (2.0**-64).to_r
+  rescue RangeError
+    skip 'requires mruby-bigint'
+  end
+  # every Float below is exact in float32 too
+  assert_rational Rational(1, 3), Rational(1, 3.0)
+  assert_rational Rational(-1, 5), Rational(0.5, -2.5)
+  assert_rational Rational(1, 200), Rational(0.5, 100)
+  assert_rational Rational(-22, 7), Rational(Rational(22, 7), -1.0)
+  assert_rational Rational(7, 44), Rational(0.5, Rational(22, 7))
+  # a Bigint beside a Float
+  big = 10**30
+  assert_rational Rational(big * 2), Rational(big, 0.5)
+  assert_rational Rational(1, big * 2), Rational(0.5, big)
+  assert_raise(ZeroDivisionError) { Rational(big, 0.0) }
+  # a quotient outside the range of Float
+  assert_rational Rational(1, 1 << 2000), Rational(Rational(1, 1 << 1990), 1024.0)
+  assert_raise(FloatDomainError) { Rational(1, Float::INFINITY) }
+  assert_raise(FloatDomainError) { Rational(Float::NAN, 2) }
+end
+
+assert 'Kernel#Rational with an operand of a Numeric subclass' do
+  skip 'no Float in this build' unless RATIONAL_FLOAT
+  half = Class.new(Numeric) { def to_f; 0.5; end }.new
+  assert_rational Rational(1, 2), Rational(half)
+  assert_rational Rational(1, 4), Rational(half, 2)
+  assert_rational Rational(1, 4), Rational(half, 2.0)
+  assert_rational Rational(2), Rational(1, half)
+  assert_rational Rational(4), Rational(2.0, half)
+  assert_rational Rational(1), Rational(half, half)
+  assert_raise(ZeroDivisionError) { Rational(half, 0.0) }
+  # no #to_f to go by, and no Numeric
+  assert_raise(TypeError) { Rational(Class.new(Numeric).new, 2.0) }
+  assert_raise(TypeError) { Rational("0.5", 2.0) }
+  assert_raise(TypeError) { Rational(nil, 2.0) }
+end
+
 assert 'Rational#to_f' do
   skip 'no Float in this build' unless RATIONAL_FLOAT
   assert_float(2.0, Rational(2).to_f)
   assert_float(2.25, Rational(9, 4).to_f)
   assert_float(-0.75, Rational(-3, 4).to_f)
   assert_float(6.666666666666667, Rational(20, 3).to_f)
+end
+
+assert 'Rational#to_f with bigint numerator and denominator' do
+  skip 'no Float in this build' unless RATIONAL_FLOAT
+  begin
+    big = 10 ** 400
+  rescue RangeError
+    skip 'requires mruby-bigint'
+  end
+  assert_equal(1.0, Rational(big + 1, big + 3).to_f)
 end
 
 assert 'Float#to_r and Rational(Float) for a float below 2**-10' do
@@ -133,8 +183,43 @@ assert 'Rational#to_i' do
   assert_equal(-15, Rational(-30, 2).to_i)
 end
 
+assert 'Rational#to_i truncates a negative bigint rational toward zero' do
+  begin
+    big = 10 ** 30
+  rescue RangeError
+    skip 'requires mruby-bigint'
+  end
+  assert_equal(-142857142857142857142857142857, Rational(-big, 7).to_i)
+  # quotients that are not big themselves
+  assert_equal(0, Rational(-1, big).to_i)
+  assert_equal(-34, Rational(-7 * big, 2 * (big / 10) + 1).to_i)
+  assert_equal(-10, Rational(-big, big / 10).to_i)
+end
+
+assert 'Rational#to_f with a redefined Integer#fdiv' do
+  skip unless RATIONAL_FLOAT
+  r = begin
+    Rational(10 ** 30, 7)
+  rescue RangeError
+    skip 'requires mruby-bigint'
+  end
+  begin
+    Integer.class_eval do
+      alias_method :__fdiv_orig, :fdiv
+      def fdiv(_other) = "not a number"
+    end
+    assert_raise(TypeError) { r.to_f }
+  ensure
+    Integer.class_eval do
+      alias_method :fdiv, :__fdiv_orig
+      undef_method :__fdiv_orig
+    end
+  end
+end
+
 assert 'Rational#*' do
   assert_rational(Rational(4, 9),    Rational(2, 3)  * Rational(2, 3))
+  assert_raise(TypeError) { Rational(2, 1) * "ab" }
   assert_rational(Rational(900, 1),  Rational(900)   * Rational(1))
   assert_rational(Rational(1, 1),    Rational(-2, 9) * Rational(-9, 2))
   assert_rational(Rational(9, 2),    Rational(9, 8)  * 4)
@@ -605,6 +690,15 @@ assert 'Float#>=(Rational)' do
   assert_not_operator(0.6, :>=, Rational(2,3))
 end
 
+assert 'Range#size with a Rational' do
+  assert_equal 3, (1..Rational(7, 2)).size
+  assert_equal 3, (1...Rational(7, 2)).size
+  assert_equal 3, (1...Rational(4, 1)).size
+  assert_equal 0, (1..Rational(-1, 2)).size
+  skip 'no Float in this build' unless RATIONAL_FLOAT
+  assert_raise(TypeError) { (Rational(1, 3)..Rational(4, 3)).size }
+end
+
 assert 'Rational#negative?' do
   assert_predicate(Rational(-2,3), :negative?)
   assert_predicate(Rational(2,-3), :negative?)
@@ -616,6 +710,30 @@ assert 'Rational#frozen?' do
   assert_predicate(1r, :frozen?)
   assert_predicate(Rational(2,3), :frozen?)
   assert_predicate(4/5r, :frozen?)
+end
+
+assert 'Rational with a bigint part and a Float' do
+  skip 'no Float in this build' unless RATIONAL_FLOAT
+  begin
+    big = 1 << 70
+  rescue RangeError
+    skip 'requires mruby-bigint'
+  end
+
+  # The numerator and the denominator of these are pointers, which must not be
+  # read as if they were the integers of the narrow layout.
+  wide = Rational(big, 3)
+  assert_float(wide.to_f + 0.5, wide + 0.5)
+  assert_float(wide.to_f - 0.5, wide - 0.5)
+  assert_float(wide.to_f * 0.5, wide * 0.5)
+  assert_float(wide.to_f / 0.5, wide / 0.5)
+  assert_float(wide.to_f / 0.5, wide.quo(0.5))
+
+  small = Rational(1, big)
+  assert_equal(1.0, small + 1.0)
+  assert_equal(-1.0, small - 1.0)
+  assert_equal(1.0, small * big.to_f)
+  assert_equal(1.0, small / small.to_f)
 end
 
 assert 'Rational#**' do
@@ -685,6 +803,30 @@ assert 'Rational#** is exact for a whole exponent' do
   assert_rational(Rational(12157665459056928801, 1099511627776), Rational(2, 3) ** -40)
 end
 
+assert 'Integer#**(Rational)' do
+  # a whole exponent is exact, and gives a Rational as Rational#** does
+  assert_rational(16r, 4 ** 2r)
+  assert_rational(1/16r, 4 ** -2r)
+  assert_rational(1r, 4 ** 0r)
+  assert_rational(-27r, (-3) ** 3r)
+  assert_raise(ZeroDivisionError) { 0 ** -1r }
+
+  if RATIONAL_FLOAT
+    assert_float(2.0, 4 ** (1/2r))
+    assert_float(0.5, 4 ** (-1/2r))
+    assert_float(8.0, 4 ** (3/2r))
+    assert_float(0.0, 0 ** (1/2r))
+  end
+
+  begin
+    big = 1 << 70
+  rescue RangeError
+    skip 'requires mruby-bigint'
+  end
+  assert_rational(Rational(1 << 140, 1), big ** 2r)
+  assert_float((1 << 35).to_f, big ** (1/2r)) if RATIONAL_FLOAT
+end
+
 assert 'Integer#quo' do
   a = 6.quo(5)
   assert_equal 6/5r, a
@@ -705,6 +847,24 @@ assert 'Integer#quo with a Bigint operand' do
   assert_kind_of Rational, big.quo(big / 2)
   assert_equal Rational(big * 3, 1), big.quo(Rational(1, 3))
   assert_raise(ZeroDivisionError) { big.quo(0) }
+end
+
+assert 'Integer#+, #- and #* of a Bigint and a Rational stay exact' do
+  k = 65
+  begin
+    big = 1 << k
+  rescue RangeError
+    skip 'requires mruby-bigint'
+  end
+  assert_equal Rational(big * 2 + 1, 2), big + Rational(1, 2)
+  assert_equal Rational(big * 2 - 1, 2), big - Rational(1, 2)
+  assert_equal Rational(big / 2, 1), big * Rational(1, 2)
+  assert_equal Rational(big * -2 + 1, 2), -big + Rational(1, 2)
+  assert_kind_of Rational, big * Rational(1, 2)
+  # the Rational may hold a Bigint too
+  assert_equal Rational(big * 5, 3), big + Rational(big * 2, 3)
+  assert_equal Rational(big, 3), big - Rational(big * 2, 3)
+  assert_equal Rational(1, 1), big * Rational(1, big)
 end
 
 assert 'Kernel#Rational with a Rational operand stays exact' do
@@ -848,4 +1008,93 @@ assert 'Rational arithmetic when a product overflows mrb_int but neither side is
     assert_raise(ZeroDivisionError) { Rational(1, h) / Rational(0, 5) }
     assert_raise(ZeroDivisionError) { Rational(h, 3) / Rational(0, 5) }
   end
+end
+
+assert('Rational#dup and #clone') do
+  n = 3r
+  assert_same n, n.dup
+  assert_same n, n.clone
+  assert_same n, n.clone(freeze: true)
+  assert_raise(ArgumentError) { n.clone(freeze: false) }
+end
+
+assert('Rational#div, #%, #divmod and #remainder') do
+  # x, y, x.div(y), x % y, x.remainder(y)
+  [
+    [Rational(7, 2),  Rational(2, 3),  5,  Rational(1, 6),  Rational(1, 6)],
+    [Rational(7, 2),  Rational(-2, 3), -6, Rational(-1, 2), Rational(1, 6)],
+    [Rational(-7, 2), Rational(2, 3),  -6, Rational(1, 2),  Rational(-1, 6)],
+    [Rational(-7, 2), Rational(-2, 3), 5,  Rational(-1, 6), Rational(-1, 6)],
+    [Rational(7, 2),  2,               1,  Rational(3, 2),  Rational(3, 2)],
+    [Rational(-7, 2), 2,               -2, Rational(1, 2),  Rational(-3, 2)],
+    [Rational(4, 3),  Rational(2, 3),  2,  Rational(0),     Rational(0)],
+    [Rational(4, 3),  Rational(-2, 3), -2, Rational(0),     Rational(0)],
+  ].each do |x, y, div, mod, rem|
+    assert_equal div, x.div(y)
+    assert_rational mod, x % y
+    assert_rational mod, x.modulo(y)
+    q, r = x.divmod(y)
+    assert_equal div, q
+    assert_rational mod, r
+    assert_rational rem, x.remainder(y)
+  end
+
+  [0, Rational(0)].each do |zero|
+    assert_raise(ZeroDivisionError) { Rational(7, 2).div(zero) }
+    assert_raise(ZeroDivisionError) { Rational(7, 2) % zero }
+    assert_raise(ZeroDivisionError) { Rational(7, 2).divmod(zero) }
+    assert_raise(ZeroDivisionError) { Rational(7, 2).remainder(zero) }
+  end
+  assert_raise(TypeError) { Rational(7, 2) % nil }
+  assert_raise(TypeError) { Rational(7, 2).divmod("a") }
+end
+
+assert('Rational#div, #%, #divmod and #remainder with a Float') do
+  skip unless Object.const_defined?(:Float)
+  x = Rational(7, 2)
+  assert_equal 4, x.div(0.75)
+  assert_equal 0.5, x % 0.75
+  assert_equal [4, 0.5], x.divmod(0.75)
+  assert_equal(-0.5, (-x).remainder(0.75))
+  inf = 1.0 / 0.0
+  assert_rational(-x, (-x).remainder(inf))
+  assert_rational x, x.remainder(-inf)
+  assert_raise(ZeroDivisionError) { x.div(0.0) }
+  assert_raise(ZeroDivisionError) { x % 0.0 }
+end
+
+assert('Integer#div, #%, #divmod and #remainder with a Rational') do
+  # x, y, x.div(y), x % y, x.remainder(y)
+  [
+    [7,  Rational(2, 3),  10,  Rational(1, 3),  Rational(1, 3)],
+    [7,  Rational(-2, 3), -11, Rational(-1, 3), Rational(1, 3)],
+    [-7, Rational(2, 3),  -11, Rational(1, 3),  Rational(-1, 3)],
+    [-7, Rational(-2, 3), 10,  Rational(-1, 3), Rational(-1, 3)],
+  ].each do |x, y, div, mod, rem|
+    assert_equal div, x.div(y)
+    assert_rational mod, x % y
+    q, r = x.divmod(y)
+    assert_equal div, q
+    assert_rational mod, r
+    assert_rational rem, x.remainder(y)
+  end
+  assert_raise(ZeroDivisionError) { 7.div(Rational(0)) }
+  assert_raise(ZeroDivisionError) { 7 % Rational(0) }
+end
+
+assert('Bigint#div, #%, #divmod and #remainder with a Rational') do
+  # a variable, as a constant shift wider than mrb_int is folded
+  k = 70
+  begin
+    x = 1 << k
+  rescue RangeError
+    skip 'requires mruby-bigint'
+  end
+  y = Rational(2, 3)
+  assert_equal x * 3 / 2, x.div(y)
+  assert_rational Rational(0), x % y
+  assert_equal(-(x * 3 / 2), x.div(-y))
+  assert_rational Rational(1, 3), (x + 1) % y
+  assert_rational Rational(1, 3), (x + 1).remainder(y)
+  assert_rational Rational(-1, 3), (-x - 1).remainder(y)
 end

@@ -29,6 +29,17 @@ assert('String#% with the 0 flag and a sign') do
   assert_equal "-1.500  ", "%-08.3f" % -1.5
 end
 
+assert('String#% of a float with both the + and the space flag') do
+  skip unless Object.const_defined?(:Float)
+  # the space flag is ignored when + is given too, as for integers
+  assert_equal "+1", "%+ g" % 1.0
+  assert_equal "+1", "% +g" % 1.0
+  assert_equal "+1.500000", "% +f" % 1.5
+  assert_equal "+1.000000e+00", "%+ e" % 1.0
+  assert_equal "+0003.14", "%+ 08.2f" % 3.14159
+  assert_equal "-1", "% +g" % -1.0
+end
+
 assert('String#% with the 0 flag and a leading 9') do
   skip unless Object.const_defined?(:Float)
   assert_equal "009.5", "%05.1f" % 9.5
@@ -178,10 +189,36 @@ assert("String#% %d") do
   assert_equal("10000",  "%4d" % 10000)
 end
 
+assert("String#% %f, %e and %g of a string") do
+  skip unless Object.const_defined?(:Float)
+  assert_equal "1.50", "%.2f" % "1.5"
+  assert_equal "-2.000000", "%f" % " -2 "
+  assert_equal "10.5", "%g" % "1_0.5"
+  assert_equal "1.500000e+00|+3", "%e|%+G" % ["1.5", "3"]
+  assert_equal "     1.5", "%*.*f" % [8, 1, "1.5"]
+  assert_equal "1.5", "%<a>.1f" % {a: "1.5"}
+
+  # out of range where a float is 32 bits wide
+  assert_equal "%010f" % "1e39".to_f, "%010f" % "1e39"
+
+  # what is not a number is refused, not read up to where it stops being one
+  ["", "abc", "1.5x", "1__0"].each do |s|
+    assert_raise(ArgumentError) { "%f" % s }
+  end
+  assert_raise(TypeError) { "%f" % nil }
+  assert_raise(TypeError) { "%f" % :a }
+end
+
 assert("String#% invalid format") do
   assert_raise ArgumentError do
     "%?" % ""
   end
+end
+
+assert("String#% with an unterminated name") do
+  assert_raise(ArgumentError) { "%{a" % {a: 1} }
+  assert_raise(ArgumentError) { "%<a" % {a: 1} }
+  assert_raise(ArgumentError) { "%{a}x %{b" % {a: 1, b: 2} }
 end
 
 assert("sprintf %g with high precision") do
@@ -193,6 +230,15 @@ assert("sprintf %g with high precision") do
   assert_equal "7",                                                "%.51g" % 7.0
   assert_equal "7." + "0" * 50,                                    "%#.51g" % 7.0
   assert_equal "7",                                                "%.*g" % [1000, 7.0]
+end
+
+assert("sprintf %f writes all the digits of a large Float") do
+  skip unless Object.const_defined?(:Float)
+  skip "built with MRB_NO_EXACT_FLOAT_CONV" unless Mrbtest::EXACT_FLOAT_CONV
+  assert_equal "9223372036854775808.000000", "%f" % (2.0 ** 63)
+  skip if 1e39.infinite?
+  assert_equal "99999999999999991611392", "%.0f" % 1e23
+  assert_equal "1234567890123456708408451792896.00", "%.2f" % 1.2345678901234567e30
 end
 
 assert("sprintf %g/%G/%f magnitude buffer sizing") do
@@ -294,6 +340,17 @@ assert('sprintf("%c") with an integer that has no UTF-8 encoding') do
   assert_raise(ArgumentError) { sprintf("%c", wrapping) } if wide
 end
 
+assert('sprintf("%c") with an integer that is not a byte') do
+  skip if __ENCODING__ == "UTF-8"
+  # As CRuby does for a binary format string: the value is not cut down to
+  # its low byte.
+  assert_equal "\xFF", sprintf("%c", 255)
+  assert_equal "\x00", sprintf("%c", 0)
+  assert_raise(RangeError) { sprintf("%c", 256) }
+  assert_raise(RangeError) { sprintf("%c", 0x141) }
+  assert_raise(ArgumentError) { sprintf("%c", -1) }
+end
+
 assert('sprintf("%c") with a UTF-16 surrogate') do
   skip unless __ENCODING__ == "UTF-8"
   # A surrogate has a spelling here even though it is not a character: CRuby
@@ -304,6 +361,55 @@ assert('sprintf("%c") with a UTF-16 surrogate') do
   assert_equal "\xED\xBF\xBF", sprintf("%c", 0xDFFF)
   assert_equal "\xED\x9F\xBF", sprintf("%c", 0xD7FF)
   assert_equal "\xEE\x80\x80", sprintf("%c", 0xE000)
+end
+
+assert('sprintf("%s") counts its precision and width in characters') do
+  skip unless __ENCODING__ == "UTF-8"
+  # As CRuby does. A precision counted in bytes cut a character in two, and a
+  # width counted in bytes padded less than asked for.
+  assert_equal "hé|", sprintf("%.2s|", "héllo")
+  assert_equal "あ|", sprintf("%.1s|", "あい")
+  assert_equal "😀x|", sprintf("%.2s|", "😀x")
+  assert_equal "|", sprintf("%.0s|", "é")
+  assert_equal "été|", sprintf("%.5s|", "été")
+  assert_equal "    é|", sprintf("%5s|", "é")
+  assert_equal "é    |", sprintf("%-5s|", "é")
+  assert_equal "    あ|", sprintf("%5.1s|", "あい")
+  assert_equal "ét  |", sprintf("%-4.2s|", "été")
+  assert_equal "あいうえ|", sprintf("%3s|", "あいうえ")
+  # %p does the same with what inspect returns
+  assert_equal "\"ét|", sprintf("%.3p|", "été")
+  assert_equal "   \"é\"|", sprintf("%6p|", "é")
+  # a string read as bytes is still counted in bytes
+  if "".respond_to?(:force_encoding)
+    bin = "\xC3\xA9a".force_encoding(Encoding::BINARY)
+    assert_equal [0xC3, 0x7C], sprintf("%.1s|", bin).bytes
+    assert_equal [0x20, 0x20, 0xC3, 0xA9, 0x61, 0x7C], sprintf("%5s|", bin).bytes
+  end
+end
+
+assert('sprintf("%c") takes a character of more than one byte') do
+  skip unless __ENCODING__ == "UTF-8"
+  assert_equal "é|", sprintf("%c|", "é")
+  assert_equal "  é|", sprintf("%3c|", "é")
+  assert_equal "あ    |", sprintf("%-5c|", "あ")
+end
+
+assert('sprintf("%c") takes the first character of a string') do
+  # As CRuby does; an empty string has none, and the width is all padding
+  assert_equal "a|", sprintf("%c|", "abc")
+  assert_equal "  a|", sprintf("%3c|", "abc")
+  assert_equal "a  |", sprintf("%-3c|", "abc")
+  assert_equal "|", sprintf("%c|", "")
+  assert_equal "   |", sprintf("%3c|", "")
+  assert_equal "   |", sprintf("%-3c|", "")
+  assert_equal "ab", sprintf("%c%c", "ax", "by")
+  assert_raise(ArgumentError) { sprintf("%c", nil) }
+  if __ENCODING__ == "UTF-8"
+    assert_equal "é|", sprintf("%c|", "éa")
+    assert_equal "  あ|", sprintf("%3c|", "あい")
+    assert_equal [0xC3, 0x7C], sprintf("%c|", "\xC3a").bytes
+  end
 end
 
 assert('what the string sprintf builds claims') do
@@ -488,4 +594,36 @@ assert('sprintf encoding across stack and heap spill') do
   s4 = sprintf("%s%s", "あ" * 60, "い" * 60)
   assert_equal Encoding::UTF_8, s4.encoding
   assert_equal 120, s4.length
+end
+
+assert("sprintf with a name that the hash lacks") do
+  h = {a: 1}
+  [["%{sprintf_none}", "key{sprintf_none} not found"],
+   ["%<sprintf_none>d", "key<sprintf_none> not found"]].each do |f, msg|
+    e = assert_raise(KeyError) { sprintf(f, h) }
+    assert_equal msg, e.message
+    assert_same h, e.receiver
+    assert_equal :sprintf_none, e.key
+  end
+end
+
+assert('sprintf keeps its arguments while it calls back') do
+  skip "requires mruby-objectspace" unless Object.const_defined?(:ObjectSpace)
+  # the array that many arguments are passed in is replaced from #to_s
+  block = Object.new
+  def block.to_proc
+    ObjectSpace.each_object(Array) { |a| $sprintf_args = a if a[1] == :sprintf_mark }
+    $sprintf_args.push(0).pop if $sprintf_args
+    Proc.new {}
+  end
+  v = Object.new
+  def v.to_s
+    [].replace($sprintf_args) if $sprintf_args
+    "v"
+  end
+  begin
+    assert_equal "sprintf_markv" + "1" * 23, sprintf("%s" * 25, :sprintf_mark, v, *[1] * 23, &block)
+  ensure
+    $sprintf_args = nil
+  end
 end

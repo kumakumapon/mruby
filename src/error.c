@@ -20,6 +20,11 @@
 void
 mrb_exc_mesg_set(mrb_state *mrb, struct RException *exc, mrb_value mesg)
 {
+  if (mrb_nil_p(mesg)) {
+    /* no message; #message answers the name of the class */
+    exc->mesg = NULL;
+    return;
+  }
   if (!mrb_string_p(mesg)) {
     mesg = mrb_obj_as_string(mrb, mesg);
   }
@@ -64,7 +69,9 @@ exc_initialize(mrb_state *mrb, mrb_value exc)
 {
   mrb_value mesg;
 
-  if (mrb_get_args(mrb, "|o", &mesg) == 1) {
+  mrb_int argc = mrb_get_args(mrb, "|o", &mesg);
+  mrb_check_frozen(mrb, mrb_obj_ptr(exc));
+  if (argc == 1) {
     mrb_exc_mesg_set(mrb, mrb_exc_ptr(exc), mesg);
   }
   return exc;
@@ -123,20 +130,70 @@ exc_to_s(mrb_state *mrb, mrb_value exc)
 
 /*
  * call-seq:
+ *   exception.message   ->  string
+ *
+ * Returns the result of `to_s`, which a class may override.
+ */
+
+static mrb_value
+exc_message(mrb_state *mrb, mrb_value exc)
+{
+  if (mrb_func_basic_p(mrb, exc, MRB_SYM(to_s), exc_to_s)) {
+    return exc_to_s(mrb, exc);
+  }
+  return mrb_funcall_argv(mrb, exc, MRB_SYM(to_s), 0, NULL);
+}
+
+/*
+ * call-seq:
  *   exception.inspect   -> string
  *
- * Returns this exception's filename, line number,
- * message and class name.
- * If filename or line number is not set,
- * returns message and class name.
+ * Returns the class name and the result of `to_s`, or only the class name
+ * when there is no message. A message of several lines is inspected.
  */
 
 mrb_value
 mrb_exc_inspect(mrb_state *mrb, mrb_value exc)
 {
   mrb_value cname = mrb_mod_to_s(mrb, mrb_obj_value(mrb_obj_class(mrb, exc)));
-  mrb_value mesg = mrb_exc_mesg_get(mrb, mrb_exc_ptr(exc)); /* string or nil */
-  return (mrb_nil_p(mesg)||RSTRING_LEN(mesg)==0) ? cname : mrb_format(mrb, "#<%v: %v>", cname, mesg);
+  mrb_value mesg;
+
+  if (mrb_func_basic_p(mrb, exc, MRB_SYM(to_s), exc_to_s)) {
+    mesg = mrb_exc_mesg_get(mrb, mrb_exc_ptr(exc)); /* string or nil */
+    if (mrb_nil_p(mesg)) return cname;
+  }
+  else {
+    mesg = mrb_obj_as_string(mrb, exc);
+  }
+  if (RSTRING_LEN(mesg) == 0) return cname;
+  if (memchr(RSTRING_PTR(mesg), '\n', RSTRING_LEN(mesg))) {
+    return mrb_format(mrb, "#<%v:%v>", cname, mrb_inspect(mrb, mesg));
+  }
+  return mrb_format(mrb, "#<%v: %v>", cname, mesg);
+}
+
+/*
+ * call-seq:
+ *   exception == obj   -> true or false
+ *
+ * Returns true when `obj` is an exception of the same class with the same
+ * message and the same backtrace.
+ */
+static mrb_value
+exc_equal(mrb_state *mrb, mrb_value exc)
+{
+  mrb_value obj = mrb_get_arg1(mrb);
+
+  if (mrb_obj_equal(mrb, exc, obj)) return mrb_true_value();
+  if (!mrb_exception_p(obj) || mrb_obj_class(mrb, exc) != mrb_obj_class(mrb, obj)) {
+    return mrb_false_value();
+  }
+  if (!mrb_equal(mrb, mrb_exc_mesg_get(mrb, mrb_exc_ptr(exc)),
+                      mrb_exc_mesg_get(mrb, mrb_exc_ptr(obj)))) {
+    return mrb_false_value();
+  }
+  return mrb_bool_value(mrb_equal(mrb, mrb_exc_backtrace(mrb, exc),
+                                       mrb_exc_backtrace(mrb, obj)));
 }
 
 mrb_value
@@ -149,32 +206,12 @@ mrb_exc_get_output(mrb_state *mrb, struct RObject *exc)
 
 void mrb_keep_backtrace(mrb_state *mrb, mrb_value exc);
 
-static void
-set_backtrace(mrb_state *mrb, mrb_value exc, mrb_value backtrace)
-{
-  if (!mrb_array_p(backtrace)) {
-  type_err:
-    mrb_raise(mrb, E_TYPE_ERROR, "backtrace must be Array of String");
-  }
-  else {
-    const mrb_value *p = RARRAY_PTR(backtrace);
-    const mrb_value *pend = p + RARRAY_LEN(backtrace);
-
-    while (p < pend) {
-      if (!mrb_string_p(*p)) goto type_err;
-      p++;
-    }
-  }
-  mrb_exc_ptr(exc)->backtrace = mrb_basic_ptr(backtrace);
-  mrb_field_write_barrier_value(mrb, mrb_basic_ptr(exc), backtrace);
-}
-
 static mrb_value
 exc_set_backtrace(mrb_state *mrb, mrb_value exc)
 {
   mrb_value backtrace = mrb_get_arg1(mrb);
 
-  set_backtrace(mrb, exc, backtrace);
+  mrb_exc_set_backtrace(mrb, exc, backtrace);
   return backtrace;
 }
 
@@ -664,28 +701,24 @@ mrb_bug(mrb_state *mrb, const char *mesg)
   exit(EXIT_FAILURE);
 }
 
+/* The exception `raise exc, mesg` raises: what `exception` answers, which an
+   exception class, an exception and anything else that can stand for one
+   have.  An undef `mesg` is one that was not given. */
 mrb_value
 mrb_make_exception(mrb_state *mrb, mrb_value exc, mrb_value mesg)
 {
-  mrb_int n = 1;
+  mrb_int n = mrb_undef_p(mesg) ? 0 : 1;
 
-  if (mrb_nil_p(mesg)) {
-    n = 0;
+  if (n == 0 && mrb_exception_p(exc) &&
+      mrb_func_basic_p(mrb, exc, MRB_SYM(exception), exc_exception)) {
+    return exc;
   }
-  if (mrb_class_p(exc)) {
-    exc = mrb_funcall_argv(mrb, exc, MRB_SYM(new), n, &mesg);
-  }
-  else if (mrb_exception_p(exc)) {
-    if (n > 0) {
-      exc = mrb_obj_clone(mrb, exc);
-      mrb_exc_mesg_set(mrb, mrb_exc_ptr(exc), mesg);
-    }
-  }
-  else {
+  if (!mrb_respond_to(mrb, exc, MRB_SYM(exception))) {
     mrb_raise(mrb, E_TYPE_ERROR, "exception class/object expected");
   }
-  if (mrb_type(exc) != MRB_TT_EXCEPTION) {
-    mrb_raise(mrb, E_EXCEPTION, "exception object expected");
+  exc = mrb_funcall_argv(mrb, exc, MRB_SYM(exception), n, &mesg);
+  if (!mrb_exception_p(exc)) {
+    mrb_raise(mrb, E_TYPE_ERROR, "exception object expected");
   }
   return exc;
 }
@@ -809,7 +842,10 @@ mrb_name_error_recv(mrb_state *mrb, mrb_sym id, mrb_value recv, const char *fmt,
 static mrb_noreturn void
 frozen_error(mrb_state *mrb, mrb_value v)
 {
-  mrb_raisef(mrb, E_FROZEN_ERROR, "can't modify frozen %T", v);
+  mrb_value exc = mrb_exc_new_str(mrb, E_FROZEN_ERROR, mrb_format(mrb, "can't modify frozen %T", v));
+  /* for FrozenError#receiver (mruby-exception-ext) */
+  mrb_iv_set(mrb, exc, MRB_IVSYM(receiver), v);
+  mrb_exc_raise(mrb, exc);
 }
 
 /*
@@ -1045,6 +1081,30 @@ mrb_print_error(mrb_state *mrb)
 }
 
 /*
+ * Answers the exit status a SystemExit carries.
+ *
+ * It is asked for once the program has ended, with nothing left to rescue an
+ * error, so it does not raise: a status that is missing, as in a subclass
+ * whose `initialize` does not call `super`, or that is no Integer an `int`
+ * holds, means failure.
+ *
+ * mrb: The mruby state.
+ * exc: The exception, one MRB_EXC_EXIT_P() is true for.
+ */
+MRB_API int
+mrb_exc_exit_status(mrb_state *mrb, struct RObject *exc)
+{
+  mrb_value status = mrb_obj_iv_get(mrb, exc, MRB_IVSYM(status));
+
+  if (!mrb_integer_p(status)) return EXIT_FAILURE;
+  mrb_int n = mrb_integer(status);
+#if MRB_INT_MAX > INT_MAX
+  if (n < INT_MIN || n > INT_MAX) return EXIT_FAILURE;
+#endif
+  return (int)n;
+}
+
+/*
  * Clears the current exception status in the mruby state.
  *
  * After this function is called, `mrb->exc` will be NULL, indicating
@@ -1073,13 +1133,30 @@ mrb_check_error(mrb_state *mrb)
 static const mrb_mt_entry exception_rom_entries[] = {
   MRB_MT_ENTRY(exc_exception,     MRB_SYM(exception), MRB_ARGS_OPT(1)),
   MRB_MT_ENTRY(exc_initialize, MRB_SYM(initialize),    MRB_ARGS_OPT(1) | MRB_MT_PRIVATE),
+  MRB_MT_ENTRY(exc_equal,         MRB_OPSYM(eq),        MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(exc_to_s,          MRB_SYM(to_s),        MRB_ARGS_NONE()),
-  MRB_MT_ENTRY(exc_to_s,          MRB_SYM(message),     MRB_ARGS_NONE()),
+  MRB_MT_ENTRY(exc_message,       MRB_SYM(message),     MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_exc_inspect,   MRB_SYM(inspect),     MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_exc_backtrace, MRB_SYM(backtrace),   MRB_ARGS_NONE()),
   MRB_MT_ENTRY(exc_set_backtrace, MRB_SYM(set_backtrace), MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(exc_cause,         MRB_SYM(cause),       MRB_ARGS_NONE()),
 };
+
+/* `$!` is a global name whose value belongs to the running context. */
+static mrb_value
+errinfo_get(mrb_state *mrb)
+{
+  struct RObject *e = mrb->c->errinfo;
+
+  return e ? mrb_obj_value(e) : mrb_nil_value();
+}
+
+static void
+errinfo_set(mrb_state *mrb, mrb_value v)
+{
+  if (mrb_break_p(v)) return;   /* from an ensure that a break passes through */
+  mrb->c->errinfo = mrb_exception_p(v) ? mrb_obj_ptr(v) : NULL;
+}
 
 void
 mrb_init_exception(mrb_state *mrb)
@@ -1101,16 +1178,20 @@ mrb_init_exception(mrb_state *mrb)
   mrb_define_class_id(mrb, MRB_SYM(ZeroDivisionError), E_STANDARD_ERROR);                              /* 15.2.30 */
   struct RClass *script_error = mrb_define_class_id(mrb, MRB_SYM(ScriptError), exception);             /* 15.2.37 */
   mrb_define_class_id(mrb, MRB_SYM(NotImplementedError), script_error);
+  mrb_define_class_id(mrb, MRB_SYM(AbstractMethodError), script_error);                                /* [Feature #18915] */
   mrb_define_class_id(mrb, MRB_SYM(SyntaxError), script_error);                                        /* 15.2.38 */
   struct RClass *index_error = mrb_define_class_id(mrb, MRB_SYM(IndexError), E_STANDARD_ERROR);        /* 15.2.33 */
   mrb_define_class_id(mrb, MRB_SYM(KeyError), index_error);
   mrb_define_class_id(mrb, MRB_SYM(NoMatchingPatternError), E_STANDARD_ERROR);                         /* pattern matching */
   struct RClass *stack_error = mrb_define_class_id(mrb, MRB_SYM(SystemStackError), exception);
-  mrb->stack_err = mrb_obj_ptr(mrb_exc_new_lit(mrb, stack_error, "stack level too deep"));
+  mrb->stack_err = mrb_obj_ptr(mrb_exc_new_str(mrb, stack_error, mrb_str_new_lit_frozen(mrb, "stack level too deep")));
 
   struct RClass *nomem_error = mrb_define_class_id(mrb, MRB_SYM(NoMemoryError), exception);
-  mrb->nomem_err = mrb_obj_ptr(mrb_exc_new_lit(mrb, nomem_error, "Out of memory"));
+  mrb->nomem_err = mrb_obj_ptr(mrb_exc_new_str(mrb, nomem_error, mrb_str_new_lit_frozen(mrb, "Out of memory")));
 #ifdef MRB_GC_FIXED_ARENA
-  mrb->arena_err = mrb_obj_ptr(mrb_exc_new_lit(mrb, nomem_error, "arena overflow error"));
+  mrb->arena_err = mrb_obj_ptr(mrb_exc_new_str(mrb, nomem_error, mrb_str_new_lit_frozen(mrb, "arena overflow error")));
 #endif
+
+  /* `!` is not a word, so MRB_GVSYM() cannot spell the name */
+  mrb_gv_define_virtual(mrb, mrb_intern_lit(mrb, "$!"), errinfo_get, errinfo_set);
 }

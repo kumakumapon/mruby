@@ -316,7 +316,9 @@ mrb_class_name_class(mrb_state *mrb, struct RClass *outer, struct RClass *c, mrb
   }
   else {
     name = mrb_class_path(mrb, outer);
-    if (mrb_nil_p(name)) {      /* unnamed outer class */
+    /* unnamed outer class, or one whose own outer is: its path is a
+       temporary one until that class is named */
+    if (mrb_nil_p(name) || RSTRING_PTR(name)[0] == '#') {
       if (outer != mrb->object_class && outer != c) {
         mrb_obj_iv_set_force(mrb, (struct RObject*)c, MRB_SYM(__outer__),
                              mrb_obj_value(outer));
@@ -1170,8 +1172,9 @@ define_modfunc_copy(mrb_state *mrb, struct RClass *c, mrb_sym mid, mrb_method_t 
   mrb_define_method_raw(mrb, c->c, mid, m);
 }
 
-MRB_API void
-mrb_define_method_raw(mrb_state *mrb, struct RClass *c, mrb_sym mid, mrb_method_t m)
+/* returns whether the module got a copy of the method as its module method */
+static mrb_bool
+define_method_raw(mrb_state *mrb, struct RClass *c, mrb_sym mid, mrb_method_t m)
 {
   union mrb_mt_ptr ptr;
   /* The class the caller named, kept before the origin walk below moves `c`
@@ -1212,6 +1215,8 @@ mrb_define_method_raw(mrb_state *mrb, struct RClass *c, mrb_sym mid, mrb_method_
   mrb_bool modfunc = FALSE;
   if (mid == MRB_SYM(initialize) ||
       mid == MRB_SYM(initialize_copy) ||
+      mid == MRB_SYM(initialize_dup) ||
+      mid == MRB_SYM(initialize_clone) ||
       mid == MRB_SYM_Q(respond_to_missing)) {
     MRB_SET_VISIBILITY_FLAGS(flags, MRB_METHOD_PRIVATE_FL);
   }
@@ -1238,7 +1243,28 @@ mrb_define_method_raw(mrb_state *mrb, struct RClass *c, mrb_sym mid, mrb_method_
     if (mid == MRB_OPSYM(eq)) eq_defined_mark(mrb, named);
   }
   if (modfunc) {
-    define_modfunc_copy(mrb, c, mid, m);
+    define_modfunc_copy(mrb, named, mid, m);
+  }
+  return modfunc;
+}
+
+MRB_API void
+mrb_define_method_raw(mrb_state *mrb, struct RClass *c, mrb_sym mid, mrb_method_t m)
+{
+  define_method_raw(mrb, c, mid, m);
+}
+
+/* Defines a method the way a `def` does, and announces it: through
+   method_added, or singleton_method_added on a singleton class, and through
+   singleton_method_added again for the copy a module_function scope makes. */
+void
+mrb_define_method_def(mrb_state *mrb, struct RClass *c, mrb_sym mid, mrb_method_t m)
+{
+  mrb_bool modfunc = define_method_raw(mrb, c, mid, m);
+
+  mrb_method_added(mrb, c, mid);
+  if (modfunc) {
+    mrb_method_added(mrb, c->c, mid);
   }
 }
 
@@ -1969,7 +1995,9 @@ get_args_v(mrb_state *mrb, mrb_args_format format, void** ptr, va_list *ap)
       {
         const mrb_value **var;
         mrb_int *pl;
-        mrb_bool nocopy = (altmode || !argv_on_stack) ? TRUE : FALSE;
+        /* packed arguments are copied as well: ObjectSpace.each_object finds
+           their array, and a callback could change it */
+        mrb_bool nocopy = altmode;
 
         var = GET_ARG(const mrb_value**);
         pl = GET_ARG(mrb_int*);
@@ -2021,15 +2049,19 @@ get_args_v(mrb_state *mrb, mrb_args_format format, void** ptr, va_list *ap)
             if (!mrb_hash_key_p(mrb, ksrc, k)) {
               mrb_raisef(mrb, E_ARGUMENT_ERROR, "missing keyword: %n", *kname);
             }
-            *values = mrb_hash_delete_key(mrb, ksrc, k);
+            /* protect before the delete: the protect can run a full GC, and
+               once deleted the value is held by `values` alone */
+            *values = mrb_hash_fetch(mrb, ksrc, k, mrb_nil_value());
             mrb_gc_protect(mrb, *values);
+            mrb_hash_delete_key(mrb, ksrc, k);
           }
 
           for (mrb_int j = kwnum - required; j > 0; j--, kname++, values++) {
             mrb_value k = mrb_symbol_value(*kname);
             if (mrb_hash_key_p(mrb, ksrc, k)) {
-              *values = mrb_hash_delete_key(mrb, ksrc, k);
+              *values = mrb_hash_fetch(mrb, ksrc, k, mrb_nil_value());
               mrb_gc_protect(mrb, *values);
+              mrb_hash_delete_key(mrb, ksrc, k);
             }
             else {
               *values = mrb_undef_value();
@@ -2242,6 +2274,7 @@ include_module_at(mrb_state *mrb, struct RClass *c, struct RClass *ins_pos, stru
   struct RClass *ic;
   struct RClass *m0 = m;
   void *klass_mt = find_origin(c)->mt;
+  mrb_bool prepend = c == ins_pos && (c->flags & MRB_FL_CLASS_IS_PREPENDED);
 
   while (m) {
     struct RClass *p = c->super;
@@ -2256,6 +2289,8 @@ include_module_at(mrb_state *mrb, struct RClass *c, struct RClass *ins_pos, stru
 
     while (p) {
       if (c == p) original_seen = TRUE;
+      /* a module that is included in the class can be prepended to it too */
+      if (prepend && (p->flags & MRB_FL_CLASS_IS_ORIGIN)) break;
       if (p->tt == MRB_TT_ICLASS) {
         if (p->mt == m->mt) {
           if (!superclass_seen && original_seen) {
@@ -2264,7 +2299,7 @@ include_module_at(mrb_state *mrb, struct RClass *c, struct RClass *ins_pos, stru
           goto skip;
         }
       }
-      else if (p->tt == MRB_TT_CLASS) {
+      else if (p->tt == MRB_TT_CLASS || p->tt == MRB_TT_SCLASS) {
         if (!search_super) break;
         superclass_seen = TRUE;
       }
@@ -2344,27 +2379,35 @@ mrb_include_module(mrb_state *mrb, struct RClass *c, struct RClass *m)
   }
 }
 
+/* look for `mod` in the modules prepended to a module, from `p` up to its origin */
+static struct RClass*
+find_prepended(struct RClass *p, struct RClass *mod)
+{
+  while (!(p->flags & MRB_FL_CLASS_IS_ORIGIN) && p->c != mod) p = p->super;
+  return p;
+}
+
 static int
 fix_prepend_module(mrb_state *mrb, struct RBasic *obj, void *data)
 {
   struct RClass **m = (struct RClass**)data;
   struct RClass *c = (struct RClass*)obj;
 
-  if (c->tt == MRB_TT_CLASS || c->tt == MRB_TT_MODULE) {
-    struct RClass *p = c->super;
+  /* a singleton class has the modules of `extend` */
+  if ((c->tt == MRB_TT_CLASS || c->tt == MRB_TT_MODULE || c->tt == MRB_TT_SCLASS) && c != m[0]) {
     struct RClass *ins_pos = c;
-    while (p) {
-      if (c == m[0]) break;
-      if (p == m[0]->super->c) {
-        ins_pos = c;
-      }
-      if (p->tt == MRB_TT_CLASS) break;
+    struct RClass *q = m[0]->super;
+    for (struct RClass *p = c->super; p && p->tt == MRB_TT_ICLASS; p = p->super) {
       if (p->c == m[0]) {
         include_module_at(mrb, ins_pos, ins_pos, m[1], 0);
         break;
       }
-      c = p;
-      p = p->super;
+      /* go in front of the modules that were prepended to m[0] before; they
+         are mostly in the same order here, so go on from the last one */
+      q = find_prepended(q, p->c);
+      if (q->flags & MRB_FL_CLASS_IS_ORIGIN) q = find_prepended(m[0]->super, p->c);
+      if (q->flags & MRB_FL_CLASS_IS_ORIGIN) ins_pos = p;
+      else q = q->super;
     }
   }
   return MRB_EACH_OBJ_OK;
@@ -2423,6 +2466,28 @@ mrb_prepend_module(mrb_state *mrb, struct RClass *c, struct RClass *m)
   }
 }
 
+/* The arguments of include, prepend and extend: one module at least, each
+ * checked before any of them takes effect */
+static mrb_int
+get_module_args(mrb_state *mrb, mrb_value **argv, const char *verb)
+{
+  mrb_int argc;
+
+  mrb_get_args(mrb, "*", argv, &argc);
+  if (argc == 0) mrb_argnum_error(mrb, 0, 1, -1);
+  for (mrb_int i = 0; i < argc; i++) {
+    mrb_check_type(mrb, (*argv)[i], MRB_TT_MODULE);
+#ifdef MRB_USE_REFINEMENTS
+    if (MRB_CLASS_REFINEMENT_P(mrb_class_ptr((*argv)[i]))) {
+      mrb_raisef(mrb, E_TYPE_ERROR, "Cannot %s refinement", verb);
+    }
+#else
+    (void)verb;
+#endif
+  }
+  return argc;
+}
+
 /*
  *  call-seq:
  *     mod.prepend(module, ...) -> self
@@ -2443,11 +2508,12 @@ mrb_prepend_module(mrb_state *mrb, struct RClass *c, struct RClass *m)
  *     end
  *     Klass.new.hello   #=> "Hello from Mod.\n"
  */
-/* the base of append_features/prepend_features: a class or a module */
+/* the base of append_features/prepend_features: a class, a singleton
+ * class or a module */
 static void
 check_feature_base(mrb_state *mrb, mrb_value base)
 {
-  if (!mrb_class_p(base) && !mrb_module_p(base)) {
+  if (!mrb_class_p(base) && !mrb_sclass_p(base) && !mrb_module_p(base)) {
     mrb_raisef(mrb, E_TYPE_ERROR, "wrong argument type %C (expected Module)", mrb_obj_class(mrb, base));
   }
 }
@@ -2467,15 +2533,13 @@ static mrb_value
 mrb_mod_prepend(mrb_state *mrb, mrb_value mod)
 {
   struct RClass *c = mrb_class_ptr(mod);
-  mrb_int argc;
   mrb_value *argv;
   mrb_sym prepended = MRB_SYM(prepended);
   mrb_sym prepend_features = MRB_SYM(prepend_features);
 
-  mrb_get_args(mrb, "*", &argv, &argc);
+  mrb_int argc = get_module_args(mrb, &argv, "prepend");
   while (argc--) {
     mrb_value m = argv[argc];
-    mrb_check_type(mrb, m, MRB_TT_MODULE);
     if (mrb_func_basic_p(mrb, m, prepend_features, mrb_mod_prepend_features)) {
       mrb_prepend_module(mrb, c, mrb_class_ptr(m));
     }
@@ -2521,15 +2585,13 @@ static mrb_value
 mrb_mod_include(mrb_state *mrb, mrb_value mod)
 {
   struct RClass *c = mrb_class_ptr(mod);
-  mrb_int argc;
   mrb_value *argv;
   mrb_sym included = MRB_SYM(included);
   mrb_sym append_features = MRB_SYM(append_features);
 
-  mrb_get_args(mrb, "*", &argv, &argc);
+  mrb_int argc = get_module_args(mrb, &argv, "include");
   while (argc--) {
     mrb_value m = argv[argc];
-    mrb_check_type(mrb, m, MRB_TT_MODULE);
     if (mrb_func_basic_p(mrb, m, append_features, mrb_mod_append_features)) {
       mrb_include_module(mrb, c, mrb_class_ptr(m));
     }
@@ -2596,17 +2658,15 @@ mrb_mod_extend_object(mrb_state *mrb, mrb_value mod)
 mrb_value
 mrb_obj_extend(mrb_state *mrb, mrb_value obj)
 {
-  mrb_int argc;
   mrb_value *argv;
   mrb_sym extended = MRB_SYM(extended);
   mrb_sym extend_object = MRB_SYM(extend_object);
 
-  mrb_get_args(mrb, "*", &argv, &argc);
+  mrb_int argc = get_module_args(mrb, &argv, "extend object with");
 
   mrb_value cc = mrb_singleton_class(mrb, obj);
   while (argc--) {
     mrb_value mod = argv[argc];
-    mrb_check_type(mrb, mod, MRB_TT_MODULE);
     if (mrb_func_basic_p(mrb, mod, extend_object, mrb_mod_extend_object)) {
       mrb_include_module(mrb, mrb_class_ptr(cc), mrb_class_ptr(mod));
     }
@@ -2740,6 +2800,31 @@ visibility_result(mrb_state *mrb, const mrb_value *argv, mrb_int argc)
   return mrb_ary_new_from_values(mrb, argc, argv);
 }
 
+/* The method `m`, found under the name `mid` in `owner`, as an entry for
+   another class or another name. A method written in Ruby is wrapped in an
+   alias proc, which runs it under the name and the class it was found with,
+   so that a `super` in it goes on from there, not from the class that holds
+   the entry. */
+static mrb_method_t
+method_alias(mrb_state *mrb, mrb_method_t m, mrb_sym mid, struct RClass *owner)
+{
+  if (MRB_METHOD_CFUNC_P(m)) return m;
+
+  const struct RProc *p = MRB_METHOD_PROC(m);
+  if (MRB_PROC_CFUNC_P(p) || MRB_PROC_ALIAS_P(p)) return m;
+
+  struct RProc *pnew = MRB_OBJ_ALLOC(mrb, MRB_TT_PROC, mrb->proc_class);
+  int vis = MRB_METHOD_VISIBILITY(m);
+
+  pnew->body.mid = mid;
+  pnew->upper = p;
+  pnew->e.target_class = owner;
+  pnew->flags |= MRB_PROC_ALIAS;
+  MRB_METHOD_FROM_PROC(m, pnew);
+  MRB_METHOD_SET_VISIBILITY(m, vis);
+  return m;
+}
+
 /* Gives each named method of `c` the visibility `vis`. */
 static void
 mod_set_visibility(mrb_state *mrb, struct RClass *c, mrb_int argc, const mrb_value *argv, int vis)
@@ -2752,11 +2837,10 @@ mod_set_visibility(mrb_state *mrb, struct RClass *c, mrb_int argc, const mrb_val
 
      On a prepended class that table is the origin's, not `c`'s: `c` only
      has the prepended module in front of it, and a copy written to `c`
-     would outrank the module instead of falling behind it. The frozen
-     check still runs on `c`, the class the caller named and the one
-     `mrb_check_frozen()` can see the flag on; `mrb_method_search()` still
-     starts its walk from `c` too, exactly as it would without this
-     change. */
+     would outrank the module instead of falling behind it. The search
+     starts there as well: the method the module has under that name is not
+     the one to change. The frozen check still runs on `c`, the class the
+     caller named and the one `mrb_check_frozen()` can see the flag on. */
   struct RClass *t = c;
   MRB_CLASS_ORIGIN(t);
   mrb_mt_tbl *h = mt_writable(mrb, c, t);
@@ -2765,10 +2849,21 @@ mod_set_visibility(mrb_state *mrb, struct RClass *c, mrb_int argc, const mrb_val
     argc = RARRAY_LEN(argv[0]);
     argv = RARRAY_PTR(argv[0]);
   }
+  int ai = mrb_gc_arena_save(mrb);
   for (int i=0; i<argc; i++) {
     /* a Symbol or a String, as in CRuby */
     mrb_sym mid = mrb_obj_to_sym(mrb, argv[i]);
-    mrb_method_t m = mrb_method_search(mrb, c, mid);
+    struct RClass *owner = t;
+    mrb_method_t m = mrb_method_search_vm(mrb, &owner, mid);
+    if (MRB_METHOD_UNDEF_P(m)) {
+      mrb_name_error(mrb, mid, "undefined method '%n' for class %C", mid, c);
+    }
+    if (owner != t) {
+      /* an inherited method that has the visibility already stays where it
+         is, and a copy of one goes on from there in a `super` */
+      if (MRB_METHOD_VISIBILITY(m) == (uint32_t)vis) continue;
+      m = method_alias(mrb, m, mid, owner);
+    }
     MRB_METHOD_SET_VISIBILITY(m, vis);
     union mrb_mt_ptr ptr;
     if (MRB_METHOD_PROC_P(m)) {
@@ -2786,6 +2881,7 @@ mod_set_visibility(mrb_state *mrb, struct RClass *c, mrb_int argc, const mrb_val
       ptr.func = MRB_METHOD_FUNC(m);
     }
     mt_put(mrb, h, mid, m.flags, ptr);
+    mrb_gc_arena_restore(mrb, ai);
     mc_clear_by_id(mrb, mid);
     mrb_builtin_op_update(mrb, mid);
   }
@@ -3583,13 +3679,17 @@ mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym
   /* check way 0 */
   if (mc->c == c && mc->mid == mid) {
     *cp = mc->c0;
-    return mc->m;
+    m.flags = mc->flags;
+    m.as.proc = mc->as.proc;
+    return m;
   }
   /* check way 1 */
   mc++;
   if (mc->c == c && mc->mid == mid) {
     *cp = mc->c0;
-    return mc->m;
+    m.flags = mc->flags;
+    m.as.proc = mc->as.proc;
+    return m;
   }
 #endif
 
@@ -3610,7 +3710,8 @@ mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym
         mc->c = oc;
         mc->c0 = c;
         mc->mid = mid;
-        mc->m = m;
+        mc->flags = m.flags;
+        mc->as.proc = m.as.proc;
 #endif
         return m;
       }
@@ -3807,18 +3908,26 @@ mod_attr_define(mrb_state *mrb, mrb_value mod, mrb_bool reader, mrb_bool writer)
   int ai = mrb_gc_arena_save(mrb);
   for (int i=0; i<argc; i++) {
     mrb_sym sym = to_sym(mrb, argv[i]);
+    mrb_int at = RARRAY_LEN(names);
+    /* A symbol made from a String is held by nothing else yet, and each name
+       that is made from it can start a symbol GC. The same goes for the name
+       of the instance variable, until a proc has it. */
+    mrb_ary_push(mrb, names, mrb_symbol_value(sym));
     mrb_value ivar = prepare_ivar_name(mrb, sym);
+    mrb_ary_push(mrb, names, ivar);
     for (int w = 0; w < 2; w++) {
       if (!(w ? writer : reader)) continue;
       mrb_sym mid = w ? prepare_writer_name(mrb, sym) : sym;
+      mrb_ary_set(mrb, names, at++, mrb_symbol_value(mid));
       struct RProc *p = mrb_proc_new_cfunc_with_env(mrb, w ? mrb_attr_writer : mrb_attr_reader, 1, &ivar);
-      if (!w) p->flags |= MRB_PROC_NOARG;
+      mrb_proc_set_cfunc_aspec(p, w ? MRB_ARGS_REQ(1) : MRB_ARGS_NONE());
       mrb_method_t m;
       MRB_METHOD_FROM_PROC(m, p);
       MRB_METHOD_SET_VISIBILITY(m, vis);
       mrb_define_method_raw(mrb, c, mid, m);
-      mrb_ary_push(mrb, names, mrb_symbol_value(mid));
+      mrb_method_added(mrb, c, mid);
     }
+    mrb_ary_resize(mrb, names, at);
     mrb_gc_arena_restore(mrb, ai);
   }
   return names;
@@ -3886,6 +3995,12 @@ mrb_instance_alloc(mrb_state *mrb, mrb_value cv)
     /* an empty embedded string, so the pointer of an instance that
        initialize never filled is the embedded buffer, not NULL */
     RSTR_SET_TYPE((struct RString*)o, EMBED);
+  }
+  else if (ttype == MRB_TT_MODULE) {
+    /* an include class shares the method table its module has when it is
+       included, so there has to be one even if initialize never gets to
+       Module#initialize */
+    boot_initmod(mrb, (struct RClass*)o);
   }
   return mrb_obj_value(o);
 }
@@ -4185,7 +4300,12 @@ mrb_class_name(mrb_state *mrb, struct RClass* c)
 {
   if (c == NULL) return NULL;
 
+  /* the name may share the buffer of a longer one, that of a class inside `c`,
+     and is then not terminated where it ends */
   mrb_value name = class_name_str(mrb, c);
+  if (RSTR_SHARED_P(mrb_str_ptr(name))) {
+    name = mrb_str_new(mrb, RSTRING_PTR(name), RSTRING_LEN(name));
+  }
   return RSTRING_PTR(name);
 }
 
@@ -4369,24 +4489,7 @@ mrb_alias_method(mrb_state *mrb, struct RClass *c, mrb_sym a, mrb_sym b)
   if (MRB_METHOD_UNDEF_P(m)) {
     mrb_name_error(mrb, b, "undefined method '%n' for class %C", b, c);
   }
-
-  if (!MRB_METHOD_CFUNC_P(m)) {
-    const struct RProc *p = MRB_METHOD_PROC(m);
-    if (!MRB_PROC_CFUNC_P(p) && !MRB_PROC_ALIAS_P(p)) {
-      struct RProc *pnew = MRB_OBJ_ALLOC(mrb, MRB_TT_PROC, mrb->proc_class);
-      int vis = MRB_METHOD_VISIBILITY(m);
-
-      pnew->body.mid = b;
-      pnew->upper = p;
-      /* the class the original method was found in: a `super` in it goes
-         on from there, not from the class that holds the alias */
-      pnew->e.target_class = owner;
-      pnew->flags |= MRB_PROC_ALIAS;
-      MRB_METHOD_FROM_PROC(m, pnew);
-      MRB_METHOD_SET_VISIBILITY(m, vis);
-    }
-  }
-  mrb_define_method_raw(mrb, c, a, m);
+  mrb_define_method_raw(mrb, c, a, method_alias(mrb, m, b, owner));
 }
 
 /*
@@ -4648,7 +4751,10 @@ mrb_remove_method(mrb_state *mrb, struct RClass *c0, mrb_sym mid)
 
   MRB_CLASS_ORIGIN(c);
   mrb_mt_tbl *h = c->mt;
-  if (h) {
+  union mrb_mt_ptr ptr;
+  uint32_t flags;
+  /* `undef_method` leaves an entry without a method, which has to stay */
+  if (mt_get(mrb, h, mid, &ptr, &flags) && ptr.proc) {
     found = mt_del(mrb, h, mid);
     /* insert removed tombstone to block ROM chain lookup */
     if (h->next && mt_chain_has(h->next, mid)) {
@@ -4838,6 +4944,14 @@ mrb_mod_const_get(mrb_state *mrb, mrb_value mod)
   mrb_int len = RSTRING_LEN(path);
   mrb_int off = 0;
 
+  if (len >= 2 && ptr[0] == ':' && ptr[1] == ':') {
+    mod = mrb_obj_value(mrb->object_class);
+    off = 2;
+  }
+  if (off == len) {
+    mrb_name_error(mrb, mrb_intern_str(mrb, path), "wrong constant name '%v'", path);
+  }
+
   /* each step's module is held here alone once a hook drops the constant
      that named it: kept on the arena while the next step runs Ruby */
   int ai = mrb_gc_arena_save(mrb);
@@ -4845,6 +4959,9 @@ mrb_mod_const_get(mrb_state *mrb, mrb_value mod)
     mrb_int end = mrb_str_index_lit(mrb, path, "::", off);
     if (end == -1) end = len;
     mrb_sym id = mrb_intern(mrb, ptr+off, end-off);
+    if (end != len && end + 2 == len) { /* trailing "::" */
+      mrb_name_error(mrb, id, "wrong constant name '%v'", path);
+    }
     mod = const_get_sym(mrb, mod, id, inherit, off == 0);
     mrb_gc_arena_restore(mrb, ai);
     mrb_gc_protect(mrb, mod);
@@ -4852,9 +4969,6 @@ mrb_mod_const_get(mrb_state *mrb, mrb_value mod)
       off = end;
     else {
       off = end + 2;
-      if (off == len) {         /* trailing "::" */
-        mrb_name_error(mrb, id, "wrong constant name '%v'", path);
-      }
       if (!mrb_class_p(mod) && !mrb_module_p(mod) && !mrb_sclass_p(mod)) {
         mrb_raisef(mrb, E_TYPE_ERROR, "%v does not refer to class/module", path);
       }
@@ -4890,6 +5004,8 @@ mrb_mod_remove_const(mrb_state *mrb, mrb_value mod)
   }
   /* a constant set again under the name starts with no marks */
   mrb_const_flags_set(mrb, mrb_class_ptr(mod), id, MRB_CONST_PRIVATE|MRB_CONST_DEPRECATED, FALSE);
+  /* a site that read the constant must not go on answering it */
+  mrb_const_cache_clear(mrb);
   /* a pending autoload goes with nothing to show for it */
   if (mrb_autoload_p(val)) return mrb_nil_value();
   return val;
@@ -5102,6 +5218,7 @@ mrb_mod_define_method_scoped(mrb_state *mrb, struct RClass *c, mrb_sym mid, mrb_
     /* the copy is made of what the name now resolves to, as the copy
        `module_function :name` makes is */
     define_modfunc_copy(mrb, c, mid, mrb_method_search(mrb, c, mid));
+    mrb_method_added(mrb, c->c, mid);
   }
 }
 
@@ -5137,7 +5254,7 @@ top_define_method(mrb_state *mrb, mrb_value self)
   return mrb_symbol_value(mid);
 }
 
-static mrb_value
+mrb_value
 mrb_mod_eqq(mrb_state *mrb, mrb_value mod)
 {
   mrb_value obj = mrb_get_arg1(mrb);
@@ -5146,12 +5263,23 @@ mrb_mod_eqq(mrb_state *mrb, mrb_value mod)
   return mrb_bool_value(eqq);
 }
 
-static mrb_value
-mrb_mod_dup(mrb_state *mrb, mrb_value self)
+static int
+share_svar_i(mrb_state *mrb, mrb_sym mid, mrb_method_t m, void *data)
 {
-  mrb_value mod = mrb_obj_clone(mrb, self);
-  mrb_obj_ptr(mod)->frozen = 0;
-  return mod;
+  if (MRB_METHOD_PROC_P(m) && !MRB_METHOD_UNDEF_P(m)) {
+    struct RProc *p = (struct RProc*)MRB_METHOD_PROC(m);
+    if (!MRB_PROC_CFUNC_P(p) && !MRB_PROC_ALIAS_P(p)) p->flags |= MRB_PROC_SHARE_SVAR;
+  }
+  return 0;
+}
+
+/* For mrblib. The methods the module has so far take the special variables,
+   `$~` that is, of their caller, as the C functions of CRuby do. */
+static mrb_value
+mrb_mod_share_svar(mrb_state *mrb, mrb_value mod)
+{
+  mrb_mt_foreach(mrb, mrb_class_ptr(mod), share_svar_i, NULL);
+  return mrb_nil_value();
 }
 
 static mrb_value
@@ -5194,14 +5322,16 @@ mrb_mod_module_function(mrb_state *mrb, mrb_value mod)
     /* the instance method copy turns private, as the no-argument form does */
     MRB_METHOD_SET_VISIBILITY(m, MRB_METHOD_PRIVATE_FL);
     mrb_define_method_raw(mrb, rclass, mid, m);
+    mrb_method_added(mrb, rclass->c, mid);
     mrb_gc_arena_restore(mrb, ai);
   }
 
   return visibility_result(mrb, argv, argc);
 }
 
+/* `copy` is the object the cloned singleton class is for */
 static struct RClass*
-mrb_singleton_class_clone(mrb_state *mrb, mrb_value obj)
+mrb_singleton_class_clone(mrb_state *mrb, mrb_value obj, mrb_value copy)
 {
   struct RClass *klass = mrb_basic_ptr(obj)->c;
 
@@ -5216,14 +5346,14 @@ mrb_singleton_class_clone(mrb_state *mrb, mrb_value obj)
     case MRB_TT_SCLASS:
       break;
     default:
-      clone->c = mrb_singleton_class_clone(mrb, mrb_obj_value(klass));
+      clone->c = mrb_singleton_class_clone(mrb, mrb_obj_value(klass), mrb_obj_value(clone));
       break;
     }
     clone->super = klass->super;
     if (klass->iv) {
       mrb_iv_copy(mrb, mrb_obj_value(clone), mrb_obj_value(klass));
       mrb_const_flags_copy(mrb, clone, klass);
-      mrb_obj_iv_set(mrb, (struct RObject*)clone, MRB_SYM(__attached__), obj);
+      mrb_obj_iv_set(mrb, (struct RObject*)clone, MRB_SYM(__attached__), copy);
     }
     if (klass->mt) {
       clone->mt = mt_copy(mrb, klass->mt);
@@ -5271,9 +5401,11 @@ copy_class(mrb_state *mrb, mrb_value dst, mrb_value src)
 
 /* 15.3.1.3.16 */
 mrb_value mrb_obj_init_copy(mrb_state *mrb, mrb_value self);
+mrb_value mrb_obj_init_dup(mrb_state *mrb, mrb_value self);
+mrb_value mrb_obj_init_clone(mrb_state *mrb, mrb_value self);
 
 static void
-init_copy(mrb_state *mrb, mrb_value dest, mrb_value obj)
+init_copy(mrb_state *mrb, mrb_value dest, mrb_value obj, mrb_sym hook, mrb_func_t basic, mrb_value freeze)
 {
   mrb_assert((mrb_type(dest) == mrb_type(obj)));
   switch (mrb_unboxed_type(obj)) {
@@ -5309,30 +5441,6 @@ init_copy(mrb_state *mrb, mrb_value dest, mrb_value obj)
     case MRB_TT_ISTRUCT:
       mrb_istruct_copy(dest, obj);
       break;
-#if !defined(MRB_NO_FLOAT) && defined(MRB_WORD_BOXING)
-    case MRB_TT_FLOAT:
-      {
-        struct RFloat *f = (struct RFloat*)mrb_obj_ptr(dest);
-        mrb_rfloat_set(f, mrb_float(obj));
-      }
-      break;
-#endif
-#ifdef MRB_USE_BIGINT
-    case MRB_TT_BIGINT:
-      mrb_bint_copy(mrb, dest, obj);
-      break;
-#endif
-#ifdef MRB_USE_RATIONAL
-    case MRB_TT_RATIONAL:
-      mrb_rational_copy(mrb, dest, obj);
-      break;
-#endif
-#ifdef MRB_USE_COMPLEX
-    case MRB_TT_COMPLEX:
-      mrb_complex_copy(mrb, dest, obj);
-      break;
-#endif
-
     default:
       break;
   }
@@ -5341,19 +5449,104 @@ init_copy(mrb_state *mrb, mrb_value dest, mrb_value obj)
        table; the copy takes them as an Object's copy does */
     mrb_iv_copy(mrb, dest, obj);
   }
-  if (!mrb_func_basic_p(mrb, dest, MRB_SYM(initialize_copy), mrb_obj_init_copy)) {
+  /* `hook` is initialize_dup or initialize_clone. Kernel's calls
+     initialize_copy; it is passed over when nothing overrides it. `freeze`
+     is the keyword to hand to the hook, or nil for none. */
+  if (!mrb_func_basic_p(mrb, dest, hook, basic)) {
+    if (mrb_nil_p(freeze)) {
+      mrb_funcall_argv(mrb, dest, hook, 1, &obj);
+    }
+    else {
+      mrb_value kdict = mrb_hash_new_capa(mrb, 1);
+      mrb_hash_set(mrb, kdict, mrb_symbol_value(MRB_SYM(freeze)), freeze);
+      mrb_funcall_kw(mrb, dest, hook, 1, &obj, kdict);
+    }
+  }
+  else if (!mrb_func_basic_p(mrb, dest, MRB_SYM(initialize_copy), mrb_obj_init_copy)) {
     mrb_funcall_argv(mrb, dest, MRB_SYM(initialize_copy), 1, &obj);
   }
+}
+
+/* A number is its own copy. One that does not fit in an mrb_value is boxed in
+   an object, but that must not make a difference. */
+static mrb_bool
+copy_is_self_p(mrb_value obj)
+{
+  switch (mrb_type(obj)) {
+  case MRB_TT_INTEGER:
+  case MRB_TT_FLOAT:
+  case MRB_TT_BIGINT:
+  case MRB_TT_RATIONAL:
+  case MRB_TT_COMPLEX:
+    return TRUE;
+  default:
+    return mrb_immediate_p(obj);
+  }
+}
+
+/* A module's dup keeps its singleton methods, as clone does. They are given
+   to the copy here, and not before the hooks are called, so that dup does not
+   run a hook which is itself a singleton method of the original. */
+static mrb_value
+mrb_mod_init_copy(mrb_state *mrb, mrb_value self)
+{
+  mrb_value orig = mrb_get_arg1(mrb);
+  mrb_obj_init_copy(mrb, self);
+  if (mrb_obj_equal(mrb, self, orig)) return self;
+
+  struct RBasic *p = mrb_basic_ptr(self);
+  if (p->c->tt != MRB_TT_SCLASS) {
+    mrb_check_frozen(mrb, p);
+    p->c = mrb_singleton_class_clone(mrb, orig, self);
+    mrb_field_write_barrier(mrb, p, (struct RBasic*)p->c);
+  }
+  return self;
+}
+
+static mrb_value
+obj_clone(mrb_state *mrb, mrb_value self, mrb_value freeze)
+{
+  if (copy_is_self_p(self)) {
+    if (mrb_false_p(freeze)) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR, "can't unfreeze %T", self);
+    }
+    return self;
+  }
+  if (mrb_sclass_p(self)) {
+    mrb_raise(mrb, E_TYPE_ERROR, "can't clone singleton class");
+  }
+  struct RObject *p = (struct RObject*)mrb_obj_alloc(mrb, mrb_unboxed_type(self), mrb_obj_class(mrb, self));
+  p->c = mrb_singleton_class_clone(mrb, self, mrb_obj_value(p));
+  mrb_field_write_barrier(mrb, (struct RBasic*)p, (struct RBasic*)p->c);
+
+  mrb_value clone = mrb_obj_value(p);
+  init_copy(mrb, clone, self, MRB_SYM(initialize_clone), mrb_obj_init_clone, freeze);
+  /* the hook may have frozen the copy itself */
+  if (mrb_nil_p(freeze) ? mrb_obj_ptr(self)->frozen : mrb_true_p(freeze)) {
+    /* with its singleton class */
+    mrb_obj_freeze(mrb, clone);
+  }
+
+  return clone;
+}
+
+/* `freeze:` of clone and initialize_clone is true, false or nil, or not given */
+void
+mrb_clone_freeze_check(mrb_state *mrb, mrb_value freeze)
+{
+  if (mrb_undef_p(freeze) || mrb_nil_p(freeze) || mrb_true_p(freeze) || mrb_false_p(freeze)) return;
+  mrb_raisef(mrb, E_ARGUMENT_ERROR, "unexpected value for freeze: %T", freeze);
 }
 
 /* 15.3.1.3.8  */
 /*
  *  call-seq:
- *     obj.clone -> an_object
+ *     obj.clone(freeze: nil) -> an_object
  *
  *  Produces a shallow copy of *obj*---the instance variables of
  *  *obj* are copied, but not the objects they reference. Copies
- *  the frozen state of *obj*. See also the discussion
+ *  the frozen state of *obj*, unless `freeze:` is true or false,
+ *  which makes a copy that is frozen or not. See also the discussion
  *  under `Object#dup`.
  *
  *     class Klass
@@ -5372,6 +5565,20 @@ init_copy(mrb_state *mrb, mrb_value dest, mrb_value obj)
  *
  *  Some Class(True False Nil Symbol Integer Float) Object  cannot clone.
  */
+mrb_value
+mrb_obj_clone_m(mrb_state *mrb, mrb_value self)
+{
+  mrb_value freeze = mrb_nil_value();
+  if (mrb->c->ci->kw || mrb_get_argc(mrb) > 0) {
+    mrb_sym name = MRB_SYM(freeze);
+    const mrb_kwargs kw = {1, 0, &name, &freeze, NULL};
+    mrb_get_args(mrb, ":", &kw);
+    mrb_clone_freeze_check(mrb, freeze);
+    if (mrb_undef_p(freeze)) freeze = mrb_nil_value();
+  }
+  return obj_clone(mrb, self, freeze);
+}
+
 /*
  * Creates a shallow copy of the given object `self`.
  *
@@ -5401,21 +5608,7 @@ init_copy(mrb_state *mrb, mrb_value dest, mrb_value obj)
 MRB_API mrb_value
 mrb_obj_clone(mrb_state *mrb, mrb_value self)
 {
-  if (mrb_immediate_p(self)) {
-    return self;
-  }
-  if (mrb_sclass_p(self)) {
-    mrb_raise(mrb, E_TYPE_ERROR, "can't clone singleton class");
-  }
-  struct RObject *p = (struct RObject*)mrb_obj_alloc(mrb, mrb_unboxed_type(self), mrb_obj_class(mrb, self));
-  p->c = mrb_singleton_class_clone(mrb, self);
-  mrb_field_write_barrier(mrb, (struct RBasic*)p, (struct RBasic*)p->c);
-
-  mrb_value clone = mrb_obj_value(p);
-  init_copy(mrb, clone, self);
-  p->frozen = mrb_obj_ptr(self)->frozen;
-
-  return clone;
+  return obj_clone(mrb, self, mrb_nil_value());
 }
 
 /* 15.3.1.3.9  */
@@ -5464,7 +5657,7 @@ mrb_obj_clone(mrb_state *mrb, mrb_value self)
 MRB_API mrb_value
 mrb_obj_dup(mrb_state *mrb, mrb_value obj)
 {
-  if (mrb_immediate_p(obj)) {
+  if (copy_is_self_p(obj)) {
     return obj;
   }
   if (mrb_sclass_p(obj)) {
@@ -5473,7 +5666,7 @@ mrb_obj_dup(mrb_state *mrb, mrb_value obj)
 
   struct RBasic *p = mrb_obj_alloc(mrb, mrb_type(obj), mrb_obj_class(mrb, obj));
   mrb_value dup = mrb_obj_value(p);
-  init_copy(mrb, dup, obj);
+  init_copy(mrb, dup, obj, MRB_SYM(initialize_dup), mrb_obj_init_dup, mrb_nil_value());
 
   return dup;
 }
@@ -5529,7 +5722,17 @@ mrb_obj_missing(mrb_state *mrb, mrb_value mod)
 
   mrb->c->ci->mid = 0;
   mrb_get_args(mrb, "n*!", &name, &a, &alen);
-  mrb_method_missing(mrb, name, mod, mrb_ary_new_from_values(mrb, alen, a));
+  mrb_value args = mrb_ary_new_from_values(mrb, alen, a);
+
+  /* A `method_missing` that calls `super` may have been given a method that
+     is there, but that its visibility keeps out of reach. */
+  struct RClass *c = mrb_class(mrb, mod);
+  mrb_method_t m = mrb_vm_find_method(mrb, c, &c, name);
+  if (!MRB_METHOD_UNDEF_P(m) && MRB_METHOD_VISIBILITY(m) != MRB_METHOD_PUBLIC_FL) {
+    mrb_no_method_error_recv(mrb, name, mod, args, "%s method '%n' called for %T",
+                             (m.flags & MRB_METHOD_PRIVATE_FL) ? "private" : "protected", name, mod);
+  }
+  mrb_method_missing(mrb, name, mod, args);
   /* not reached */
   return mrb_nil_value();
 }
@@ -5603,6 +5806,7 @@ static const mrb_mt_entry bob_rom_entries[] = {
   MRB_MT_ENTRY(mrb_bob_not,           MRB_OPSYM(not),                      MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_obj_id_m,          MRB_SYM(__id__),                     MRB_ARGS_NONE()),                                   /* 15.3.1.3.4  */
   MRB_MT_ENTRY(mrb_f_send,            MRB_SYM(__send__),                   MRB_ARGS_REQ(1)|MRB_ARGS_REST()|MRB_ARGS_BLOCK()),  /* 15.3.1.3.5  */
+  MRB_MT_ENTRY(mrb_f_public_send,     MRB_SYM(__public_send),              MRB_ARGS_REQ(1)|MRB_ARGS_REST()|MRB_ARGS_BLOCK()),  /* internal: what &:sym calls */
   MRB_MT_ENTRY(mrb_obj_equal_m,       MRB_SYM_Q(equal),                    MRB_ARGS_REQ(1)),                                   /* 15.3.1.3.11 */
   MRB_MT_ENTRY(mrb_do_nothing,        MRB_SYM(initialize),                 MRB_ARGS_NONE() | MRB_MT_PRIVATE),
   MRB_MT_ENTRY(mrb_obj_instance_eval, MRB_SYM(instance_eval),              MRB_ARGS_OPT(1)|MRB_ARGS_BLOCK()),                  /* 15.3.1.3.18 */
@@ -5636,12 +5840,12 @@ static const mrb_mt_entry mod_rom_entries[] = {
   MRB_MT_ENTRY(mrb_mod_const_set,       MRB_SYM(const_set),        MRB_ARGS_REQ(2)),                   /* 15.2.2.4.23 */
   MRB_MT_ENTRY(mod_define_method,       MRB_SYM(define_method),    MRB_ARGS_ARG(1,1)),
   MRB_MT_ENTRY(mrb_mod_deprecate_constant, MRB_SYM(deprecate_constant), MRB_ARGS_ANY()),
-  MRB_MT_ENTRY(mrb_mod_dup,             MRB_SYM(dup),              MRB_ARGS_NONE()),
+  MRB_MT_ENTRY(mrb_mod_init_copy,       MRB_SYM(initialize_copy),  MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
   MRB_MT_ENTRY(mrb_do_nothing,          MRB_SYM(extended),         MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),  /* 15.2.2.4.26 */
   MRB_MT_ENTRY(mrb_mod_extend_object,   MRB_SYM(extend_object),    MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
   MRB_MT_ENTRY(mrb_mod_append_features, MRB_SYM(append_features),  MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
   MRB_MT_ENTRY(mrb_mod_prepend_features, MRB_SYM(prepend_features), MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
-  MRB_MT_ENTRY(mrb_mod_include,         MRB_SYM(include),          MRB_ARGS_ANY()),                    /* 15.2.2.4.27 */
+  MRB_MT_ENTRY(mrb_mod_include,         MRB_SYM(include),          MRB_ARGS_REQ(1)|MRB_ARGS_REST()),  /* 15.2.2.4.27 */
   MRB_MT_ENTRY(mrb_mod_include_p,       MRB_SYM_Q(include),        MRB_ARGS_REQ(1)),                   /* 15.2.2.4.28 */
   MRB_MT_ENTRY(mrb_do_nothing,          MRB_SYM(included),         MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),  /* 15.2.2.4.29 */
   MRB_MT_ENTRY(mrb_mod_initialize,      MRB_SYM(initialize),       MRB_ARGS_NONE() | MRB_MT_PRIVATE),  /* 15.2.2.4.31 */
@@ -5652,7 +5856,7 @@ static const mrb_mt_entry mod_rom_entries[] = {
   MRB_MT_ENTRY(mrb_do_nothing,          MRB_SYM(method_undefined), MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
   MRB_MT_ENTRY(mrb_mod_module_eval,     MRB_SYM(module_eval),      MRB_ARGS_ANY()),                    /* 15.2.2.4.35 */
   MRB_MT_ENTRY(mrb_mod_module_function, MRB_SYM(module_function),  MRB_ARGS_ANY() | MRB_MT_PRIVATE),
-  MRB_MT_ENTRY(mrb_mod_prepend,         MRB_SYM(prepend),          MRB_ARGS_ANY()),
+  MRB_MT_ENTRY(mrb_mod_prepend,         MRB_SYM(prepend),          MRB_ARGS_REQ(1)|MRB_ARGS_REST()),
   MRB_MT_ENTRY(mrb_do_nothing,          MRB_SYM(prepended),        MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
   MRB_MT_ENTRY(mrb_mod_private,         MRB_SYM(private),          MRB_ARGS_ANY() | MRB_MT_PRIVATE),   /* 15.2.2.4.36 */
   MRB_MT_ENTRY(mrb_mod_private_class_method, MRB_SYM(private_class_method), MRB_ARGS_ANY()),
@@ -5662,6 +5866,7 @@ static const mrb_mt_entry mod_rom_entries[] = {
   MRB_MT_ENTRY(mrb_mod_public_class_method, MRB_SYM(public_class_method), MRB_ARGS_ANY()),
   MRB_MT_ENTRY(mrb_mod_public_constant, MRB_SYM(public_constant), MRB_ARGS_ANY()),
   MRB_MT_ENTRY(mrb_mod_remove_const,    MRB_SYM(remove_const),     MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),  /* 15.2.2.4.40 */
+  MRB_MT_ENTRY(mrb_mod_share_svar,      MRB_SYM(__share_svar),     MRB_ARGS_NONE() | MRB_MT_PRIVATE),   /* internal */
   MRB_MT_ENTRY(mrb_mod_to_s,            MRB_SYM(to_s),             MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_mod_undef,           MRB_SYM(undef_method),     MRB_ARGS_ANY()),                    /* 15.2.2.4.41 */
 };

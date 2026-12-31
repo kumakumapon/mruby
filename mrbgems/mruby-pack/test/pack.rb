@@ -30,6 +30,30 @@ assert('pack("m")') do
   assert_pack "m0", "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXpBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWg==", ["abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"]
 end
 
+assert('unpack("m0") takes only strict base64') do
+  assert_equal [""], "".unpack("m0")
+  assert_equal ["abc"], "YWJj".unpack("m0")
+  assert_equal ["ab"], "YWI=".unpack("m0")
+  assert_equal ["a"], "YQ==".unpack("m0")
+  ["YWJj\n", "YW Jj", "-_-_",         # not in the alphabet
+   "Y", "YQ", "YQ=", "YWI", "YWJjZA",  # not padded
+   "====", "Y===", "YQ=a", "YQ==YQ==", "YWI=YWI=",
+   "YR==", "YWJ="                      # bits past the last byte
+  ].each do |s|
+    assert_raise_with_message(ArgumentError, "invalid base64", s) { s.unpack("m0") }
+    assert_raise(ArgumentError) { s.unpack1("m0") }
+  end
+end
+
+assert('unpack("m") with padding out of place') do
+  # skipped where no byte is complete yet, and the end anywhere else
+  assert_equal [""], "====".unpack("m")
+  assert_equal ["abc"], "=YWJj".unpack("m")
+  assert_equal ["abc"], "Y=WJj".unpack("m")
+  assert_equal ["a"], "YQ=YWJj".unpack("m")
+  assert_equal ["a", "b"], "YQ==Yg==".unpack("m m")
+end
+
 # unpack 'm' without padding (unpadded tail groups)
 assert('unpack("m") unpadded base64') do
   # negative controls (already correct)
@@ -76,19 +100,53 @@ assert('pack("M")') do
   assert_equal ["あ"], "=E3=81=82=\n".unpack("M")
 end
 
+assert('pack("M") writes any object as its to_s') do
+  assert_equal "12=\n", [12].pack("M")
+  assert_equal "sym=\n", [:sym].pack("M")
+  assert_equal "", [nil].pack("M")
+end
+
+assert('pack takes nil as an empty string') do
+  assert_equal "\0\0\0", [nil].pack("a3")
+  assert_equal "   ", [nil].pack("A3")
+  assert_equal "\0", [nil].pack("Z*")
+  assert_equal "\0\0", [nil].pack("H4")
+  assert_equal "\0\0", [nil].pack("h4")
+  assert_equal "", [nil].pack("B*")
+  assert_equal "", [nil].pack("b*")
+  assert_equal "ab\0\0cd", ["ab", nil, "cd"].pack("a2a2a2")
+  assert_raise(TypeError) { [nil].pack("m") }
+  assert_raise(TypeError) { [nil].pack("u") }
+end
+
+assert('pack refuses an object that is neither a string nor nil') do
+  assert_raise(TypeError) { [1].pack("a") }
+  assert_raise(TypeError) { [:a].pack("H*") }
+  assert_raise(TypeError) { [1].pack("m") }
+end
+
+assert('unpack("M") keeps the input from an = that starts no escape') do
+  # decoding stops there, as in CRuby, but the rest is not dropped
+  assert_equal ["abcd=zz=41"], "abc=\r\nd=zz=41".unpack("M")
+  assert_equal ["x="], "x=".unpack("M")
+  assert_equal ["a=4"], "a=4".unpack("M")
+  assert_equal ["A=4g"], "=41=4g".unpack("M")
+  assert_equal ["a=\r"], "a=\r".unpack("M")
+end
+
 # pack & unpack 'u' (UU-encode)
 assert('pack("u")') do
   # Basic string test with known good values
-  assert_pack "u", "-2&5L;&\\L(%=O<FQD(0``\n`\n", ["Hello, World!"]
+  assert_pack "u", "-2&5L;&\\L(%=O<FQD(0``\n", ["Hello, World!"]
 
   # Empty string test
   assert_pack "u", "", [""]
 
   # Binary data test with known good values
-  assert_pack "u", "%``$\"`_\\`\n`\n", ["\x00\x01\x02\x03\xFF"]
+  assert_pack "u", "%``$\"`_\\`\n", ["\x00\x01\x02\x03\xFF"]
 
   # Single character test with corrected value
-  assert_pack "u", "!00``\n`\n", ["A"]
+  assert_pack "u", "!00``\n", ["A"]
 
   # Test with different line lengths
   short_data = "ABCD"
@@ -123,10 +181,13 @@ assert('pack("u")') do
     assert_equal [data], [data].pack("u#{n}").unpack("u"), "round trip failed for u#{n}"
   end
 
-  # Test that packed data ends with zero-length line for non-empty input
-  packed = ["test"].pack("u")
-  # Check if last two characters are backtick and newline
-  assert_equal "`\n", packed[-2, 2], "UU-encoded data should end with zero-length line"
+  # Encoding a single string must not append a spurious zero-length line;
+  # the result is a plain sequence of data lines, matching Ruby's Array#pack.
+  assert_equal "$=&5S=```\n", ["test"].pack("u")
+
+  # Multiple 'u' directives must not interleave terminator lines between
+  # elements, so the combined stream stays a clean list of data lines.
+  assert_equal "\"86(`\n\"8V0`\n", ["ab", "cd"].pack("uu")
 end
 
 # pack & unpack 'B'/'b'
@@ -143,6 +204,24 @@ end
 assert('pack("H")') do
   assert_pack "H*", "01", ["3031"]
   assert_pack "H*", "\020", ["10"]
+end
+
+assert('pack("H/h") with characters that are not digits') do
+  assert_equal "\x03", ["gz"].pack("H*")
+  # "-" is 13 and ":" is 10, and the digits after them are kept
+  assert_equal "\xd1\xa2", ["-1:2"].pack("H*")
+  assert_equal "\x1d\x2a", ["-1:2"].pack("h*")
+end
+
+assert('pack("H") with a count past the end of the string') do
+  assert_equal "\x61\x60\0\0", ["616"].pack("H8")
+  assert_equal "\x16\x06\0", ["616"].pack("h5")
+  assert_equal "\x10\0\x20\0", ["1", "2"].pack("H4H4")
+  assert_equal "\0", [""].pack("H")
+  assert_equal "\x60", ["616"].pack("H")
+  assert_equal "\x61\x60", ["616"].pack("H*")
+  # over what was there before X
+  assert_equal "\x01\x10\0", [1, 2, 3, "1"].pack("CCCX2H4")
 end
 
 assert('pack("C")') do
@@ -165,6 +244,61 @@ assert('pack("A")') do
 
   assert_equal ["abc"], "abc\0".unpack("A4")
   assert_equal ["abc"], "abc ".unpack("A4")
+  assert_equal ["abc"], "abc \0 ".unpack("A*")
+end
+
+assert('unpack("A") keeps whitespace other than spaces') do
+  ["\t", "\n", "\v", "\f", "\r"].each do |c|
+    assert_equal ["abc" + c], ("abc" + c).unpack("A*")
+    assert_equal ["abc" + c, "d"], ("abc" + c + " d").unpack("A5A")
+  end
+end
+
+assert('pack with too few arguments') do
+  ["C", "nn", "N2", "UU", "w2", "aa", "BB", "HH", "mm"].each do |t|
+    args = ["aa", "BB", "HH", "mm"].include?(t) ? ["41"] : [1]
+    args = [] if t.size == 1
+    assert_raise_with_message(ArgumentError, "too few arguments", t) { args.pack(t) }
+  end
+  assert_equal "", [].pack("C*n0")
+  assert_equal "\x01", [1].pack("CC0C*")
+end
+
+assert('pack("B0") and pack("H0") consume an argument') do
+  ["B0", "b0", "H0", "h0"].each do |t|
+    assert_equal "\x05", ["1", 5].pack(t + "C")
+  end
+end
+
+assert('pack("B/b") uses each source byte low bit') do
+  assert_equal [1], ["a"].pack("b*").unpack("C*")
+  assert_equal [128], ["a"].pack("B*").unpack("C*")
+  assert_equal [5], ["abc"].pack("b*").unpack("C*")
+end
+
+assert('pack("B/b") pads a short source to the requested count') do
+  assert_equal "\0", [""].pack("B")
+  assert_equal "\0\0", [""].pack("b3")
+  assert_equal "\x80" + "\0" * 8, ["1"].pack("B16")
+end
+
+assert('unpack position directives with * use the remaining byte count') do
+  assert_equal [nil], "abcdef".unpack("@*C")
+  assert_equal [97, 102], "abcdef".unpack("C@*C")
+  assert_equal [97, nil], "abcdef".unpack("Cx*C")
+  assert_equal [97, 98, 99, 100, 99], "abcdef".unpack("CCCCX*C")
+  assert_raise(ArgumentError) { "abcdef".unpack("X*C") }
+end
+
+assert('pack/unpack native long modifiers on LP64') do
+  skip unless [0].pack("j").bytesize == 8
+  skip if MRUBY_PLATFORM.include?("mingw") || MRUBY_PLATFORM.include?("mswin") ||
+          MRUBY_PLATFORM.include?("windows") || MRUBY_PLATFORM.include?("wasm")
+
+  ["L_", "L!", "l_", "l!"].each do |t|
+    assert_equal 8, [0].pack(t).bytesize, t
+  end
+  assert_equal [-1], ([0xff] * 8).pack("C*").unpack("l!")
 end
 
 # regression tests
@@ -246,13 +380,40 @@ assert 'pack/unpack "w"' do
   end
 end
 
+assert 'pack("w") of a value past 2**28' do
+  # The byte count comes from masking the value with ~((1 << (7 * i)) - 1),
+  # and the shift has to happen in mrb_int: where it happened in a `long`,
+  # an LLP64 build shifted past the width of the type and answered four
+  # bytes of the low 28 bits for everything from 2**28 up.
+  assert_equal [0xff, 0xff, 0xff, 0x7f], [(1 << 28) - 1].pack("w").unpack("C*")
+  assert_equal [0x81, 0x80, 0x80, 0x80, 0x00], [1 << 28].pack("w").unpack("C*")
+  assert_equal [1 << 28], [1 << 28].pack("w").unpack("w")
+  assert_equal [(1 << 28) + 1], [(1 << 28) + 1].pack("w").unpack("w")
+
+  # 2**35 is a plain mrb_int only where mrb_int is 64 bits; it is built at run
+  # time so the literal does not stop this file from compiling on MRB_INT32,
+  # and "w" refuses the big integer it is there.
+  shift = 35
+  big = begin
+    v = 1 << shift
+    [v].pack("w")
+    v
+  rescue RangeError
+    nil
+  end
+  if big
+    assert_equal 6, [big].pack("w").bytesize
+    assert_equal [big], [big].pack("w").unpack("w")
+  end
+end
+
 assert 'pack/unpack "U"' do
   assert_equal [], "".unpack("U")
   assert_equal [], "".unpack("U*")
   assert_equal [65, 66], "ABC".unpack("U2")
   assert_equal [12371, 12435, 12395, 12385, 12399, 19990, 30028], "こんにちは世界".unpack("U*")
 
-  assert_equal "", [].pack("U")
+  assert_raise(ArgumentError) { [].pack("U") }
   assert_equal "", [].pack("U*")
   assert_equal "AB", [65, 66, 67].pack("U2")
   assert_equal "こんにちは世界", [12371, 12435, 12395, 12385, 12399, 19990, 30028].pack("U*")
@@ -528,4 +689,19 @@ assert('pack gives bytes unless only U, m, M and u are used') do
     assert_equal 1, [0x3042].pack("U").size
     assert_equal 2, [0x3042, 0x3044].pack("U*").size
   end
+end
+
+assert 'unpack("w") of a number that the string cuts off' do
+  assert_equal [], "\x81".unpack("w")
+  assert_equal [129], "\x81\x01\x82".unpack("w*")
+  assert_equal [5, nil], "\x05\x81".unpack("wwC")
+  assert_nil "\x81".unpack1("w")
+  # it ends at the end of the string
+  assert_equal [1, 1], "\x01\x81\x81".unpack("wwX3w")
+end
+
+assert 'unpack("w") of five bytes' do
+  # 2**28 takes five bytes, where a 32-bit mrb_int still holds it
+  assert_equal [1 << 28], "\x81\x80\x80\x80\x00".unpack("w")
+  assert_equal [0x7fffffff], "\x87\xff\xff\xff\x7f".unpack("w")
 end

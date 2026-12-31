@@ -212,16 +212,76 @@ assert('Array#[]=', '15.2.12.5.5') do
   assert_equal([0, 1, 2] + (0..30).to_a + (5..30).to_a, a)
 end
 
+assert('Array#[]= reads its length from the second argument') do
+  a = [1, 2, 3, 4]
+  assert_raise(TypeError) { a[0, nil] = 9 }
+  assert_raise(TypeError) { a[1, nil] = [9] }
+  assert_raise(TypeError) { a[1, "1"] = 9 }
+  assert_equal([1, 2, 3, 4], a)
+  a[1, 2] = 9
+  assert_equal([1, 9, 4], a)
+end
+
 assert('Array#clear', '15.2.12.5.6') do
   a = [1]
   a.clear
   assert_equal([], a)
 end
 
+assert('Array#collect and #select') do
+  a = [1, 2, 3, 4]
+  assert_equal [2, 4, 6, 8], a.collect { |x| x * 2 }
+  assert_equal [2, 4, 6, 8], a.map { |x| x * 2 }
+  assert_equal [2, 4], a.select { |x| x % 2 == 0 }
+  assert_equal [1, 2, 3, 4], a
+  assert_equal [], [].map { raise }
+  assert_equal [], [].select { raise }
+
+  # an element that is an array is still one element
+  pairs = [[1, 2], [3, 4]]
+  assert_equal [3, 7], pairs.map { |x, y| x + y }
+  assert_equal [[[1, 2]], [[3, 4]]], pairs.map { |*x| x }
+  assert_equal [[3, 4]], pairs.select { |x, y| y == 4 }
+
+  # the block may change the size of the array
+  b = [1, 2, 3, 4]
+  assert_equal [1, 2, 3], b.map { |x| b.pop if x == 1; x }
+  assert_equal [1, 2], b.select { |x| b.pop if x == 1; true }
+
+  # neither asks the `each` of a subclass
+  c = Class.new(Array) { def each; yield :each; end }.new([1, 2])
+  assert_equal [[1, 2], Array], [c.map { |x| x }, c.map { |x| x }.class]
+  assert_equal [1, 2], c.select { true }
+end
+
 assert('Array#collect!', '15.2.12.5.7') do
   a = [1,2,3]
   a.collect! { |i| i + i }
   assert_equal([2,4,6], a)
+end
+
+assert('Array#collect! follows the size of the receiver') do
+  a = [1, 2, 3, 4]
+  seen = []
+  a.collect! {|x| seen << x; a.pop if x == 1; x * 10 }
+  assert_equal([1, 2, 3], seen)
+  assert_equal([10, 20, 30], a)
+
+  a = [1, 2]
+  a.map! {|x| a.push(3) if x == 1; x * 10 }
+  assert_equal([10, 20, 30], a)
+end
+
+assert('Array#collect! on a subclass with its own []') do
+  default = Class.new(Array) { def [](i); super || 0; end }
+  strict = Class.new(Array) { def [](i); raise IndexError if i >= size; super; end }
+  [default, strict].each do |c|
+    a = c.new([1, 2, 3])
+    seen = []
+    a.collect! {|x| seen << x; break if seen.size > 3; x * 10 }
+    assert_equal([1, 2, 3], seen)
+    assert_equal([10, 20, 30], a.to_a)
+  end
 end
 
 assert('Array#concat', '15.2.12.5.8') do
@@ -231,6 +291,13 @@ assert('Array#concat', '15.2.12.5.8') do
   a = [1,2,3]
   a.concat(a)
   assert_equal([1,2,3,1,2,3], a)
+
+  assert_equal([1,2,3,4,5], [1].concat([2, 3], [4, 5]))
+  assert_equal([1], [1].concat)
+  a = [1]
+  assert_equal([1,1,1], a.concat(a, a))
+  assert_raise(TypeError) { [1].concat([2], 3) }
+  assert_raise(FrozenError) { [1].freeze.concat }
 end
 
 assert('Array#delete_at', '15.2.12.5.9') do
@@ -301,6 +368,13 @@ end
 assert("Array#index (block)") do
   assert_nil (1..10).to_a.index { |i| i % 5 == 0 and i % 7 == 0 }
   assert_equal 34, (1..100).to_a.index { |i| i % 5 == 0 and i % 7 == 0 }
+end
+
+assert("Array#index (argument and block)") do
+  # the argument is what is searched for, even when it is nil
+  assert_equal 1, [1, 2, 3].index(2) { |i| i == 3 }
+  assert_equal 1, [1, nil, 3].index(nil) { |i| i == 3 }
+  assert_nil [1, 2, 3].index(4) { true }
 end
 
 assert('Array#initialize', '15.2.12.5.15') do
@@ -477,6 +551,31 @@ assert('Array#pop', '15.2.12.5.21') do
   assert_equal(3, b)
 
   assert_raise(FrozenError) { [].freeze.pop }
+
+  # Array#pop with argument
+  assert_equal([], [].pop(1))
+
+  a = [1,2,3,4]
+  b = a.pop(2)
+  assert_equal([1,2], a)
+  assert_equal([3,4], b)
+
+  a = [1,2]
+  b = a.pop(5)
+  assert_equal([], a)
+  assert_equal([1,2], b)
+
+  a = [1,2,3]
+  assert_equal([], a.pop(0))
+  assert_equal([1,2,3], a)
+
+  a = [1,2,3,4,5,6,7,8,9,10,11,12]
+  a.shift(2) # a shares its buffer now
+  assert_equal([11,12], a.pop(2))
+  assert_equal([3,4,5,6,7,8,9,10], a)
+
+  assert_raise(ArgumentError) { [1].pop(-1) }
+  assert_raise(FrozenError) { [1].freeze.pop(0) }
 end
 
 assert('Array#push', '15.2.12.5.22') do
@@ -485,6 +584,29 @@ assert('Array#push', '15.2.12.5.22') do
 
   assert_equal([1,2,3,4], a)
   assert_equal([1,2,3,4], b)
+end
+
+assert('Array#push and #unshift with keywords') do
+  # the keywords are the last item, as a hash
+  assert_equal([1, {k: 2}], [].push(1, k: 2))
+  assert_equal([{k: 2}], [].push(k: 2))
+  assert_equal([1, {k: 2}, 3], [3].unshift(1, k: 2))
+  assert_equal([{k: 2}, 3], [3].unshift(k: 2))
+
+  # none for an empty splat
+  h = {}
+  assert_equal([1], [].push(1, **h))
+  assert_equal([], [].push(**h))
+  assert_equal([1, 3], [3].unshift(1, **h))
+
+  # around the number of arguments that are packed into an array
+  (12..16).each do |n|
+    items = Array.new(n) { _1 }
+    assert_equal(items + [{k: 1}], [].push(*items, k: 1))
+    assert_equal(items + [{k: 1}, :z], [:z].unshift(*items, k: 1))
+  end
+  assert_equal([0,1,2,3,4,5,6,7,8,9,10,11,12,13,{k: 1}],
+               [].push(0,1,2,3,4,5,6,7,8,9,10,11,12,13, k: 1))
 end
 
 assert('Array#replace', '15.2.12.5.23') do
@@ -522,6 +644,13 @@ assert("Array#rindex (block)") do
   assert_equal 69, (1..100).to_a.rindex { |i| i % 5 == 0 and i % 7 == 0 }
 end
 
+assert("Array#rindex (argument and block)") do
+  # the argument is what is searched for, even when it is nil
+  assert_equal 1, [1, 2, 3].rindex(2) { |i| i == 3 }
+  assert_equal 1, [1, nil, 3].rindex(nil) { |i| i == 3 }
+  assert_nil [1, 2, 3].rindex(4) { true }
+end
+
 assert('Array#shift', '15.2.12.5.27') do
   a = [1,2,3]
   b = a.shift
@@ -549,6 +678,57 @@ assert('Array#shift', '15.2.12.5.27') do
   b = a.shift(4)
   assert_equal([], a)
   assert_equal([1,2,3], b)
+end
+
+assert('Array#shift refuses a negative count of an empty array') do
+  assert_raise(ArgumentError) { [].shift(-1) }
+  assert_raise(ArgumentError) { [1].shift(-1) }
+end
+
+assert('Array#push and #concat after Array#shift') do
+  # a queue that grows and shrinks holds the numbers from `head` on
+  queue = []
+  head = tail = 0
+  [15, 40, 12, 100, 1, 30, 0, 20].each do |size|
+    while queue.size < size
+      queue << tail
+      queue.push(tail + 1, tail + 2)
+      queue.concat([tail + 3])
+      tail += 4
+      assert_equal head, queue.shift
+      head += 1
+    end
+    while queue.size > size
+      assert_equal head, queue.shift
+      head += 1
+    end
+    assert_equal((head...tail).to_a, queue)
+  end
+
+  # what was taken from the array before does not see what is pushed to it
+  array = (0..15).to_a
+  array << 16
+  array.shift
+  slice = array[3, 12]
+  copy = array.dup
+  array << 17
+  copy << :copy
+  slice << :slice
+  assert_equal((1..17).to_a, array)
+  assert_equal((1..16).to_a << :copy, copy)
+  assert_equal((4..15).to_a << :slice, slice)
+
+  # itself is what is appended
+  array.shift
+  array.concat(array)
+  assert_equal((2..17).to_a + (2..17).to_a, array)
+
+  array.shift
+  array.freeze
+  assert_raise(FrozenError) { array << 1 }
+  assert_raise(FrozenError) { array.push(1, 2) }
+  assert_raise(FrozenError) { array.concat([1]) }
+  assert_equal 31, array.size
 end
 
 assert('Array#size', '15.2.12.5.28') do
@@ -604,6 +784,32 @@ assert('Array#unshift', '15.2.12.5.30') do
   assert_equal([0,1,2,3], d)
 end
 
+assert('Array#unshift of a long array') do
+  a = (0...100).to_a
+  300.times { |i| a.unshift(-1 - i) }
+  assert_equal (-300...100).to_a, a
+
+  # the free space may be on both sides, or used up
+  b = a.dup
+  a.push(100).unshift(-301)
+  assert_equal (-300...100).to_a, b
+  assert_equal (-301..100).to_a, a
+  assert_equal (91..100).to_a, a.pop(10)
+  a.unshift(*(-400..-302))
+  a[0] = :first
+  a.concat([91, 92])
+  assert_equal [:first] + (-399..92).to_a, a
+
+  a = (0...100).to_a
+  a.unshift(*a)
+  assert_equal (0...100).to_a * 2, a
+  assert_equal (0...100).to_a * 4, a.unshift(*a)
+
+  a.unshift(0).freeze
+  assert_raise(FrozenError) { a.unshift(1) }
+  assert_equal 401, a.size
+end
+
 assert("Array#unshift with shared arrays") do
   a = Array.new(16) { _1 }
   a0 = Array.new(16) { _1 }
@@ -625,6 +831,14 @@ assert("Array#unshift taking shared self") do
   a1 = a.dup
   a.unshift(*a1)
   assert_equal(a0 * 2, a)
+  assert_equal(a0, a1)
+
+  # the argument shares the buffer and has more elements
+  a = Array.new(32) { _1 }
+  a1 = a.dup
+  a.pop(2)
+  a.unshift(*a1)
+  assert_equal(a0 + a0[0, 30], a)
   assert_equal(a0, a1)
 end
 
@@ -654,6 +868,24 @@ assert('Array#==', '15.2.12.5.33') do
   assert_false(["a", "c", 7] == ["a", "d", "f"])
 end
 
+assert('Array#== checks lengths after an element callback') do
+  element = Class.new do
+    def initialize(array)
+      @array = array
+    end
+
+    def ==(other)
+      @array.clear
+      true
+    end
+  end
+  a = []
+  a << element.new(a) << 2
+
+  assert_false(a == [1, 2])
+  assert_equal([], a)
+end
+
 assert('Array#== takes an element for equal to itself') do
   # `a == b` is answered by `OP_EQ`, which takes two values for equal where
   # they are the same object and dispatches `==` only after. Comparing the
@@ -672,6 +904,50 @@ assert('Array#== takes an element for equal to itself') do
   assert_false(never.__send__(:==, never))
   assert_true([never] == [never])
   assert_equal(0, [never].index(never))
+end
+
+assert('Array#== leaves the answer to an object that has to_ary') do
+  list = Class.new do
+    def initialize(ary)
+      @ary = ary
+    end
+
+    def to_ary
+      raise "not to be called"
+    end
+
+    def ==(other)
+      @ary == other
+    end
+  end
+
+  assert_true([] == list.new([]))
+  assert_true([1, 2] == list.new([1, 2]))
+  assert_false([1, 2] == list.new([1]))
+  assert_false([1, 2] != list.new([1, 2]))
+  assert_true([[1]] == [list.new([1])])
+  assert_equal(1, [0, [1]].index(list.new([1])))
+  assert_false([1].eql?(list.new([1])))
+
+  # the answer is true or false, whatever the method gives
+  truthy = Class.new do
+    def to_ary; end
+    def ==(other) = :yes
+  end
+  assert_same(true, [1].__send__(:==, truthy.new))
+
+  # without to_ary the object is not asked
+  always = Class.new do
+    def ==(other) = true
+  end
+  assert_false([1] == always.new)
+
+  # an object that asks the array back gets an answer
+  back = Class.new do
+    def to_ary; end
+    def ==(other) = other == self
+  end
+  assert_false([1] == back.new)
 end
 
 assert('Array#eql?', '15.2.12.5.34') do
@@ -700,6 +976,30 @@ assert('Array#<=>', '15.2.12.5.36') do
   assert_equal(0, r3)
 end
 
+assert('Array#<=> keeps the original comparison length during callbacks') do
+  element = Class.new do
+    def initialize(array)
+      @array = array
+    end
+
+    def <=>(other)
+      @array.clear
+      0
+    end
+  end
+  a = []
+  a << element.new(a) << 2
+
+  assert_nil(a <=> [1, 2])
+  assert_equal([], a)
+end
+
+assert('Array#<=> handles recursive arrays') do
+  a = []; a << a
+  b = []; b << b
+  assert_equal 0, a <=> b
+end
+
 # Not ISO specified
 
 assert("Array (Longish inline array)") do
@@ -725,6 +1025,60 @@ assert('Array#sort!') do
   a = [3, 2, 1]
   assert_equal a, a.sort!      # sort! returns self.
   assert_equal [1, 2, 3], a    # it is sorted.
+end
+
+assert('Array#sort! keeps every element when the comparison fails') do
+  # [2, nil] <=> [2, 0] is nil
+  a = [[3, 1], [2, 0], [2, nil]]
+  assert_raise(ArgumentError) { a.sort! }
+  assert_equal [[2, 0], [2, nil], [3, 1]], a.sort { |x, y| x.inspect <=> y.inspect }
+
+  # A short array and a long one take different routes through the sort. Leave
+  # it at each of the comparisons.
+  [6, 25].each do |size|
+    ascending = Array.new(size) { |i| i }
+    n = 0
+    left = true
+    while left
+      n += 1
+      count = 0
+      left = false
+      a = Array.new(size) { |i| i * 7 % size }
+      a.sort! do |x, y|
+        count += 1
+        if count == n
+          left = true
+          break
+        end
+        x <=> y
+      end
+      assert_equal ascending, a.sort
+    end
+    assert_equal ascending, a
+  end
+end
+
+assert('Array#sort! does not change copies that the block makes') do
+  [6, 30].each do |size|
+    a = Array.new(size) { |i| i * 7 % size }
+    copies = []
+    a.sort! do |x, y|
+      b = a.dup
+      copies << [b, b.map { |z| z }]
+      x <=> y
+    end
+    assert_equal Array.new(size) { |i| i }, a
+    assert_true copies.all? { |b, elements| b == elements }
+  end
+end
+
+assert('Array#sort answers an Array for a subclass') do
+  c = Class.new(Array)
+  a = c.new([3, 1, 2])
+  assert_equal(Array, a.sort.class)
+  assert_equal([1, 2, 3], a.sort)
+  assert_equal([3, 2, 1], a.sort {|x, y| y <=> x })
+  assert_equal([3, 1, 2], a)
 end
 
 assert('Array#sort with a NaN in it') do
@@ -872,6 +1226,24 @@ assert('Array#delete') do
   assert_equal [], a
 end
 
+assert('Array#delete accounts for callback changes after the loop') do
+  element = Class.new do
+    def initialize(array)
+      @array = array
+    end
+
+    def ==(other)
+      @array.clear
+      true
+    end
+  end
+  a = []
+  a << element.new(a) << 2
+
+  assert_nil(a.delete(1))
+  assert_equal([], a)
+end
+
 assert('Array#delete when the last == empties the array') do
   # the kept count was written back as the length of the emptied array, whose
   # slots then held the freed buffer's pointer
@@ -886,6 +1258,27 @@ assert('Array#delete when the last == empties the array') do
   a = [1, 2, 3, e]
   e.ary = a
   assert_raise(RuntimeError) { a.delete(:x) }
+  assert_equal [], a
+end
+
+assert('Array#delete when == empties the array and matches nothing') do
+  element = Class.new do
+    def initialize(array)
+      @array = array
+    end
+
+    def ==(_)
+      @array.clear
+      false
+    end
+  end
+  a = []
+  a << element.new(a)
+  assert_nil a.delete(1)
+  assert_equal [], a
+
+  a << element.new(a)
+  assert_equal :none, a.delete(1) { :none }
   assert_equal [], a
 end
 
@@ -962,4 +1355,84 @@ assert('Array grown from an odd capacity stops at the length limit') do
   a = [nil] * 70000
   assert_raise(ArgumentError) { 61073.times { a << 1 } }
   assert_equal 131072, a.size
+end
+
+assert('Array#inspect overridden with super') do
+  c = Class.new(Array) { def inspect; "<1 #{super}>"; end }
+  d = Class.new(c) { def inspect; "<2 #{super}>"; end }
+  assert_equal "<1 [1]>", c.new([1]).inspect
+  assert_equal "<2 <1 [1]>>", d.new([1]).inspect
+
+  a = c.new([1])
+  a << a
+  assert_equal "<1 [1, <1 [...]>]>", a.inspect
+end
+
+assert('Array#==, #eql? and #hash overridden with super') do
+  c = Class.new(Array) do
+    def ==(other); super; end
+    def eql?(other); super; end
+    def hash; super; end
+  end
+  d = Class.new(c) do
+    def ==(other); super; end
+    def eql?(other); super; end
+    def hash; super; end
+  end
+  [c, d].each do |k|
+    a, b = k.new([1]), k.new([2])
+    assert_false a == b
+    assert_false a.eql?(b)
+    assert_not_equal a.hash, b.hash
+
+    a << a
+    b = k.new([1])
+    b << b
+    assert_true a == b
+    assert_true a.eql?(b)
+  end
+end
+
+assert('Array literal with keywords') do
+  h, empty = {z: 1}, {}
+  x = 1
+
+  assert_equal [1, {k: 2}], [1, k: 2]
+  assert_equal [{k: 1, "s" => 2}], [k: 1, "s" => 2]
+  assert_equal [1, {x: 1}], [1, x:]
+  assert_equal [[1, {k: 2}], [{l: 3}]], [[1, k: 2], [l: 3]]
+  assert_equal [1, 2, 3, {k: 4}], [1, *[2, 3], k: 4]
+
+  # a hash made of `**` alone is left out when it is empty
+  assert_equal [1, {z: 1}], [1, **h]
+  assert_equal [1, {k: 2, z: 1}], [1, k: 2, **h]
+  assert_equal [1], [1, **empty]
+  assert_equal [], [**empty, **empty]
+  assert_equal [1, 2], [*[1], 2, **empty]
+
+  # whatever a program makes of Hash#empty?
+  begin
+    class Hash
+      alias __test_empty? empty?
+      def empty? = raise("not to be called")
+    end
+    a, b = [1, **empty], [1, **h]
+  ensure
+    class Hash
+      alias empty? __test_empty?
+      undef __test_empty?
+    end
+  end
+  assert_equal [1], a
+  assert_equal [1, {z: 1}], b
+
+  ret = Class.new do
+    def two; return 1, k: 2; end
+    def splat(h) = (return 1, **h)
+  end.new
+  assert_equal [1, {k: 2}], ret.two
+  assert_equal [1, {z: 1}], ret.splat(h)
+  assert_equal [1], ret.splat(empty)
+  assert_equal [1, {k: 2}], [0].each { break 1, k: 2 }
+  assert_equal [[1, {k: 2}]], [0].map { next 1, k: 2 }
 end

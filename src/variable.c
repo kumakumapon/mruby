@@ -1188,6 +1188,10 @@ cv_i(mrb_state *mrb, mrb_sym sym, mrb_value v, void *p)
   const char* s = mrb_sym_name_len(mrb, sym, &len);
 
   if (len > 2 && s[0] == '@' && s[1] == '@') {
+    mrb_int alen = RARRAY_LEN(ary);
+    for (mrb_int i=0; i<alen; i++) {
+      if (mrb_symbol(RARRAY_PTR(ary)[i]) == sym) return 0;
+    }
     mrb_ary_push(mrb, ary, mrb_symbol_value(sym));
   }
   return 0;
@@ -1597,10 +1601,12 @@ mrb_autoload_define(mrb_state *mrb, struct RClass *c, mrb_sym sym, mrb_value pat
 mrb_value
 mrb_autoload_path(mrb_state *mrb, struct RClass *c, mrb_sym sym, mrb_bool inherit)
 {
+  struct RClass *base = c;
   mrb_value v;
 
   for (; c; c = c->super) {
-    if (MRB_FLAG_TEST(c, MRB_FL_CLASS_IS_PREPENDED)) continue;
+    /* as const_get_nohook() goes */
+    if (c != base && MRB_FLAG_TEST(c, MRB_FL_CLASS_IS_PREPENDED)) continue;
     if (iv_get(mrb, class_iv_ptr(c), sym, &v)) {
       struct autoload *al = autoload_check(v);
       if (!al || al->loading) break;
@@ -1722,7 +1728,7 @@ const_warn_deprecated(mrb_state *mrb, struct RClass *c, mrb_sym sym, mrb_value v
 static mrb_value
 const_get_nohook(mrb_state *mrb, struct RClass *base, mrb_sym sym, mrb_bool skip, mrb_bool load, struct RClass **ownerp)
 {
-  struct RClass *c = base;
+  struct RClass *c = base, *start = skip ? NULL : base;
   mrb_value v;
   mrb_bool retry = FALSE;
 
@@ -1730,7 +1736,11 @@ const_get_nohook(mrb_state *mrb, struct RClass *base, mrb_sym sym, mrb_bool skip
   if (skip) c = c->super;
 L_RETRY:
   while (c) {
-    if (!MRB_FLAG_TEST(c, MRB_FL_CLASS_IS_PREPENDED) && const_lookup(mrb, c, sym, &v, load)) {
+    /* The constants of the class the search starts from come before the
+       ones of the modules prepended to it, and are not looked at again at
+       its origin. For a class further up they come after, at its origin. */
+    if ((c == start || (!MRB_FLAG_TEST(c, MRB_FL_CLASS_IS_PREPENDED) && const_owner(c) != start)) &&
+        const_lookup(mrb, c, sym, &v, load)) {
       if (ownerp) *ownerp = c;
       return v;
     }
@@ -1738,7 +1748,7 @@ L_RETRY:
     if (!skip && c == mrb->object_class) break;
   }
   if (!retry && base->tt == MRB_TT_MODULE && skip) {
-    c = mrb->object_class;
+    c = start = mrb->object_class;
     retry = TRUE;
     goto L_RETRY;
   }
@@ -1985,6 +1995,33 @@ mrb_const_cache_clear(mrb_state *mrb)
 
   for (int i=0; i<MRB_CONST_CACHE_SIZE; cc++,i++) {
     cc->irep = NULL;
+  }
+}
+
+/* The class an entry of the cache made in the frame is for. The body of a
+   `class << obj` can be run for one object after the other, and the constants
+   that the same code reads are not the same then. NULL outside of such a body,
+   where the entry is for each frame of the irep, as in CRuby. */
+struct RClass*
+mrb_const_cache_scope(mrb_state *mrb, mrb_callinfo *ci)
+{
+  for (const struct RProc *p = ci->proc; p && !MRB_PROC_CFUNC_P(p); p = p->upper) {
+    if (!MRB_PROC_CREF_P(p) || MRB_PROC_GIVEN_P(p)) continue;
+    const struct RClass *c = MRB_PROC_TARGET_CLASS(p);
+    if (c && c->tt == MRB_TT_SCLASS) return mrb_vm_cref_class(mrb, ci);
+  }
+  return NULL;
+}
+
+/* Forget the entries for a class before it is freed, for the same reason as
+   those of an irep below. */
+void
+mrb_const_cache_forget_class(mrb_state *mrb, const struct RClass *c)
+{
+  struct mrb_const_cache_entry *cc = mrb->const_cache;
+
+  for (int i=0; i<MRB_CONST_CACHE_SIZE; cc++,i++) {
+    if (cc->scope == c) cc->irep = NULL;
   }
 }
 

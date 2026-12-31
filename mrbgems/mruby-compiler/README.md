@@ -84,7 +84,8 @@ This bootstrap belongs in the compiler gem because the same source tree is used 
 
 - `PRISM_XALLOCATOR`. Always set. Prism takes `xmalloc()` and friends from `include/prism_xallocator.h` instead of libc. The header maps them to the allocator of the target (see below).
 - `PRISM_DEPTH_MAXIMUM=256`. Set unless the build configuration sets its own value. Prism is a recursive-descent parser and mruby has no backstop for a machine stack overflow. The default limit of 10000 overflows the C stack before it trips. The value 256 matches `MRC_CODEGEN_LEVEL_MAX`, so it rejects nothing the codegen can compile. A target with a small stack can lower it. A build that raises it must also raise `MRC_CODEGEN_LEVEL_MAX` and have the C stack to match.
-- `PRISM_BUILD_MINIMAL`. Set unless `MRC_DEBUG` is set. Prism leaves out the pretty printer, the serializer and the JSON output. The compiler does not call them.
+- `PRISM_BUILD_MINIMAL`. Set unless `MRC_DEBUG` or `MRC_PRISM_SERIALIZATION` is set. Prism leaves out the pretty printer, the serializer and the JSON output. The compiler does not call them.
+- `PRISM_EXCLUDE_JSON` and `PRISM_EXCLUDE_PRETTYPRINT`. Set in place of `PRISM_BUILD_MINIMAL` when `MRC_PRISM_SERIALIZATION` is set and `MRC_DEBUG` is not. Prism keeps the serializer and leaves out the rest.
 
 ### Prism macros a build configuration can set
 
@@ -98,6 +99,11 @@ Prism takes its memory in arena blocks. A parser has a metadata arena for its ow
 - `MRC_TARGET_MRUBY`. The compiler is built for the mruby VM. It uses `mruby.h`, the mruby allocator and the mruby irep layout. `mrbgem.rake` sets it when `PICORB_VM_MRUBY` is set, or when neither `PICORB_VM_MRUBYC` nor `MRB_NO_GEMS` is set (the normal mruby build).
 - `MRC_TARGET_MRUBYC`. The compiler is built for the mruby/c VM (FemtoRuby). `mrbgem.rake` sets it when `PICORB_VM_MRUBYC` is set.
 - Neither macro: the standalone `mrbc` of PicoRuby. The compiler uses `mrbconf.h` for the integer width and libc for memory.
+
+### Generated code
+
+- `MRC_CALL_NIL_P`. `nil?` as the condition of an `if`, an `unless` or a ternary is a method call, so a class can redefine it. Not set by default: the compiler then emits a jump on nil and makes no call, which is smaller and faster but ignores a redefinition. The macro belongs to the compiler, so for Ruby files compiled into a cross build it has to be set in the build whose `mrbc` compiles them.
+- `MRB_USE_TO_ARY`. A multiple assignment first calls a method that asks its right side for `to_ary`. Not set by default. This is a macro of mruby itself (see `doc/guides/mrbconf.md` there) and has no effect on mruby/c. The build that runs the code needs it as well as the one that compiles it.
 
 ### Memory
 
@@ -119,6 +125,7 @@ The compiler dumps irep for one target. `mrc_int` must be as wide as the target'
 
 - `MRC_DEBUG`. Debug assertions and the AST dump. `mrbgem.rake` sets it from `MRB_DEBUG`. It also turns `PRISM_BUILD_MINIMAL` off.
 - `MRC_DUMP_PRETTY`. `mruby -v` prints the Prism AST with `pm_prettyprint()`. Set together with `MRC_DEBUG`, since `PRISM_BUILD_MINIMAL` stubs the printer out.
+- `MRC_PRISM_SERIALIZATION`. Prism keeps its serialization API (`pm_serialize_parse()` and friends). A gem that gives the Prism Ruby API sets it, because the Ruby side of Prism reads the result of a parse in the serialized format. The compiler does not call the serializer.
 - `MRC_NO_STDIO`. No functions that read or write a `FILE`: the file loader, the C dump and the bytecode listing are left out. Set it on a target without stdio.
 - `MRC_CODEGEN_LEVEL_MAX`. The maximum nesting of the codegen, 256 by default. See `PRISM_DEPTH_MAXIMUM`.
 - `MRC_COMMIT_HASH`, `MRC_COMMIT_BRANCH`, `MRC_COMMIT_TIMESTAMP`. Strings for the version banner. The PicoRuby build sets them from git. mruby leaves them at `"unknown"`.

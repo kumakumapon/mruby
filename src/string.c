@@ -1899,6 +1899,24 @@ mrb_str_cmp(mrb_state *mrb, mrb_value str1, mrb_value str2)
 
 /* 15.2.10.5.3  */
 
+/* `str <=> other` where `other` is not a String: the reverse of what
+   `other <=> str` answers */
+static mrb_value
+str_cmp_other(mrb_state *mrb, mrb_value str, mrb_value other)
+{
+  if (!mrb_convertible_p(mrb, other, MRB_OPSYM(cmp))) return mrb_nil_value();
+  /* when that `<=>` asks the string back, neither has an answer */
+  if (MRB_RECURSIVE_BINARY_FUNC_P(mrb, MRB_OPSYM(cmp), str, other)) {
+    return mrb_nil_value();
+  }
+
+  mrb_value v = mrb_funcall_argv(mrb, other, MRB_OPSYM(cmp), 1, &str);
+  if (mrb_nil_p(v)) return v;
+
+  mrb_int n = mrb_cmpint(mrb, v, other, str);
+  return mrb_fixnum_value(n > 0 ? -1 : n < 0 ? 1 : 0);
+}
+
 /*
  *  call-seq:
  *     str <=> other_str   => -1, 0, +1
@@ -1921,6 +1939,9 @@ mrb_str_cmp(mrb_state *mrb, mrb_value str1, mrb_value str2)
  *     "abcdef" <=> "abcdef"    #=> 0
  *     "abcdef" <=> "abcdefg"   #=> -1
  *     "abcdef" <=> "ABCDEF"    #=> 1
+ *
+ *  An `other_str` that is not a string is converted with `to_str` if it can
+ *  be. Otherwise its own `<=>` is asked, and the answer is reversed.
  */
 static mrb_value
 mrb_str_cmp_m(mrb_state *mrb, mrb_value str1)
@@ -1928,7 +1949,12 @@ mrb_str_cmp_m(mrb_state *mrb, mrb_value str1)
   mrb_value str2 = mrb_get_arg1(mrb);
 
   if (!mrb_string_p(str2)) {
-    return mrb_nil_value();
+    mrb_value conv = mrb_nil_value();
+    if (mrb_convertible_p(mrb, str2, MRB_SYM(to_str))) {
+      conv = mrb_type_convert_check(mrb, str2, MRB_TT_STRING, MRB_SYM(to_str));
+    }
+    if (mrb_nil_p(conv)) return str_cmp_other(mrb, str1, str2);
+    str2 = conv;
   }
 
   mrb_int result = mrb_str_cmp(mrb, str1, str2);
@@ -1966,7 +1992,8 @@ mrb_str_equal(mrb_state *mrb, mrb_value str1, mrb_value str2)
  *     str == obj   => true or false
  *
  *  Equality---
- *  If `obj` is not a `String`, returns `false`.
+ *  If `obj` is not a `String`, returns `false`, unless it has `to_str`:
+ *  then it is asked `obj == str` instead; `to_str` itself is not called.
  *  Otherwise, returns `false` or `true`
  *
  *   caution:if `str` `<=>` `obj` returns zero.
@@ -1976,6 +2003,14 @@ mrb_str_equal_m(mrb_state *mrb, mrb_value str1)
 {
   mrb_value str2 = mrb_get_arg1(mrb);
 
+  if (!mrb_string_p(str2)) {
+    if (!mrb_convertible_p(mrb, str2, MRB_SYM(to_str))) return mrb_false_value();
+    /* when that `==` asks the string back, the pair is not equal */
+    if (MRB_RECURSIVE_BINARY_FUNC_P(mrb, MRB_OPSYM(eq), str1, str2)) {
+      return mrb_false_value();
+    }
+    return mrb_bool_value(mrb_equal(mrb, str2, str1));
+  }
   return mrb_bool_value(mrb_str_equal(mrb, str1, str2));
 }
 /* ---------------------------------- */
@@ -2566,10 +2601,24 @@ mrb_str_case_convert_unicode(mrb_state *mrb, mrb_value str, enum mrb_case_mode m
 
 #endif  /* MRB_UTF8_STRING && !MRB_USE_ASCII_CTYPE */
 
+mrb_bool
+mrb_str_case_ascii_opt_p(mrb_state *mrb)
+{
+  mrb_value opt;
+
+  if (mrb_get_argc(mrb) == 0 && !mrb->c->ci->kw) return FALSE;
+  if (mrb_get_args(mrb, "|o", &opt) == 0) return FALSE;
+  if (!mrb_symbol_p(opt) || mrb_symbol(opt) != MRB_SYM(ascii)) {
+    mrb_raise(mrb, E_ARGUMENT_ERROR, "invalid option");
+  }
+  return TRUE;
+}
+
 /* 15.2.10.5.8  */
 /*
  *  call-seq:
  *     str.capitalize!   => str or nil
+ *     str.capitalize!(:ascii)   => str or nil
  *
  *  Modifies *str* by converting the first character to uppercase and the
  *  remainder to lowercase. Returns `nil` if no changes are made.
@@ -2582,7 +2631,7 @@ mrb_str_case_convert_unicode(mrb_state *mrb, mrb_value str, enum mrb_case_mode m
 static mrb_value
 mrb_str_capitalize_bang(mrb_state *mrb, mrb_value str)
 {
-  int uc = mrb_str_case_convert_unicode(mrb, str, MRB_CASE_CAPITALIZE);
+  int uc = mrb_str_case_ascii_opt_p(mrb) ? -1 : mrb_str_case_convert_unicode(mrb, str, MRB_CASE_CAPITALIZE);
   if (uc >= 0) return uc ? str : mrb_nil_value();
 
   mrb_bool modify = FALSE;
@@ -2611,10 +2660,12 @@ mrb_str_capitalize_bang(mrb_state *mrb, mrb_value str)
 /*
  *  call-seq:
  *     str.capitalize   => new_str
+ *     str.capitalize(:ascii)   => new_str
  *
  *  Returns a copy of *str* with the first character converted to uppercase
  *  and the remainder to lowercase. Where a character has a title case apart
  *  from its upper case, the first one takes that ("ǳ" to "ǲ").
+ *  With `:ascii`, only ASCII letters are converted.
  *
  *     "hello".capitalize    #=> "Hello"
  *     "HELLO".capitalize    #=> "Hello"
@@ -2640,9 +2691,13 @@ static mrb_value
 mrb_str_chomp_bang(mrb_state *mrb, mrb_value str)
 {
   mrb_value rs;
-  mrb_int argc = mrb_get_args(mrb, "|S", &rs);
+  mrb_int argc = mrb_get_args(mrb, "|S!", &rs);
   struct RString *s = mrb_str_ptr(str);
 
+  if (argc > 0 && mrb_nil_p(rs)) {
+    mrb_check_frozen(mrb, s);
+    return mrb_nil_value();
+  }
   mrb_str_modify_keep_cr(mrb, s);
   mrb_int len = RSTR_LEN(s);
   if (argc == 0) {
@@ -2665,7 +2720,7 @@ mrb_str_chomp_bang(mrb_state *mrb, mrb_value str)
     return str;
   }
 
-  if (len == 0 || mrb_nil_p(rs)) return mrb_nil_value();
+  if (len == 0) return mrb_nil_value();
   /* see str_index_str(): a separator that spells no character ends nothing */
   if (!mrb_str_valid_encoding_p(mrb, rs)) return mrb_nil_value();
   char *p = RSTR_PTR(s);
@@ -2822,6 +2877,7 @@ mrb_str_chop(mrb_state *mrb, mrb_value self)
 /*
  *  call-seq:
  *     str.downcase!   => str or nil
+ *     str.downcase!(:ascii)   => str or nil
  *
  *  Downcases the contents of *str*, returning `nil` if no
  *  changes were made.
@@ -2829,7 +2885,7 @@ mrb_str_chop(mrb_state *mrb, mrb_value self)
 static mrb_value
 mrb_str_downcase_bang(mrb_state *mrb, mrb_value str)
 {
-  int uc = mrb_str_case_convert_unicode(mrb, str, MRB_CASE_DOWN);
+  int uc = mrb_str_case_ascii_opt_p(mrb) ? -1 : mrb_str_case_convert_unicode(mrb, str, MRB_CASE_DOWN);
   if (uc >= 0) return uc ? str : mrb_nil_value();
 
   char *p, *pend;
@@ -2855,11 +2911,13 @@ mrb_str_downcase_bang(mrb_state *mrb, mrb_value str)
 /*
  *  call-seq:
  *     str.downcase   => new_str
+ *     str.downcase(:ascii)   => new_str
  *
  *  Returns a copy of *str* with all uppercase letters replaced with their
  *  lowercase counterparts. The operation is locale insensitive. A build that
  *  reads a string as characters maps every character Unicode gives a lower
  *  case; one that reads it as bytes maps 'A' to 'Z' alone.
+ *  With `:ascii`, every build maps those alone.
  *
  *     "hEllO".downcase   #=> "hello"
  */
@@ -3036,7 +3094,7 @@ mrb_str_check_byte_pos(mrb_state *mrb, mrb_value str, mrb_int pos)
 }
 
 static mrb_value
-mrb_str_byteindex_m(mrb_state *mrb, mrb_value str)
+str_byteindex(mrb_state *mrb, mrb_value str, mrb_bool check_pos)
 {
   mrb_value sub;
   mrb_int pos;
@@ -3051,13 +3109,29 @@ mrb_str_byteindex_m(mrb_state *mrb, mrb_value str)
     }
   }
   if (pos > RSTRING_LEN(str)) return mrb_nil_value();
-  mrb_str_check_byte_pos(mrb, str, pos);
+  if (check_pos) mrb_str_check_byte_pos(mrb, str, pos);
   /* see str_index_str() */
   if (!mrb_str_valid_encoding_p(mrb, sub)) return mrb_nil_value();
   pos = str_index_str(mrb, str, sub, pos);
 
   if (pos == -1) return mrb_nil_value();
   return mrb_int_value(mrb, pos);
+}
+
+static mrb_value
+mrb_str_byteindex_m(mrb_state *mrb, mrb_value str)
+{
+  return str_byteindex(mrb, str, TRUE);
+}
+
+/* The rescan inside String#gsub and String#each_line resumes just past a
+   match, which for a byte-indexed needle can be inside a character. That
+   walk is not asked the boundary question the public byte search refuses
+   over (see mrb_str_check_byte_pos), so it searches unchecked. */
+static mrb_value
+mrb_str_byteindex_unchecked_m(mrb_state *mrb, mrb_value str)
+{
+  return str_byteindex(mrb, str, FALSE);
 }
 
 /* 15.2.10.5.22 */
@@ -3123,22 +3197,51 @@ mrb_str_replace(mrb_state *mrb, mrb_value str)
   return mrb_str_replace_str(mrb, mrb_str_ptr(str), mrb_str_ptr(str2));
 }
 
+MRB_API void
+mrb_str_initialize(mrb_state *mrb, mrb_value self, mrb_value orig, mrb_value capacity)
+{
+  struct RString *s = mrb_str_ptr(self);
+  if (mrb_undef_p(orig)) {
+    orig = mrb_str_new(mrb, 0, 0);
+  }
+  mrb_str_replace_str(mrb, s, mrb_str_ptr(orig));
+  if (!mrb_undef_p(capacity)) {
+    /* a size at or below the length reserves nothing, as in CRuby */
+    mrb_int capa = mrb_as_int(mrb, capacity);
+    if (capa > RSTR_LEN(s)) {
+      mrb_str_modify(mrb, s);
+      if (capa > RSTR_CAPA(s)) resize_capa(mrb, s, capa);
+    }
+  }
+}
+
 /* 15.2.10.5.23 */
 /*
  *  call-seq:
- *     String.new(str="")   => new_str
+ *     String.new(str="", capacity: size)   => new_str
  *
  *  Returns a new string object containing a copy of *str*.
+ *
+ *  With capacity:, the string reserves room for that many bytes.
+ *  mruby-encoding adds the encoding: keyword.
+ *
+ *     String.new(capacity: 1024)   #=> ""
  */
 static mrb_value
 mrb_str_init(mrb_state *mrb, mrb_value self)
 {
-  mrb_value str2;
-
-  if (mrb_get_args(mrb, "|S", &str2) == 0) {
-    str2 = mrb_str_new(mrb, 0, 0);
+  mrb_value orig = mrb_undef_value();
+  mrb_sym kw_names[] = { MRB_SYM(capacity) };
+  mrb_value kw_values[1] = { mrb_undef_value() };
+  mrb_kwargs kw = { 1, 0, kw_names, kw_values, NULL };
+  /* the keyword form allocates a Hash even when there are no keywords */
+  if (mrb->c->ci->kw) {
+    mrb_get_args(mrb, "|S:", &orig, &kw);
   }
-  mrb_str_replace_str(mrb, mrb_str_ptr(self), mrb_str_ptr(str2));
+  else {
+    mrb_get_args(mrb, "|S", &orig);
+  }
+  mrb_str_initialize(mrb, self, orig, kw_values[0]);
   return self;
 }
 
@@ -3468,39 +3571,8 @@ mrb_str_rindex_m(mrb_state *mrb, mrb_value str)
 
 /* 15.2.10.5.35 */
 
-/*
- *  call-seq:
- *     str.split(separator=nil, [limit])   => anArray
- *
- *  Divides *str* into substrings based on a delimiter, returning an array
- *  of these substrings.
- *
- *  If *separator* is a `String`, then its contents are used as
- *  the delimiter when splitting *str*. If *separator* is a single
- *  space, *str* is split on whitespace, with leading whitespace and runs
- *  of contiguous whitespace characters ignored.
- *
- *  If *separator* is omitted or `nil` (which is the default),
- *  *str* is split on whitespace as if ' ' were specified.
- *
- *  If the *limit* parameter is omitted, trailing null fields are
- *  suppressed. If *limit* is a positive number, at most that number of
- *  fields will be returned (if *limit* is `1`, the entire
- *  string is returned as the only entry in an array). If negative, there is no
- *  limit to the number of fields returned, and trailing null fields are not
- *  suppressed.
- *
- *     " now's  the time".split        #=> ["now's", "the", "time"]
- *     " now's  the time".split(' ')   #=> ["now's", "the", "time"]
- *
- *     "mellow yellow".split("ello")   #=> ["m", "w y", "w"]
- *     "1,2,,3,4,,".split(',')         #=> ["1", "2", "", "3", "4"]
- *     "1,2,,3,4,,".split(',', 4)      #=> ["1", "2", "", "3,4,,"]
- *     "1,2,,3,4,,".split(',', -4)     #=> ["1", "2", "", "3", "4", "", ""]
- */
-
 static mrb_value
-mrb_str_split_m(mrb_state *mrb, mrb_value str)
+str_split(mrb_state *mrb, mrb_value str)
 {
   mrb_value spat = mrb_nil_value();
   enum {awk, string} split_type = string;
@@ -3514,7 +3586,9 @@ mrb_str_split_m(mrb_state *mrb, mrb_value str)
     if (lim == 1) {
       if (RSTRING_LEN(str) == 0)
         return mrb_ary_new_capa(mrb, 0);
-      return mrb_ary_new_from_values(mrb, 1, &str);
+      /* a new string, not the receiver itself */
+      tmp = mrb_str_byte_subseq(mrb, str, 0, RSTRING_LEN(str));
+      return mrb_ary_new_from_values(mrb, 1, &tmp);
     }
     i = 1;
   }
@@ -3604,6 +3678,60 @@ mrb_str_split_m(mrb_state *mrb, mrb_value str)
   return result;
 }
 
+/*
+ *  call-seq:
+ *     str.split(separator=nil, [limit])                => anArray
+ *     str.split(separator=nil, [limit]) {|sub| block } => str
+ *
+ *  Divides *str* into substrings based on a delimiter, returning an array
+ *  of these substrings.
+ *
+ *  If *separator* is a `String`, then its contents are used as
+ *  the delimiter when splitting *str*. If *separator* is a single
+ *  space, *str* is split on whitespace, with leading whitespace and runs
+ *  of contiguous whitespace characters ignored.
+ *
+ *  If *separator* is omitted or `nil` (which is the default),
+ *  *str* is split on whitespace as if ' ' were specified.
+ *
+ *  If the *limit* parameter is omitted, trailing null fields are
+ *  suppressed. If *limit* is a positive number, at most that number of
+ *  fields will be returned (if *limit* is `1`, the entire
+ *  string is returned as the only entry in an array). If negative, there is no
+ *  limit to the number of fields returned, and trailing null fields are not
+ *  suppressed.
+ *
+ *  With a block, each substring is passed to it, and *str* is returned.
+ *
+ *     " now's  the time".split        #=> ["now's", "the", "time"]
+ *     " now's  the time".split(' ')   #=> ["now's", "the", "time"]
+ *
+ *     "mellow yellow".split("ello")   #=> ["m", "w y", "w"]
+ *     "1,2,,3,4,,".split(',')         #=> ["1", "2", "", "3", "4"]
+ *     "1,2,,3,4,,".split(',', 4)      #=> ["1", "2", "", "3,4,,"]
+ *     "1,2,,3,4,,".split(',', -4)     #=> ["1", "2", "", "3", "4", "", ""]
+ */
+
+static mrb_value
+mrb_str_split_m(mrb_state *mrb, mrb_value str)
+{
+  const mrb_value *argv;
+  mrb_int argc;
+  mrb_value block;
+
+  mrb_get_args(mrb, "*!&", &argv, &argc, &block);
+  mrb_value result = str_split(mrb, str);
+
+  if (mrb_nil_p(block)) return result;
+  mrb_basic_ptr(result)->c = NULL; /* hide from ObjectSpace.each_object */
+  for (mrb_int i = 0; i < RARRAY_LEN(result); i++) {
+    int ai = mrb_gc_arena_save(mrb);
+    mrb_yield(mrb, block, RARRAY_PTR(result)[i]);
+    mrb_gc_arena_restore(mrb, ai);
+  }
+  return str;
+}
+
 static mrb_bool
 trailingbad(const char *str, const char *p, const char *pend)
 {
@@ -3648,8 +3776,8 @@ mrb_str_len_to_integer(mrb_state *mrb, const char *str, size_t len, mrb_int base
     sign = 0;
   }
   if (base <= 0) {
-    if (p[0] == '0') {
-      switch (p[1]) {
+    if (p < pend && p[0] == '0') {
+      switch (p+1 < pend ? p[1] : '\0') {
         case 'x': case 'X':
           base = 16;
           break;
@@ -3680,26 +3808,26 @@ mrb_str_len_to_integer(mrb_state *mrb, const char *str, size_t len, mrb_int base
   }
   switch (base) {
     case 2:
-      if (p[0] == '0' && (p[1] == 'b'||p[1] == 'B')) {
+      if (p+1 < pend && p[0] == '0' && (p[1] == 'b'||p[1] == 'B')) {
         p += 2;
       }
       break;
     case 3:
       break;
     case 8:
-      if (p[0] == '0' && (p[1] == 'o'||p[1] == 'O')) {
+      if (p+1 < pend && p[0] == '0' && (p[1] == 'o'||p[1] == 'O')) {
         p += 2;
       }
     case 4: case 5: case 6: case 7:
       break;
     case 10:
-      if (p[0] == '0' && (p[1] == 'd'||p[1] == 'D')) {
+      if (p+1 < pend && p[0] == '0' && (p[1] == 'd'||p[1] == 'D')) {
         p += 2;
       }
     case 9: case 11: case 12: case 13: case 14: case 15:
       break;
     case 16:
-      if (p[0] == '0' && (p[1] == 'x'||p[1] == 'X')) {
+      if (p+1 < pend && p[0] == '0' && (p[1] == 'x'||p[1] == 'X')) {
         p += 2;
       }
       break;
@@ -3709,7 +3837,7 @@ mrb_str_len_to_integer(mrb_state *mrb, const char *str, size_t len, mrb_int base
       }
       break;
   } /* end of switch (base) { */
-  if (p>=pend) {
+  if (p>=pend || ISSPACE(*p)) { /* no digits */
     if (badcheck) goto bad;
     return mrb_fixnum_value(0);
   }
@@ -3939,17 +4067,23 @@ mrb_str_len_to_dbl(mrb_state *mrb, const char *s, size_t len, mrb_bool badcheck,
   while (p<pend && ISSPACE(*p)) p++;
   p2 = p;
 
+  if (p < pend && (*p == '-' || *p == '+')) p++;
   if (pend - p > 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
     mrb_value x;
 
-    if (!badcheck) return 0.0;
-    x = mrb_str_len_to_integer(mrb, p, pend-p, 0, badcheck);
+    d = 0.0;
+    if (badcheck) {
+      x = mrb_str_len_to_integer(mrb, p, pend-p, 0, badcheck);
 #ifdef MRB_USE_BIGINT
-    if (mrb_bigint_p(x))
-      return mrb_bint_as_float(mrb, x);
+      if (mrb_bigint_p(x)) d = mrb_bint_as_float(mrb, x);
+      else
 #endif
-    return (double)mrb_integer(x);
+      d = (double)mrb_integer(x);
+    }
+    /* the sign here and not in the Integer, for -0.0 */
+    return *p2 == '-' ? -d : d;
   }
+  p = p2;
   if (!badcheck) {
     /* Bitmask for valid float chars in ['+'..('+'+63)]: '+', '-', '.', '0'..'9', 'E', 'e' */
     const uint64_t fmask =
@@ -4007,7 +4141,7 @@ mrb_str_len_to_dbl(mrb_state *mrb, const char *s, size_t len, mrb_bool badcheck,
 
         if (c == '_') {
           /* remove an underscore between digits */
-          if (n == buf || !ISDIGIT(prev) || p == pend) {
+          if (n == buf || !ISDIGIT(prev) || p == pend || !ISDIGIT(*p)) {
             if (badcheck) goto bad;
             break;
           }
@@ -4026,7 +4160,7 @@ parse:
     if (badcheck) {
 bad:
       if (heap) mrb_free(mrb, heap);
-      mrb_raisef(mrb, E_ARGUMENT_ERROR, "invalid string for float(%!s)", s);
+      mrb_raisef(mrb, E_ARGUMENT_ERROR, "invalid string for float(%!l)", s, len);
       /* not reached */
     }
     if (heap) mrb_free(mrb, heap);
@@ -4103,6 +4237,7 @@ mrb_str_to_s(mrb_state *mrb, mrb_value self)
 /*
  *  call-seq:
  *     str.upcase!   => str or nil
+ *     str.upcase!(:ascii)   => str or nil
  *
  *  Upcases the contents of *str*, returning `nil` if no changes
  *  were made.
@@ -4110,7 +4245,7 @@ mrb_str_to_s(mrb_state *mrb, mrb_value self)
 static mrb_value
 mrb_str_upcase_bang(mrb_state *mrb, mrb_value str)
 {
-  int uc = mrb_str_case_convert_unicode(mrb, str, MRB_CASE_UP);
+  int uc = mrb_str_case_ascii_opt_p(mrb) ? -1 : mrb_str_case_convert_unicode(mrb, str, MRB_CASE_UP);
   if (uc >= 0) return uc ? str : mrb_nil_value();
 
   struct RString *s = mrb_str_ptr(str);
@@ -4136,12 +4271,14 @@ mrb_str_upcase_bang(mrb_state *mrb, mrb_value str)
 /*
  *  call-seq:
  *     str.upcase   => new_str
+ *     str.upcase(:ascii)   => new_str
  *
  *  Returns a copy of *str* with all lowercase letters replaced with their
  *  uppercase counterparts. The operation is locale insensitive. A build that
  *  reads a string as characters maps every character Unicode gives an upper
  *  case, which can spell more characters than it was handed ("ß" to "SS"); one
  *  that reads it as bytes maps 'a' to 'z' alone.
+ *  With `:ascii`, every build maps those alone.
  *
  *     "hEllO".upcase   #=> "HELLO"
  */
@@ -4669,6 +4806,7 @@ mrb_str_bytesplice(mrb_state *mrb, mrb_value str)
 {
   mrb_int idx1, len1, idx2, len2;
   mrb_value range1, range2, replace;
+  enum mrb_range_beg_len result;
   switch (mrb_get_argc(mrb)) {
   case 3:
     mrb_get_args(mrb, "ooo", &range1, &replace, &range2);
@@ -4677,21 +4815,33 @@ mrb_str_bytesplice(mrb_state *mrb, mrb_value str)
       return str_bytesplice(mrb, str, idx1, len1, replace, 0, RSTRING_LEN(replace));
     }
     mrb_ensure_string_type(mrb, replace);
-    if (mrb_range_beg_len(mrb, range1, &idx1, &len1, RSTRING_LEN(str), FALSE) != MRB_RANGE_OK) break;
-    if (mrb_range_beg_len(mrb, range2, &idx2, &len2, RSTRING_LEN(replace), FALSE) != MRB_RANGE_OK) break;
+    result = mrb_range_beg_len(mrb, range1, &idx1, &len1, RSTRING_LEN(str), FALSE);
+    if (result == MRB_RANGE_OUT || (result == MRB_RANGE_OK && idx1 > RSTRING_LEN(str))) {
+      mrb_raisef(mrb, E_RANGE_ERROR, "%v out of range", range1);
+    }
+    if (result != MRB_RANGE_OK) break;
+    result = mrb_range_beg_len(mrb, range2, &idx2, &len2, RSTRING_LEN(replace), FALSE);
+    if (result == MRB_RANGE_OUT || (result == MRB_RANGE_OK && idx2 > RSTRING_LEN(replace))) {
+      mrb_raisef(mrb, E_RANGE_ERROR, "%v out of range", range2);
+    }
+    if (result != MRB_RANGE_OK) break;
     return str_bytesplice(mrb, str, idx1, len1, replace, idx2, len2);
   case 5:
     mrb_get_args(mrb, "iiSii", &idx1, &len1, &replace, &idx2, &len2);
     return str_bytesplice(mrb, str, idx1, len1, replace, idx2, len2);
   case 2:
     mrb_get_args(mrb, "oS", &range1, &replace);
-    if (mrb_range_beg_len(mrb, range1, &idx1, &len1, RSTRING_LEN(str), FALSE) == MRB_RANGE_OK) {
+    result = mrb_range_beg_len(mrb, range1, &idx1, &len1, RSTRING_LEN(str), FALSE);
+    if (result == MRB_RANGE_OUT || (result == MRB_RANGE_OK && idx1 > RSTRING_LEN(str))) {
+      mrb_raisef(mrb, E_RANGE_ERROR, "%v out of range", range1);
+    }
+    if (result == MRB_RANGE_OK) {
       return str_bytesplice(mrb, str, idx1, len1, replace, 0, RSTRING_LEN(replace));
     }
   default:
     break;
   }
-  mrb_raise(mrb, E_ARGUMENT_ERROR, "wrong number of arumgnts");
+  mrb_raise(mrb, E_ARGUMENT_ERROR, "wrong number of arguments");
 }
 
 static mrb_value
@@ -4714,20 +4864,20 @@ static const mrb_mt_entry string_rom_entries[] = {
   MRB_MT_ENTRY(mrb_str_times,           MRB_OPSYM(mul),           MRB_ARGS_REQ(1)),                   /* 15.2.10.5.5  */
   MRB_MT_ENTRY(mrb_str_aref_m,          MRB_OPSYM(aref),          MRB_ARGS_ANY()),                    /* 15.2.10.5.6  */
   MRB_MT_ENTRY(mrb_str_aset_m,          MRB_OPSYM(aset),          MRB_ARGS_ANY()),
-  MRB_MT_ENTRY(mrb_str_capitalize,      MRB_SYM(capitalize),      MRB_ARGS_NONE()),                   /* 15.2.10.5.7  */
-  MRB_MT_ENTRY(mrb_str_capitalize_bang, MRB_SYM_B(capitalize),    MRB_ARGS_NONE()),                   /* 15.2.10.5.8  */
+  MRB_MT_ENTRY(mrb_str_capitalize,      MRB_SYM(capitalize),      MRB_ARGS_OPT(1)),                   /* 15.2.10.5.7  */
+  MRB_MT_ENTRY(mrb_str_capitalize_bang, MRB_SYM_B(capitalize),    MRB_ARGS_OPT(1)),                   /* 15.2.10.5.8  */
   MRB_MT_ENTRY(mrb_str_chomp,           MRB_SYM(chomp),           MRB_ARGS_ANY()),                    /* 15.2.10.5.9  */
   MRB_MT_ENTRY(mrb_str_chomp_bang,      MRB_SYM_B(chomp),         MRB_ARGS_ANY()),                    /* 15.2.10.5.10 */
   MRB_MT_ENTRY(mrb_str_chop,            MRB_SYM(chop),            MRB_ARGS_NONE()),                   /* 15.2.10.5.11 */
   MRB_MT_ENTRY(mrb_str_chop_bang,       MRB_SYM_B(chop),          MRB_ARGS_NONE()),                   /* 15.2.10.5.12 */
-  MRB_MT_ENTRY(mrb_str_downcase,        MRB_SYM(downcase),        MRB_ARGS_NONE()),                   /* 15.2.10.5.13 */
-  MRB_MT_ENTRY(mrb_str_downcase_bang,   MRB_SYM_B(downcase),      MRB_ARGS_NONE()),                   /* 15.2.10.5.14 */
+  MRB_MT_ENTRY(mrb_str_downcase,        MRB_SYM(downcase),        MRB_ARGS_OPT(1)),                   /* 15.2.10.5.13 */
+  MRB_MT_ENTRY(mrb_str_downcase_bang,   MRB_SYM_B(downcase),      MRB_ARGS_OPT(1)),                   /* 15.2.10.5.14 */
   MRB_MT_ENTRY(mrb_str_empty_p,         MRB_SYM_Q(empty),         MRB_ARGS_NONE()),                   /* 15.2.10.5.16 */
   MRB_MT_ENTRY(mrb_str_eql,             MRB_SYM_Q(eql),           MRB_ARGS_REQ(1)),                   /* 15.2.10.5.17 */
   MRB_MT_ENTRY(mrb_str_hash_m,          MRB_SYM(hash),            MRB_ARGS_NONE()),                   /* 15.2.10.5.20 */
   MRB_MT_ENTRY(mrb_str_include,         MRB_SYM_Q(include),       MRB_ARGS_REQ(1)),                   /* 15.2.10.5.21 */
   MRB_MT_ENTRY(mrb_str_index_m,         MRB_SYM(index),           MRB_ARGS_ARG(1,1)),                 /* 15.2.10.5.22 */
-  MRB_MT_ENTRY(mrb_str_init,            MRB_SYM(initialize),      MRB_ARGS_OPT(1) | MRB_MT_PRIVATE),  /* 15.2.10.5.23 */
+  MRB_MT_ENTRY(mrb_str_init,            MRB_SYM(initialize),      MRB_ARGS_OPT(1) | MRB_ARGS_KEY(1,0) | MRB_MT_PRIVATE),  /* 15.2.10.5.23 */
   MRB_MT_ENTRY(mrb_str_replace,         MRB_SYM(initialize_copy), MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),  /* 15.2.10.5.24 */
   MRB_MT_ENTRY(mrb_str_intern,          MRB_SYM(intern),          MRB_ARGS_NONE()),                   /* 15.2.10.5.25 */
   MRB_MT_ENTRY(mrb_str_size,            MRB_SYM(length),          MRB_ARGS_NONE()),                   /* 15.2.10.5.26 */
@@ -4737,18 +4887,19 @@ static const mrb_mt_entry string_rom_entries[] = {
   MRB_MT_ENTRY(mrb_str_rindex_m,        MRB_SYM(rindex),          MRB_ARGS_ANY()),                    /* 15.2.10.5.31 */
   MRB_MT_ENTRY(mrb_str_size,            MRB_SYM(size),            MRB_ARGS_NONE()),                   /* 15.2.10.5.33 */
   MRB_MT_ENTRY(mrb_str_aref_m,          MRB_SYM(slice),           MRB_ARGS_ANY()),                    /* 15.2.10.5.34 */
-  MRB_MT_ENTRY(mrb_str_split_m,         MRB_SYM(split),           MRB_ARGS_ANY()),                    /* 15.2.10.5.35 */
+  MRB_MT_ENTRY(mrb_str_split_m,         MRB_SYM(split),           MRB_ARGS_OPT(2) | MRB_ARGS_BLOCK()), /* 15.2.10.5.35 */
   MRB_MT_ENTRY(mrb_str_to_i,            MRB_SYM(to_i),            MRB_ARGS_ANY()),                    /* 15.2.10.5.39 */
   MRB_MT_ENTRY(mrb_str_to_s,            MRB_SYM(to_s),            MRB_ARGS_NONE()),                   /* 15.2.10.5.40 */
   MRB_MT_ENTRY(mrb_str_to_s,            MRB_SYM(to_str),          MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_str_intern,          MRB_SYM(to_sym),          MRB_ARGS_NONE()),                   /* 15.2.10.5.41 */
-  MRB_MT_ENTRY(mrb_str_upcase,          MRB_SYM(upcase),          MRB_ARGS_NONE()),                   /* 15.2.10.5.42 */
-  MRB_MT_ENTRY(mrb_str_upcase_bang,     MRB_SYM_B(upcase),        MRB_ARGS_NONE()),                   /* 15.2.10.5.43 */
+  MRB_MT_ENTRY(mrb_str_upcase,          MRB_SYM(upcase),          MRB_ARGS_OPT(1)),                   /* 15.2.10.5.42 */
+  MRB_MT_ENTRY(mrb_str_upcase_bang,     MRB_SYM_B(upcase),        MRB_ARGS_OPT(1)),                   /* 15.2.10.5.43 */
   MRB_MT_ENTRY(mrb_str_inspect,         MRB_SYM(inspect),         MRB_ARGS_NONE()),                   /* 15.2.10.5.46(x) */
   MRB_MT_ENTRY(mrb_str_bytes,           MRB_SYM(bytes),           MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_str_getbyte,         MRB_SYM(getbyte),         MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(mrb_str_setbyte,         MRB_SYM(setbyte),         MRB_ARGS_REQ(2)),
   MRB_MT_ENTRY(mrb_str_byteindex_m,     MRB_SYM(byteindex),       MRB_ARGS_ARG(1,1)),
+  MRB_MT_ENTRY(mrb_str_byteindex_unchecked_m, MRB_SYM(__byteindex_unchecked), MRB_ARGS_ARG(1,1)), /* internal */
   MRB_MT_ENTRY(mrb_str_byterindex_m,    MRB_SYM(byterindex),      MRB_ARGS_ARG(1,1)),
   MRB_MT_ENTRY(mrb_str_byteslice,       MRB_SYM(byteslice),       MRB_ARGS_ARG(1,1)),
   MRB_MT_ENTRY(mrb_str_bytesplice,      MRB_SYM(bytesplice),      MRB_ARGS_ANY()),

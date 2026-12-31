@@ -3822,6 +3822,33 @@ assert("Regexp - a control escape names the same character however it is written
   end
 end
 
+assert("Regexp - the X of a control escape opens nothing") do
+  # The comment pass and the named-group scan stepped over `\c` alone and read
+  # the X as pattern text, where the parser has it as part of the escape.
+  x = Regexp::EXTENDED
+
+  # a `#` there is no comment
+  assert_equal "\x03a", "\x03a"[Regexp.new("\\c#a # comment", x)]
+  assert_equal "\x03a", "\x03a"[Regexp.new("\\C-#a # comment", x)]
+  assert_equal "\x03a", "\x03a"[Regexp.new("(?x)\\c#a")]
+  assert_equal "\x03", "\x03"[Regexp.new("[\\c#]", x)]
+
+  # a `[` opens no class for a comment to be kept in, and a `]` closes none
+  assert_equal "\eb", "\eb"[Regexp.new("\\c[ # comment\nb", x)]
+  assert_equal "\x1d#", "\x1d#"[Regexp.new("[\\c]#]+", x)]
+
+  # a `(` opens no group: neither a scope for `x` nor a named group, which
+  # would make the plain group before it non-capturing
+  assert_equal "\x08a # b", "\x08a # b"[Regexp.new("(?x: \\c( a ) # b")]
+  m = Regexp.new("(b)\\c(?<n>").match("b\x08<n>")
+  assert_equal ["b\x08<n>", "b"], m.to_a
+  assert_equal [], m.names
+
+  # a backslash there is an escape of its own, read whole
+  assert_equal "\x0a#", "\x0a#"[Regexp.new("\\c\\n\\# # comment", x)]
+  assert_equal "\x03a", "\x03a"[Regexp.new("\\c\\x43a # comment", x)]
+end
+
 assert("Regexp - a set cannot be an end of a range in a class") do
   # A shorthand and a POSIX bracket each name a set rather than a character,
   # so neither can open or close a range. Read as characters the class held
@@ -3870,6 +3897,32 @@ assert("Regexp - \\G anchors where the search started") do
   assert_equal 1, /\Gfoo/.match("xfoo", 1).begin(0)
   assert_equal 1, "xfoo".index(/\Gfoo/, 1)
   assert_equal 1, "ab" =~ /(?<=\Ga)b/
+end
+
+assert("Regexp - a pattern every path of which begins with \\G tries one position") do
+  s = "ab cd  ef"
+  assert_equal " ", s.match(/\G\s/, 2)[0]
+  assert_nil s.match(/\G\s/, 3)
+  assert_equal "  ", s.match(/\G\s+/, 5)[0]
+  assert_true s.match?(/\G\s/, 2)
+  assert_false s.match?(/\G\s/, 3)
+  assert_equal "cd", s.match(/\Gcd|\Gab/, 3)[0]
+  assert_equal "c", s.match(/(?=c)\Gc/, 3)[0]
+  assert_equal "a", s.match(/\A\G\w/, 0)[0]
+  assert_nil s.match(/\A\G\w/, 3)
+  assert_nil s.match(/^\G\w/, 3)
+  assert_equal 5, s.match(/\G\s/, -4).begin(0)
+  # an alternative without \G still searches on
+  assert_equal "ef", s.match(/\Gcd|ef/, 0)[0]
+  assert_equal "ef", s.match(/(?:\Gx|ef)/, 0)[0]
+  assert_equal 2, s.match(/(?<=b)\G\s/, 2).begin(0)
+  assert_equal 3, s.index(/\Gcd/, 3)
+  assert_nil s.index(/\Gcd/, 2)
+  assert_equal 3, s.rindex(/\Gcd/, 3)
+  assert_nil s.rindex(/\Gcd/, 5)
+  assert_equal ["a", "b", "a", "b"], "abab".scan(/\G(?:a|b)/)
+  assert_equal [], "xaa".scan(/\Ga/)
+  assert_equal "xxxb", "aaab".gsub(/\Ga/, "x")
 end
 
 assert("Regexp - \\G anchors where a backward search starts") do
@@ -3951,4 +4004,12 @@ assert("Regexp - \\K keeps what came before it out of the match") do
   assert_equal 1, "aaa".rindex(/a\Ka/, 0)
   assert_equal 4, "abcabc".rindex(/a\Kbc/, 3)
   assert_equal 3, "abab".byterindex(/a\Kb/)
+end
+
+assert('Regexp.new with an unknown option') do
+  ['z', 'imxz', 'I', ' ', "i\0"].each do |option|
+    assert_raise_with_message(ArgumentError, "unknown regexp option: #{option}") { Regexp.new('a', option) }
+  end
+  assert_equal '/a/mix', Regexp.new('a', 'xmi').inspect
+  assert_equal 0, Regexp.new('a', '').options
 end

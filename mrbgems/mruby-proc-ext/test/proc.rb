@@ -41,11 +41,19 @@ end
 assert('Proc#===') do
   proc = Proc.new {|a| a * 2}
   assert_equal 20, (proc === 10)
+
+  proc = Proc.new {|a, k: 1, &b| [a, k, b && b.call]}
+  assert_equal [10, 2, 3], proc.===(10, k: 2) { 3 }
+  assert_equal 4, lambda {|k:| k}.===(k: 4)
 end
 
 assert('Proc#yield') do
   proc = Proc.new {|a| a * 2}
   assert_equal 20, proc.yield(10)
+
+  proc = Proc.new {|a, k: 1, &b| [a, k, b && b.call]}
+  assert_equal [10, 2, 3], proc.yield(10, k: 2) { 3 }
+  assert_equal 4, lambda {|k:| k}.yield(k: 4)
 end
 
 assert('Proc#curry') do
@@ -71,6 +79,22 @@ assert('Proc#curry') do
   assert_kind_of Proc, l.curry(2)              # within range
   assert_kind_of Proc, l.curry(1)              # at min
   assert_kind_of Proc, lambda {|a, *b|}.curry(99) # rest -> unbounded
+
+  # all keywords together count as one more argument
+  assert_kind_of Proc, lambda {|k: 1|}.curry(1)
+  assert_raise(ArgumentError) { lambda {|k: 1, l: 2|}.curry(2) }
+  assert_kind_of Proc, lambda {|a, **k|}.curry(2)
+  assert_raise(ArgumentError) { lambda {|a, **k|}.curry(3) }
+
+  # nil is as good as no arity, and a negative one is not that of the lambda
+  assert_equal 7, lambda {|a| a }.curry(nil)[7]
+  assert_raise(ArgumentError) { lambda {|a| a }.curry(-2) }
+  assert_raise(ArgumentError) { lambda {|*a| a }.curry(-2) }
+
+  # the block of the call that completes the arguments is passed on
+  l = lambda {|a, b, &c| c.call(a, b) }
+  assert_equal 12, l.curry[3][4] {|x, y| x * y }
+  assert_equal 12, l.curry[3] {|x, y| 0 }[4] {|x, y| x * y }
 end
 
 assert('Proc#parameters') do
@@ -95,6 +119,17 @@ assert('Proc#parameters') do
   assert_equal([[:req, :a], [:key, :k], [:noblock]], ->(a, k: 1, &nil){}.parameters)
   assert_equal([[:req, :x], [:nokey]], ->(x, **nil){}.parameters)
   assert_equal([[:nokey], [:noblock]], ->(**nil, &nil){}.parameters)
+end
+
+assert('Proc#parameters with required keywords') do
+  assert_equal([[:keyreq, :k]], ->(k:){}.parameters)
+  assert_equal([[:keyreq, :k]], proc{|k:|}.parameters)
+  # the required ones first, each group in the order it was written
+  assert_equal([[:req, :a], [:keyreq, :x], [:keyreq, :z], [:key, :w], [:key, :y], [:keyrest, :o], [:block, :b]],
+               ->(a, w: 1, x:, y: a ? 2 : 3, z:, **o, &b){}.parameters)
+  # the defaults of the positional parameters come before the keywords
+  assert_equal([[:opt, :a], [:opt, :b], [:keyreq, :k], [:key, :l]],
+               ->(a = 1, b = [a].map {|v| v }, l: {a: 1}, k:){}.parameters)
 end
 
 assert('&nil gets no name from the code around it') do
@@ -190,4 +225,11 @@ assert('mrb_ci_given_argc() keeps the count OP_ENTER rewrites') do
   assert_equal 1, t.yield_args(1) { |*r| t.given_argc }
   assert_equal 1, ->(a) { t.given_argc }.call(1)
   assert_equal 2, ->(a, b = 0) { t.given_argc }.call(1, 2)
+end
+
+assert('case/in - a lambda literal') do
+  # The literal parsed, and then failed to match whatever it was given.
+  assert_equal :one, (case 1; in ->(x) { x == 1 } then :one; else :other; end)
+  assert_equal :other, (case 2; in ->(x) { x == 1 } then :one; else :other; end)
+  assert_equal [1, 2], (case [1, 2]; in [->(x) { x == 1 } => a, b] then [a, b]; else :other; end)
 end

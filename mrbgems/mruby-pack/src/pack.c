@@ -91,6 +91,7 @@ enum pack_type {
 #define PACK_FLAG_LSB           0x00000080      /* LSB / low nibble first */
 #define PACK_FLAG_COUNT2        0x00000100      /* "count" is special... */
 #define PACK_FLAG_LITTLEENDIAN  0x00000200      /* little endian actually */
+#define PACK_FLAG_STAR          0x00000400      /* count was "*" */
 
 #define PACK_BASE64_IGNORE      0xff
 #define PACK_BASE64_PADDING     0xfe
@@ -141,13 +142,9 @@ static const int le_idx32[4] = {0, 1, 2, 3};    /* little-endian 32-bit: LSB...M
 static const int be_idx64[8] = {7, 6, 5, 4, 3, 2, 1, 0};  /* big-endian 64-bit: MSB...LSB */
 static const int le_idx64[8] = {0, 1, 2, 3, 4, 5, 6, 7};  /* little-endian 64-bit: LSB...MSB */
 /* lookup tables for binary string optimization */
-/* Convert character to bit value (0 or 1) */
+/* Each source byte contributes its low bit, as in CRuby. */
 static inline uint8_t char_to_bit(unsigned char c) {
-  switch (c) {
-    case '0': return 0;
-    case '1': return 1;
-    default: return 0;
-  }
+  return c & 1;
 }
 
 static const char bit_to_char[2] = {'0', '1'};
@@ -209,23 +206,6 @@ unpack_8_bits_lsb(uint8_t byte, char *dst)
   dst[7] = bit_to_char[(byte >> 7) & 1];
 }
 
-/* character classification for string format optimization */
-#define CHAR_NULL    0x01
-#define CHAR_SPACE   0x02
-
-/* Character classification function */
-static inline uint8_t char_class(unsigned char c) {
-  switch (c) {
-    case '\0': return CHAR_NULL;
-    case ' ':
-    case '\t':
-    case '\n':
-    case '\v':
-    case '\f':
-    case '\r': return CHAR_SPACE;
-    default: return 0;
-  }
-}
 /* Quoted-printable optimization lookup table */
 /* 0=literal, 1=encode, 2=special (newline) */
 static const uint8_t qprint_encode_type[256] = {
@@ -288,8 +268,8 @@ static inline format_info_t pack_format_info(unsigned char c) {
   switch (c) {
     case 'A': return (format_info_t){PACK_DIR_STR, PACK_TYPE_STRING, 0, PACK_FLAG_WIDTH | PACK_FLAG_COUNT2};
     case 'a': return (format_info_t){PACK_DIR_STR, PACK_TYPE_STRING, 0, PACK_FLAG_WIDTH | PACK_FLAG_COUNT2 | PACK_FLAG_a};
-    case 'B': return (format_info_t){PACK_DIR_BSTR, PACK_TYPE_STRING, 0, PACK_FLAG_COUNT2};
-    case 'b': return (format_info_t){PACK_DIR_BSTR, PACK_TYPE_STRING, 0, PACK_FLAG_COUNT2 | PACK_FLAG_LSB};
+    case 'B': return (format_info_t){PACK_DIR_BSTR, PACK_TYPE_STRING, 0, PACK_FLAG_WIDTH | PACK_FLAG_COUNT2};
+    case 'b': return (format_info_t){PACK_DIR_BSTR, PACK_TYPE_STRING, 0, PACK_FLAG_WIDTH | PACK_FLAG_COUNT2 | PACK_FLAG_LSB};
     case 'C': return (format_info_t){PACK_DIR_CHAR, PACK_TYPE_INTEGER, 1, 0};
     case 'c': return (format_info_t){PACK_DIR_CHAR, PACK_TYPE_INTEGER, 1, PACK_FLAG_SIGNED};
     case 'D': return (format_info_t){PACK_DIR_DOUBLE, PACK_TYPE_FLOAT, 8, PACK_FLAG_SIGNED};
@@ -300,8 +280,8 @@ static inline format_info_t pack_format_info(unsigned char c) {
     case 'f': return (format_info_t){PACK_DIR_FLOAT, PACK_TYPE_FLOAT, 4, PACK_FLAG_SIGNED};
     case 'G': return (format_info_t){PACK_DIR_DOUBLE, PACK_TYPE_FLOAT, 8, PACK_FLAG_SIGNED | PACK_FLAG_GT};
     case 'g': return (format_info_t){PACK_DIR_FLOAT, PACK_TYPE_FLOAT, 4, PACK_FLAG_SIGNED | PACK_FLAG_GT};
-    case 'H': return (format_info_t){PACK_DIR_HEX, PACK_TYPE_STRING, 0, PACK_FLAG_COUNT2};
-    case 'h': return (format_info_t){PACK_DIR_HEX, PACK_TYPE_STRING, 0, PACK_FLAG_COUNT2 | PACK_FLAG_LSB};
+    case 'H': return (format_info_t){PACK_DIR_HEX, PACK_TYPE_STRING, 0, PACK_FLAG_WIDTH | PACK_FLAG_COUNT2};
+    case 'h': return (format_info_t){PACK_DIR_HEX, PACK_TYPE_STRING, 0, PACK_FLAG_WIDTH | PACK_FLAG_COUNT2 | PACK_FLAG_LSB};
     /* I, i, J, j are handled specially based on sizeof() */
     case 'L': return (format_info_t){PACK_DIR_LONG, PACK_TYPE_INTEGER, 4, 0};
     case 'l': return (format_info_t){PACK_DIR_LONG, PACK_TYPE_INTEGER, 4, PACK_FLAG_SIGNED};
@@ -327,8 +307,6 @@ static inline format_info_t pack_format_info(unsigned char c) {
 }
 
 
-#define IS_PADDING_CHAR_A(c) (char_class((unsigned char)(c)) & (CHAR_NULL | CHAR_SPACE))
-#define IS_PADDING_CHAR_Z(c) (char_class((unsigned char)(c)) & CHAR_NULL)
 
 static int
 hex2int(unsigned char ch)
@@ -659,7 +637,9 @@ pack_BER(mrb_state *mrb, mrb_value o, mrb_value str, mrb_int sidx, unsigned int 
   /* original algorithm for larger values */
   int i;
   for (i = 1; i < (int)sizeof(mrb_int) + 1; i++) {
-    mrb_int mask = ~((1L << (7 * i)) - 1);
+    /* the shift has to happen in mrb_int: `long` is 32 bits on LLP64, where
+       `7 * i` reaches 56 and passes the width of the type being shifted */
+    mrb_int mask = ~(((mrb_int)1 << (7 * i)) - 1);
     if ((n & mask) == 0) break;
   }
 
@@ -675,7 +655,7 @@ pack_BER(mrb_state *mrb, mrb_value o, mrb_value str, mrb_int sidx, unsigned int 
   return i;
 }
 
-static int
+static mrb_int
 unpack_BER(mrb_state *mrb, const unsigned char *src, mrb_int srclen, mrb_value ary, unsigned int flags)
 {
   mrb_int n = 0;
@@ -684,23 +664,22 @@ unpack_BER(mrb_state *mrb, const unsigned char *src, mrb_int srclen, mrb_value a
 
   if (srclen == 0) return 0;
 
-  /* calculate maximum safe bytes before potential overflow */
-  const int max_safe_bytes = (sizeof(mrb_int) * 8 - 1) / 7;  /* conservative estimate */
-
-  int i;
-  for (i = 1; p < e; p++, i++) {
-    /* check overflow before we might exceed safe limits */
-    if (i > max_safe_bytes || n > (MRB_INT_MAX >> 7)) {
+  while (p < e) {
+    /* n << 7 | 0x7f still fits while n <= MRB_INT_MAX >> 7 */
+    if (n > (MRB_INT_MAX >> 7)) {
       mrb_raise(mrb, E_RANGE_ERROR, "BER unpacking 'w' overflow");
     }
 
     n <<= 7;
     n |= *p & 0x7f;
-    if ((*p & 0x80) == 0) break;
+    if ((*p++ & 0x80) == 0) {
+      mrb_ary_push(mrb, ary, mrb_int_value(mrb, n));
+      return p - src;
+    }
   }
 
-  mrb_ary_push(mrb, ary, mrb_int_value(mrb, n));
-  return i;
+  /* the string ends before the number does: there is no value */
+  return srclen;
 }
 
 #ifndef MRB_NO_FLOAT
@@ -1003,8 +982,7 @@ unpack_str(mrb_state *mrb, const void *src, mrb_int slen, mrb_value ary, int cou
     }
   }
   else if (!(flags & PACK_FLAG_a)) {  /* "A" format - trim spaces and nulls */
-    /* optimized reverse trimming using lookup table */
-    while (copylen > 0 && IS_PADDING_CHAR_A(sptr[copylen - 1])) {
+    while (copylen > 0 && (sptr[copylen - 1] == ' ' || sptr[copylen - 1] == '\0')) {
       copylen--;
     }
   }
@@ -1017,6 +995,15 @@ unpack_str(mrb_state *mrb, const void *src, mrb_int slen, mrb_value ary, int cou
   return slen;
 }
 
+
+/* The four bits a character stands for in "H" and "h". A character that is
+   not a hexadecimal digit has a value too, as in CRuby. */
+static unsigned int
+char_to_nibble(unsigned char c)
+{
+  if (ISALPHA(c)) return (c + 9) & 15;
+  return c & 15;
+}
 
 static mrb_int
 pack_hex(mrb_state *mrb, mrb_value src, mrb_value dst, mrb_int didx, int count, unsigned int flags)
@@ -1049,23 +1036,18 @@ pack_hex(mrb_state *mrb, mrb_value src, mrb_value dst, mrb_int didx, int count, 
   char *dptr = RSTRING_PTR(dst) + didx;
   char *dptr0 = dptr;
 
-  /* process pairs of hex characters */
-  while (slen >= 2) {
-    int a = hex2int((unsigned char)*sptr++);
-    if (a < 0) break;
-    int b = hex2int((unsigned char)*sptr++);
-    if (b < 0) break;
-
-    *dptr++ = (a << ashift) + (b << bshift);
-    slen -= 2;
+  /* one digit at a time: gcc -O3 vectorizes a loop over pairs into 1.5 KB */
+  for (mrb_int i=0; i<slen; i++) {
+    unsigned int n = char_to_nibble((unsigned char)*sptr++);
+    if (i & 1) *dptr++ |= n << bshift;
+    else *dptr = n << ashift;
   }
+  if (slen & 1) dptr++;
 
-  /* handle odd remaining character */
-  if (slen > 0) {
-    int a = hex2int((unsigned char)*sptr);
-    if (a >= 0) {
-      *dptr++ = (a << ashift);
-    }
+  /* a count is the number of digits to write, whatever the string has */
+  if (count != -1) {
+    memset(dptr, 0, output_bytes - (dptr - dptr0));
+    dptr = dptr0 + output_bytes;
   }
 
   return dptr - dptr0;
@@ -1124,12 +1106,19 @@ pack_bstr(mrb_state *mrb, mrb_value src, mrb_value dst, mrb_int didx, int count,
   const char *sptr = RSTRING_PTR(src);
   mrb_int slen = RSTRING_LEN(src);
 
-  if (count != -1 && slen > count) {
-    slen = count;
+  mrb_int padding_bytes = 0;
+  if (count != -1) {
+    if (slen > count) {
+      slen = count;
+    }
+    else {
+      mrb_int missing = count - slen;
+      padding_bytes = missing / 2 + (missing & 1);
+    }
   }
 
-  /* calculate exact output size: (slen + 7) / 8 */
-  mrb_int output_bytes = (slen + 7) / 8;
+  /* CRuby pads a short source by one byte per two missing characters. */
+  mrb_int output_bytes = (slen + 7) / 8 + padding_bytes;
   dst = str_len_ensure(mrb, dst, didx + output_bytes);
   char *dptr = RSTRING_PTR(dst) + didx;
   char *dptr0 = dptr;
@@ -1155,6 +1144,8 @@ pack_bstr(mrb_state *mrb, mrb_value src, mrb_value dst, mrb_int didx, int count,
     *dptr++ = (char)pack_func(temp_chars);
   }
 
+  memset(dptr, 0, padding_bytes);
+  dptr += padding_bytes;
   return dptr - dptr0;
 }
 
@@ -1309,12 +1300,13 @@ pack_base64(mrb_state *mrb, mrb_value src, mrb_value dst, mrb_int didx, int coun
 }
 
 static mrb_int
-unpack_base64(mrb_state *mrb, const void *src, mrb_int slen, mrb_value ary)
+unpack_base64(mrb_state *mrb, const void *src, mrb_int slen, mrb_value ary, mrb_bool strict)
 {
   CHECK_UNPACK_LEN(mrb, slen, ary);
 
-  const char *sptr0 = (const char*)src;
-  const char *sptr = sptr0;
+  const unsigned char *sptr0 = (const unsigned char*)src;
+  const unsigned char *sptr = sptr0;
+  const unsigned char *send = sptr0 + slen;
 
   /* estimate buffer size - may be shorter due to padding/whitespace */
   mrb_int dlen = (slen / 4 + 1) * 3;
@@ -1322,60 +1314,48 @@ unpack_base64(mrb_state *mrb, const void *src, mrb_int slen, mrb_value ary)
   char *dptr0 = RSTRING_PTR(dst);
   char *dptr = dptr0;
 
-  int padding = 0;
-  int i = 0;
+  /* the characters of the group being read, and how many there are */
   unsigned char ch[4];
-  while (slen > 0) {
-    /* collect 4 valid base64 characters */
-    padding = 0;
-    for (i = 0; i < 4; i++) {
-      unsigned char c;
-      do {
-        if (slen-- == 0)
-          goto partial;
-        c = *sptr++;
-        if (c >= sizeof(base64_dec_tab))
-          continue;
-        ch[i] = base64_dec_tab[c];
-        if (ch[i] == PACK_BASE64_PADDING) {
-          ch[i] = 0;
-          padding++;
-        }
-      } while (c >= sizeof(base64_dec_tab) || ch[i] == PACK_BASE64_IGNORE);
-    }
+  int i = 0;
 
-    /* decode 4 characters to 3 bytes */
-    unsigned long l = (ch[0] << 18) + (ch[1] << 12) + (ch[2] << 6) + ch[3];
+  if (strict && slen % 4 != 0) goto invalid;
+  while (sptr < send) {
+    unsigned char c = *sptr < sizeof(base64_dec_tab) ? base64_dec_tab[*sptr] : PACK_BASE64_IGNORE;
 
-    if (padding == 0) {
-      *dptr++ = (l >> 16) & 0xff;
-      *dptr++ = (l >> 8) & 0xff;
-      *dptr++ = l & 0xff;
-    }
-    else if (padding == 1) {
-      *dptr++ = (l >> 16) & 0xff;
-      *dptr++ = (l >> 8) & 0xff;
+    if (c == PACK_BASE64_PADDING && i >= 2) {
+      /* the padding is left for the next directive, which skips it */
+      if (strict && (send - sptr != 4 - i || send[-1] != '=')) goto invalid;
       break;
     }
-    else {
-      *dptr++ = (l >> 16) & 0xff;
-      break;
+    if (c == PACK_BASE64_PADDING || c == PACK_BASE64_IGNORE) {
+      if (strict) goto invalid;
+      sptr++;
+      continue;
+    }
+    sptr++;
+    ch[i++] = c;
+    if (i == 4) {
+      *dptr++ = (char)(ch[0] << 2 | ch[1] >> 4);
+      *dptr++ = (char)(ch[1] << 4 | ch[2] >> 2);
+      *dptr++ = (char)(ch[2] << 6 | ch[3]);
+      i = 0;
     }
   }
 
-  goto done;
-
-partial:
-  /* input ended inside a group: keep the bytes its leading characters hold */
-  if (i - padding >= 2) {
-    unsigned long l = (ch[0] << 18) + (ch[1] << 12) + (i - padding > 2 ? ch[2] << 6 : 0);
-    *dptr++ = (l >> 16) & 0xff;
-    if (i - padding > 2) *dptr++ = (l >> 8) & 0xff;
+  /* the last group is short: keep the bytes its characters hold */
+  if (i >= 2) {
+    /* no bit may be set past the last byte */
+    if (strict && (i == 2 ? ch[1] & 0xf : ch[2] & 0x3)) goto invalid;
+    *dptr++ = (char)(ch[0] << 2 | ch[1] >> 4);
+    if (i == 3) *dptr++ = (char)(ch[1] << 4 | ch[2] >> 2);
   }
-done:
   dst = mrb_str_resize(mrb, dst, (mrb_int)(dptr - dptr0));
   mrb_ary_push(mrb, ary, dst);
-  return sptr - sptr0;
+  return (mrb_int)(sptr - sptr0);
+
+invalid:
+  mrb_raise(mrb, E_ARGUMENT_ERROR, "invalid base64");
+  return 0;                     /* not reached */
 }
 
 static mrb_int
@@ -1474,6 +1454,7 @@ unpack_qenc(mrb_state *mrb, const void *src, mrb_int slen, mrb_value ary)
   const char *s = (const char*)src;
   const char *send = s + slen;
   char *ptr = RSTRING_PTR(buf);
+  const char *ss;  /* the '=' being decoded */
   int c1, c2;
 
   while (s < send) {
@@ -1485,7 +1466,8 @@ unpack_qenc(mrb_state *mrb, const void *src, mrb_int slen, mrb_value ary)
     }
 
     /* Handle =XX encoded sequences */
-    if (++s == send) break;
+    ss = s;
+    if (++s == send) goto rest;
 
     /* Handle soft line breaks: =\r\n or =\n */
     if (s + 1 < send && *s == '\r' && *(s + 1) == '\n') {
@@ -1498,12 +1480,21 @@ unpack_qenc(mrb_state *mrb, const void *src, mrb_int slen, mrb_value ary)
     }
 
     /* Decode =XX hex sequence */
-    if ((c1 = hex2int(*s)) == -1) break;
-    if (++s == send) break;
-    if ((c2 = hex2int(*s)) == -1) break;
+    if ((c1 = hex2int(*s)) == -1) goto rest;
+    if (++s == send) goto rest;
+    if ((c2 = hex2int(*s)) == -1) goto rest;
     *ptr++ = (char)(c1 << 4 | c2);
     s++;
   }
+  goto done;
+
+ rest:
+  /* As CRuby: decoding stops at an '=' that starts no escape, and the
+     input from that '=' on is kept as it is rather than dropped */
+  memcpy(ptr, ss, send - ss);
+  ptr += send - ss;
+
+ done:
 
   buf = mrb_str_resize(mrb, buf, (mrb_int)(ptr - RSTRING_PTR(buf)));
   mrb_ary_push(mrb, ary, buf);
@@ -1515,7 +1506,6 @@ pack_uu(mrb_state *mrb, mrb_value src, mrb_value dst, mrb_int didx, int count)
 {
   char *s = RSTRING_PTR(src);
   mrb_int slen = RSTRING_LEN(src);
-  mrb_int lines_written = 0;
   mrb_int dlen = 0;
 
   /* The leading length character holds `count` in six bits, so a line can
@@ -1538,8 +1528,8 @@ pack_uu(mrb_state *mrb, mrb_value src, mrb_value dst, mrb_int didx, int count)
     temp_slen -= line_len;
   }
 
-  /* Total buffer = encoded data + (length char + newline) per line + terminating line */
-  mrb_int buffer_size = total_encoded + num_lines * 2 + 2;
+  /* Total buffer = encoded data + (length char + newline) per line */
+  mrb_int buffer_size = total_encoded + num_lines * 2;
   str_len_ensure(mrb, dst, didx + buffer_size);
   char *dptr = RSTRING_PTR(dst) + didx;
 
@@ -1579,14 +1569,6 @@ pack_uu(mrb_state *mrb, mrb_value src, mrb_value dst, mrb_int didx, int count)
 
     s += line_len;
     slen -= line_len;
-    lines_written++;
-  }
-
-  /* Add terminating line if data was processed */
-  if (lines_written > 0) {
-    *dptr++ = uu_encode_table[0]; /* length 0 */
-    *dptr++ = '\n';
-    dlen += 2;
   }
 
   return dlen;
@@ -1699,7 +1681,7 @@ has_tmpl(const struct tmpl *tmpl)
 static enum pack_dir
 read_tmpl(mrb_state *mrb, struct tmpl *tmpl, enum pack_type *typep, mrb_int *sizep, mrb_int *countp, unsigned int *flagsp)
 {
-  mrb_int t, tlen;
+  mrb_int t, directive, tlen;
   int ch, size = 0;
   enum pack_dir dir;
   enum pack_type type;
@@ -1712,7 +1694,7 @@ read_tmpl(mrb_state *mrb, struct tmpl *tmpl, enum pack_type *typep, mrb_int *siz
 
  restart:
   if (tmpl->idx >= tlen) return PACK_DIR_NONE;
-  t = tptr[tmpl->idx++];
+  directive = t = tptr[tmpl->idx++];
  alias:
 
   /* Handle whitespace - skip and restart */
@@ -1799,6 +1781,7 @@ read_tmpl(mrb_state *mrb, struct tmpl *tmpl, enum pack_type *typep, mrb_int *siz
       continue;
     }
     else if (ch == '*')  {
+      flags |= PACK_FLAG_STAR;
       if (type == PACK_TYPE_NONE)
         count = 0;
       else
@@ -1824,6 +1807,16 @@ read_tmpl(mrb_state *mrb, struct tmpl *tmpl, enum pack_type *typep, mrb_int *siz
     tmpl->idx++;
   }
 
+  if ((flags & PACK_FLAG_s) && (directive == 'l' || directive == 'L')) {
+    switch (sizeof(long)) {
+      case 2: dir = PACK_DIR_SHORT; size = 2; break;
+      case 4: dir = PACK_DIR_LONG; size = 4; break;
+      case 8: dir = PACK_DIR_QUAD; size = 8; break;
+      default:
+        mrb_raisef(mrb, E_RUNTIME_ERROR, "mruby-pack does not support sizeof(long) == %d", (int)sizeof(long));
+    }
+  }
+
   if ((flags & PACK_FLAG_LT) || (!(flags & PACK_FLAG_GT) && littleendian)) {
     flags |= PACK_FLAG_LITTLEENDIAN;
   }
@@ -1833,6 +1826,21 @@ read_tmpl(mrb_state *mrb, struct tmpl *tmpl, enum pack_type *typep, mrb_int *siz
   *countp = count;
   *flagsp = flags;
   return dir;
+}
+
+/* The string a string directive takes from an element that is not one. As in
+   CRuby, `M` writes any object as its to_s; `nil` is an empty string to the
+   directives that fill a field (a A Z B b H h), but not to m and u. */
+static mrb_value
+pack_to_str(mrb_state *mrb, mrb_value o, enum pack_dir dir)
+{
+  if (dir == PACK_DIR_QENC) return mrb_obj_as_string(mrb, o);
+  if (mrb_nil_p(o) &&
+      (dir == PACK_DIR_STR || dir == PACK_DIR_HEX || dir == PACK_DIR_BSTR)) {
+    return mrb_str_new(mrb, NULL, 0);
+  }
+  mrb_raisef(mrb, E_TYPE_ERROR, "can't convert %T into String", o);
+  return mrb_nil_value();       /* not reached */
 }
 
 /*
@@ -1948,7 +1956,7 @@ mrb_pack_pack(mrb_state *mrb, mrb_value ary)
 #endif
       else if (type == PACK_TYPE_STRING) {
         if (!mrb_string_p(o)) {
-          mrb_raisef(mrb, E_TYPE_ERROR, "can't convert %T into String", o);
+          o = pack_to_str(mrb, o, dir);
         }
       }
 
@@ -2021,6 +2029,9 @@ mrb_pack_pack(mrb_state *mrb, mrb_value ary)
         count--;
       }
     }
+    if (count > 0 && !(flags & PACK_FLAG_WIDTH)) {
+      mrb_raise(mrb, E_ARGUMENT_ERROR, "too few arguments");
+    }
     if (ridx < 0) {
     overflow:
       mrb_raise(mrb, E_RANGE_ERROR, "negative (or overflowed) template size");
@@ -2053,6 +2064,10 @@ pack_unpack(mrb_state *mrb, mrb_value str, mrb_bool single)
     enum pack_dir dir = read_tmpl(mrb, &tmpl, &type, &size, &count, &flags);
 
     if (dir == PACK_DIR_NONE) break;
+    if ((flags & PACK_FLAG_STAR) &&
+        (dir == PACK_DIR_NUL || dir == PACK_DIR_BACK || dir == PACK_DIR_ABS)) {
+      count = srclen - srcidx;
+    }
     if (dir == PACK_DIR_NUL) {
       check_x(mrb, srclen-srcidx, count, 'x');
       srcidx += count;
@@ -2092,7 +2107,7 @@ pack_unpack(mrb_state *mrb, mrb_value str, mrb_bool single)
 
     /* String formats without flags - (mrb, sptr, len, result) */
     case PACK_DIR_BASE64:
-      srcidx += unpack_base64(mrb, sptr, srclen - srcidx, result);
+      srcidx += unpack_base64(mrb, sptr, srclen - srcidx, result, count == 0);
       unpacked_binary(mrb, result);
       if (single) goto single_return;
       continue;

@@ -175,6 +175,7 @@ make_data_define_accessors(mrb_state *mrb, mrb_value members, struct RClass *c)
       mrb_method_t m;
       mrb_value at = mrb_fixnum_value(i);
       struct RProc *aref = mrb_proc_new_cfunc_with_env(mrb, mrb_data_ref, 1, &at);
+      mrb_proc_set_cfunc_aspec(aref, MRB_ARGS_NONE());
       MRB_METHOD_FROM_PROC(m, aref);
       mrb_define_method_raw(mrb, c, id, m);
       mrb_gc_arena_restore(mrb, ai);
@@ -289,6 +290,7 @@ make_data_class(mrb_state *mrb, mrb_value members, struct RClass *klass)
 
   mrb_undef_class_method(mrb, c, "define");
   mrb_define_class_method_id(mrb, c, MRB_SYM(new), mrb_data_new, MRB_ARGS_ANY());
+  mrb_define_class_method_id(mrb, c, MRB_OPSYM(aref), mrb_data_new, MRB_ARGS_ANY());
   mrb_define_class_method_id(mrb, c, MRB_SYM(members), mrb_data_s_members, MRB_ARGS_NONE());
   /* RSTRUCT(data)->basic.c->super = c->c; */
   make_data_define_accessors(mrb, members, c);
@@ -331,6 +333,9 @@ mrb_data_s_def(mrb_state *mrb, mrb_value klass)
   mrb_ary_ptr(rest)->c = NULL; /* hide from ObjectSpace.each_object */
   for (mrb_int i=0; i<argc; i++) {
     mrb_sym id = mrb_obj_to_sym(mrb, RARRAY_PTR(rest)[i]);
+    if (mrb_sym_writer_p(mrb, id)) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR, "invalid data member: %n", id);
+    }
     mrb_ary_set(mrb, rest, i, mrb_symbol_value(id));
   }
   /* check member duplication */
@@ -491,6 +496,33 @@ mrb_data_eql(mrb_state *mrb, mrb_value s)
   }
 
   return mrb_true_value();
+}
+
+/*
+ * call-seq:
+ *   data.hash   -> integer
+ *
+ * Returns the hash value for this object. Two objects that are `eql?` have the
+ * same hash value, so either one finds the other as a key in a Hash.
+ */
+static mrb_value
+mrb_data_hash(mrb_state *mrb, mrb_value s)
+{
+  struct RClass *c = mrb_obj_class(mrb, s);
+  uint32_t hash = mrb_byte_hash((const uint8_t*)&c, sizeof(c));
+
+  /* a member can lead back to this object; stop there */
+  if (MRB_RECURSIVE_UNARY_P(mrb, MRB_SYM(hash), s)) {
+    return mrb_int_value(mrb, hash);
+  }
+  int ai = mrb_gc_arena_save(mrb);
+  for (mrb_int i=0; i<RDATA_LEN(s); i++) {
+    uint32_t h = mrb_obj_hash_code(mrb, RDATA_PTR(s)[i]);
+    hash = mrb_byte_hash_step((const uint8_t*)&h, sizeof(h), hash);
+    mrb_gc_arena_restore(mrb, ai);
+  }
+
+  return mrb_int_value(mrb, hash);
 }
 
 /*
@@ -712,6 +744,7 @@ mrb_mruby_data_gem_init(mrb_state* mrb)
   mrb_define_method_id(mrb, d, MRB_SYM(initialize),      mrb_data_initialize, MRB_ARGS_ANY());
   mrb_define_private_method_id(mrb, d, MRB_SYM(initialize_copy), mrb_data_init_copy,  MRB_ARGS_ANY());
   mrb_define_method_id(mrb, d, MRB_SYM_Q(eql),           mrb_data_eql,        MRB_ARGS_REQ(1));
+  mrb_define_method_id(mrb, d, MRB_SYM(hash),            mrb_data_hash,       MRB_ARGS_NONE());
 
   mrb_define_method_id(mrb, d, MRB_SYM(with),           mrb_data_with,       MRB_ARGS_ANY());
   mrb_define_method_id(mrb, d, MRB_SYM(__to_h),          mrb_data_to_h,       MRB_ARGS_NONE());

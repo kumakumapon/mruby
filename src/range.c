@@ -56,18 +56,9 @@ r_le(mrb_state *mrb, mrb_value a, mrb_value b)
 }
 
 static mrb_bool
-r_gt(mrb_state *mrb, mrb_value a, mrb_value b)
+r_lt(mrb_state *mrb, mrb_value a, mrb_value b)
 {
-  return mrb_cmp(mrb, a, b) == 1;
-}
-
-static mrb_bool
-r_ge(mrb_state *mrb, mrb_value a, mrb_value b)
-{
-  mrb_int n = mrb_cmp(mrb, a, b);
-
-  if (n == 0 || n == 1) return TRUE;
-  return FALSE;
+  return mrb_cmp(mrb, a, b) == -1;
 }
 
 static void
@@ -212,8 +203,6 @@ range_eq(mrb_state *mrb, mrb_value range)
 /*
  *  call-seq:
  *     range === obj       =>  true or false
- *     range.member?(val)  =>  true or false
- *     range.include?(val) =>  true or false
  */
 static mrb_value
 range_include(mrb_state *mrb, mrb_value range)
@@ -225,8 +214,11 @@ range_include(mrb_state *mrb, mrb_value range)
   beg = RANGE_BEG(r);
   end = RANGE_END(r);
   if (mrb_nil_p(beg)) {
-    if (RANGE_EXCL(r) ? r_gt(mrb, end, val)    /* end >  val */
-                      : r_ge(mrb, end, val)) { /* end >= val */
+    if (mrb_nil_p(end)) {
+      return mrb_true_value();
+    }
+    if (RANGE_EXCL(r) ? r_lt(mrb, val, end)    /* val <  end */
+                      : r_le(mrb, val, end)) { /* val <= end */
       return mrb_true_value();
     }
   }
@@ -234,12 +226,60 @@ range_include(mrb_state *mrb, mrb_value range)
     if (mrb_nil_p(end)) {
       return mrb_true_value();
     }
-    if (RANGE_EXCL(r) ? r_gt(mrb, end, val)    /* end >  val */
-                      : r_ge(mrb, end, val)) { /* end >= val */
+    if (RANGE_EXCL(r) ? r_lt(mrb, val, end)    /* val <  end */
+                      : r_le(mrb, val, end)) { /* val <= end */
       return mrb_true_value();
     }
   }
   return mrb_false_value();
+}
+
+/* Whether `val` is one of the strings from `beg` to `end`, or undef when
+   there is no String#upto to step through them. */
+static mrb_value
+str_range_member(mrb_state *mrb, mrb_value beg, mrb_value end, mrb_bool excl, mrb_value val)
+{
+  val = mrb_type_convert_check(mrb, val, MRB_TT_STRING, MRB_SYM(to_str));
+  if (!mrb_string_p(val)) return mrb_false_value();
+
+  if (RSTRING_LEN(beg) == 1 && RSTRING_LEN(end) == 1) {
+    unsigned char b = RSTRING_PTR(beg)[0], e = RSTRING_PTR(end)[0];
+    if (b < 0x80 && e < 0x80) {
+      if (RSTRING_LEN(val) != 1) return mrb_false_value();
+      unsigned char v = RSTRING_PTR(val)[0];
+      return mrb_bool_value(b <= v && (excl ? v < e : v <= e));
+    }
+  }
+  if (!mrb_respond_to(mrb, beg, MRB_SYM_Q(__upto_include))) return mrb_undef_value();
+
+  mrb_value args[] = { end, mrb_bool_value(excl), val };
+  return mrb_funcall_argv(mrb, beg, MRB_SYM_Q(__upto_include), 3, args);
+}
+
+/*
+ *  call-seq:
+ *     range.member?(val)  =>  true or false
+ *     range.include?(val) =>  true or false
+ *
+ *  Returns true if *val* is an element of *range*. For a range of strings
+ *  that is one of those that `each` yields, not any that sorts between the
+ *  ends, which is what `===` and `cover?` tell.
+ *
+ *     ("a".."z").include?("bb")   #=> false
+ *     ("a".."z").cover?("bb")     #=> true
+ *     ("1".."10").include?("2")   #=> true
+ */
+static mrb_value
+range_member(mrb_state *mrb, mrb_value range)
+{
+  struct RRange *r = mrb_range_ptr(mrb, range);
+  mrb_value beg = RANGE_BEG(r), end = RANGE_END(r);
+
+  if (mrb_string_p(beg) && mrb_string_p(end)) {
+    mrb_value ret = str_range_member(mrb, beg, end, RANGE_EXCL(r), mrb_get_arg1(mrb));
+    if (!mrb_undef_p(ret)) return ret;
+  }
+  return range_include(mrb, range);
 }
 
 /* 15.2.14.4.12(x) */
@@ -279,7 +319,9 @@ range_inspect(mrb_state *mrb, mrb_value range)
   mrb_value str;
   struct RRange *r = mrb_range_ptr(mrb, range);
 
-  if (!mrb_nil_p(RANGE_BEG(r))) {
+  /* a nil end is left out, but not both of them: `..` is not a range */
+  mrb_bool both_nil = mrb_nil_p(RANGE_BEG(r)) && mrb_nil_p(RANGE_END(r));
+  if (both_nil || !mrb_nil_p(RANGE_BEG(r))) {
     str  = mrb_inspect(mrb, RANGE_BEG(r));
     str  = mrb_str_dup(mrb, str);
     mrb_str_cat(mrb, str, "...", RANGE_EXCL(r) ? 3 : 2);
@@ -287,7 +329,7 @@ range_inspect(mrb_state *mrb, mrb_value range)
   else {
     str = mrb_str_new(mrb, "...", RANGE_EXCL(r) ? 3 : 2);
   }
-  if (!mrb_nil_p(RANGE_END(r))) {
+  if (both_nil || !mrb_nil_p(RANGE_END(r))) {
     /* the end's inspect must not reach the string under construction */
     mrb_str_ptr(str)->c = NULL; /* hide from ObjectSpace.each_object */
     mrb_value str2 = mrb_inspect(mrb, RANGE_END(r));
@@ -413,9 +455,25 @@ range_num_to_a(mrb_state *mrb, mrb_value range)
   }
 #ifdef MRB_USE_BIGINT
   if (mrb_bigint_p(beg)) {
-    end = mrb_as_bint(mrb, end);
+#ifndef MRB_NO_FLOAT
+    if (mrb_float_p(end)) {
+      mrb_float f = mrb_float(end);
+      if (isinf(f)) {
+        if (f < 0) return mrb_ary_new_capa(mrb, 0);
+        mrb_raise(mrb, E_RANGE_ERROR, "integer range too long");
+      }
+      end = mrb_bint_new_float(mrb, floor(f));
+    }
+    else
+#endif
+    {
+      end = mrb_as_bint(mrb, end);
+    }
     switch (mrb_bint_cmp(mrb, end, beg)) {
-    case 0: case -1:
+    case 0:
+      if (RANGE_EXCL(r)) return mrb_ary_new_capa(mrb, 0);
+      break;
+    case -1:
       return mrb_ary_new_capa(mrb, 0);
     case -2:
       return mrb_nil_value();
@@ -588,10 +646,10 @@ static const mrb_mt_entry range_rom_entries[] = {
   MRB_MT_ENTRY(range_include,         MRB_OPSYM(eqq), MRB_ARGS_REQ(1)),  /* 15.2.14.4.2  */
   MRB_MT_ENTRY(range_excl,            MRB_SYM_Q(exclude_end), MRB_ARGS_NONE()),  /* 15.2.14.4.6  */
   MRB_MT_ENTRY(range_beg,             MRB_SYM(first),        MRB_ARGS_NONE()),  /* 15.2.14.4.7  */
-  MRB_MT_ENTRY(range_include,         MRB_SYM_Q(include), MRB_ARGS_REQ(1)),  /* 15.2.14.4.8  */
+  MRB_MT_ENTRY(range_member,          MRB_SYM_Q(include), MRB_ARGS_REQ(1)),  /* 15.2.14.4.8  */
   MRB_MT_ENTRY(range_initialize, MRB_SYM(initialize),      MRB_ARGS_ANY() | MRB_MT_PRIVATE),  /* 15.2.14.4.9  */
   MRB_MT_ENTRY(range_end,             MRB_SYM(last),         MRB_ARGS_NONE()),  /* 15.2.14.4.10 */
-  MRB_MT_ENTRY(range_include,         MRB_SYM_Q(member), MRB_ARGS_REQ(1)),  /* 15.2.14.4.11 */
+  MRB_MT_ENTRY(range_member,          MRB_SYM_Q(member), MRB_ARGS_REQ(1)),  /* 15.2.14.4.11 */
   MRB_MT_ENTRY(range_to_s,            MRB_SYM(to_s),         MRB_ARGS_NONE()),  /* 15.2.14.4.12(x) */
   MRB_MT_ENTRY(range_inspect,         MRB_SYM(inspect),      MRB_ARGS_NONE()),  /* 15.2.14.4.13(x) */
   MRB_MT_ENTRY(range_eql,             MRB_SYM_Q(eql), MRB_ARGS_REQ(1)),  /* 15.2.14.4.14(x) */

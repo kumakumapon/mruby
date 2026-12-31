@@ -35,6 +35,58 @@ assert('Range#===', '15.2.14.4.2') do
   assert_false b === 0
   assert_false c === 20
   assert_true c === 0
+
+  # open at both ends, a range has every value
+  [1, 'a', nil, Object.new].each do |v|
+    assert_true (nil..nil) === v
+    assert_true (nil...nil) === v
+  end
+end
+
+assert('Range#=== asks the value about the end') do
+  # begin <= value, then value <= end, so the end need not know the value
+  value = Class.new do
+    include Comparable
+    attr_reader :n
+    def initialize(n) = @n = n
+    def <=>(other) = other.is_a?(self.class) ? n <=> other.n : -1
+  end
+  last = Object.new
+  def last.<=>(other) = nil
+
+  assert_true (value.new(1)..last) === value.new(2)
+  assert_true (value.new(1)...last) === value.new(2)
+  assert_false (value.new(1)..last) === value.new(0)
+  assert_true (value.new(1)..value.new(3)) === value.new(3)
+  assert_false (value.new(1)...value.new(3)) === value.new(3)
+  assert_false (value.new(1)..value.new(3)) === value.new(4)
+  assert_true (nil..value.new(3)) === value.new(3)
+  assert_false (nil...value.new(3)) === value.new(3)
+end
+
+assert('Range#=== with an end that answers more than 1') do
+  # only the sign of what <=> answers counts
+  limit = Class.new(Numeric) do
+    def <=>(other) = 3 - other
+    def coerce(other) = [other, 3]
+  end
+
+  assert_equal [true, true, true, false], [1, 2, 3, 5].map {|n| (nil..limit.new) === n }
+  assert_equal [true, true, false, false], [1, 2, 3, 5].map {|n| (nil...limit.new) === n }
+  assert_equal [-1, -1, 0, 1], [1, 2, 3, 9].map {|n| n <=> limit.new }
+
+  # the greatest mrb_int of 32 and of 64 bits, too wide to be kept in the
+  # value itself; the second overflows where mrb_int has 32 bits and there is
+  # no mruby-bigint
+  wide = [0x7fffffff]
+  begin
+    wide << (wide[0] * 0x10000 + 0xffff) * 0x10000 + 0xffff
+  rescue RangeError
+  end
+  wide.each do |n|
+    far = Class.new(Numeric) { define_method(:<=>) {|other| n } }
+    assert_true (nil..far.new) === 1
+  end
 end
 
 assert('Range#=== with a NaN') do
@@ -56,6 +108,15 @@ assert('Range#begin', '15.2.14.4.3') do
   assert_nil (..1).begin
 end
 
+assert('Range#each of values without succ') do
+  assert_raise_with_message(TypeError, "can't iterate from Object") do
+    o = Object.new
+    def o.<=>(other) = 0
+    (o..o).each {}
+  end
+  assert_raise_with_message(TypeError, "can't iterate from NilClass") { (nil..2).each {} }
+end
+
 assert('Range#each', '15.2.14.4.4') do
   a = (1..3)
   b = 0
@@ -64,6 +125,27 @@ assert('Range#each', '15.2.14.4.4') do
   c = []
   (1..).each { |i| c << i; break if c.size == 10 }
   assert_equal [1, 2, 3, 4, 5, 6, 7, 8 ,9, 10], c
+end
+
+assert('Range#each up to the greatest Integer') do
+  # the greatest mrb_int of 32 and of 64 bits; a step past it overflows in a
+  # build without mruby-bigint, as the second does where mrb_int has 32
+  his = [0x7fffffff]
+  begin
+    his << (his[0] * 0x10000 + 0xffff) * 0x10000 + 0xffff
+  rescue RangeError
+  end
+  his.each do |hi|
+    a = []
+    (hi - 1..hi).each { |i| a << i }
+    assert_equal [hi - 1, hi], a
+    a = []
+    (hi..hi).each { |i| a << i }
+    (hi...hi).each { |i| a << i }
+    (hi..hi - 1).each { |i| a << i }
+    assert_equal [hi], a
+    assert_equal 0, (0..hi).each { |i| break i }
+  end
 end
 
 assert('Range#end', '15.2.14.4.5') do
@@ -100,6 +182,9 @@ assert('Range#include?', '15.2.14.4.8') do
   assert_false (1...).include?(0)
   assert_false (...10).include?(10)
   assert_true (...10).include?(0)
+
+  assert_true (nil..nil).include?(1)
+  assert_true (nil...nil).member?(1)
 end
 
 assert('Range#initialize', '15.2.14.4.9') do
@@ -152,6 +237,16 @@ assert('Range#last', '15.2.14.4.10') do
   assert_nil (1..).last
 end
 
+assert('Range#include? of single characters') do
+  assert_true ('a'..'z').include?('b')
+  assert_true ('a'..'z').member?('z')
+  assert_false ('a'...'z').include?('z')
+  assert_false ('a'..'z').include?('bb')
+  assert_false ('a'..'z').member?('')
+  assert_false ('a'..'z').include?(1)
+  assert_true ('a'..'z') === 'bb'
+end
+
 assert('Range#member?', '15.2.14.4.11') do
   a = (1..10)
   b = (1..)
@@ -182,6 +277,10 @@ assert('Range#inspect', '15.2.14.4.13') do
   assert_equal "0...", (0...).inspect
   assert_equal "\"a\"..", ("a"..).inspect
   assert_equal "\"a\"...", ("a"...).inspect
+  assert_equal "..1", (..1).inspect
+  assert_equal "...1", (...1).inspect
+  assert_equal "nil..nil", (nil..nil).inspect
+  assert_equal "nil...nil", (nil...nil).inspect
 end
 
 assert('Range#eql?', '15.2.14.4.14') do
@@ -229,6 +328,30 @@ assert('Range#to_a') do
   assert_equal([1, 2, 3, 4, 5], (1..5).to_a)
   assert_equal([1, 2, 3, 4], (1...5).to_a)
   assert_raise(RangeError) { (1..).to_a }
+end
+
+assert('Range#to_a with a big Integer') do
+  shift = 70
+  big = begin
+    1 << shift
+  rescue RangeError
+    skip "no Integer here is wider than mrb_int"
+  end
+  assert_equal([big], (big..big).to_a)
+  assert_equal([], (big...big).to_a)
+end
+
+assert('Range#to_a from a big Integer to a Float') do
+  skip unless Object.const_defined?(:Float)
+  shift = 70
+  big = begin
+    1 << shift
+  rescue RangeError
+    skip "no Integer here is wider than mrb_int"
+  end
+  assert_equal([big], (big..big.to_f).to_a)
+  assert_equal([], (big..-Float::INFINITY).to_a)
+  assert_raise(RangeError) { (big..Float::INFINITY).to_a }
 end
 
 assert('Range#to_a with a Float end') do

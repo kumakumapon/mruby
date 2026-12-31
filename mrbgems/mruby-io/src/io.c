@@ -59,6 +59,7 @@ struct mrb_data_type mrb_io_type = { "IO", io_free };
 static int io_modestr_to_flags(mrb_state *mrb, const char *modestr);
 static int io_mode_to_flags(mrb_state *mrb, mrb_value mode);
 static int io_fill_buf_comp(mrb_state *mrb, struct mrb_io *fptr);
+static void io_buf_reset(struct mrb_io_buf *buf);
 static void io_buf_shift(struct mrb_io_buf *buf, mrb_int n);
 static void fptr_finalize(mrb_state *mrb, struct mrb_io *fptr, int quiet);
 
@@ -205,9 +206,10 @@ io_enc_parse(const char *p, mrb_int len, mrb_bool *named, mrb_bool *binary, mrb_
    ("r:BINARY", "rb:UTF-8", or the encoding: or external_encoding: option),
    which decides, as in CRuby. `*fd_binary` tells whether the descriptor
    itself is put in binary mode (no newline conversion), which "b" and a
-   binary encoding do, and `*bom` whether a byte order mark is skipped. */
+   binary encoding do, `*bom` whether a byte order mark is skipped, and
+   `*enc_named` whether an encoding is named at all. */
 static mrb_bool
-io_mode_binary_p(mrb_state *mrb, mrb_value mode, mrb_value opt, mrb_bool *fd_binary, mrb_bool *bom)
+io_mode_binary_p(mrb_state *mrb, mrb_value mode, mrb_value opt, mrb_bool *fd_binary, mrb_bool *bom, mrb_bool *enc_named)
 {
   mrb_bool binary = FALSE, named = FALSE, enc_binary = FALSE;
 
@@ -234,6 +236,7 @@ io_mode_binary_p(mrb_state *mrb, mrb_value mode, mrb_value opt, mrb_bool *fd_bin
     }
   }
   *fd_binary = binary || enc_binary;
+  *enc_named = named;
   return named ? enc_binary : binary;
 }
 
@@ -257,6 +260,58 @@ io_fd_binmode(struct mrb_io *fptr)
 #else
   (void)fptr;
 #endif
+}
+
+/* How far the descriptor is ahead of the caller: the bytes of the file that
+   the read-ahead was made from. On Windows a descriptor in text mode turns
+   CRLF into LF, so those can be more than the buffer holds. The bytes in
+   front of the descriptor's position are read again as they are, and matched
+   with the buffer from its end. */
+static mrb_int
+io_readahead_len(mrb_state *mrb, struct mrb_io *fptr)
+{
+  if (fptr->buf == NULL) return 0;
+  mrb_int len = fptr->buf->len;
+#ifdef _WIN32
+  if (len == 0 || fptr->is_socket) return len;
+  int omode = _setmode(fptr->fd, _O_BINARY);
+  if (omode == -1 || (omode & _O_BINARY)) return len;
+
+  __int64 end = _lseeki64(fptr->fd, 0, SEEK_CUR);
+  if (end > 0) {
+    const char *mem = fptr->buf->mem + fptr->buf->start;
+    __int64 pos = end;
+    mrb_int i = len;
+    char raw[512];
+
+    /* _read() that ends between CR and LF leaves the CR out, for the next one
+       to begin with the LF */
+    if (_lseeki64(fptr->fd, end - 1, SEEK_SET) != -1 && _read(fptr->fd, raw, 2) == 2 &&
+        raw[0] == '\r' && raw[1] == '\n') {
+      pos--;
+    }
+    while (i > 0 && pos > 0) {
+      int n = pos < (__int64)sizeof(raw) ? (int)pos : (int)sizeof(raw);
+      if (_lseeki64(fptr->fd, pos - n, SEEK_SET) == -1 || _read(fptr->fd, raw, n) != n) break;
+      int j = n;
+      while (i > 0 && j > 0) {
+        if (mem[i-1] == '\n' && raw[j-1] == '\n') {
+          if (j == 1 && pos > n) break;  /* what is in front of it comes with the next bytes */
+          if (j > 1 && raw[j-2] == '\r') j--;
+        }
+        i--; j--;
+      }
+      pos -= n - j;
+    }
+    _lseeki64(fptr->fd, end, SEEK_SET);
+    /* what is left is no part of the file, as from ungetc */
+    len = (mrb_int)(end - pos) + i;
+  }
+  _setmode(fptr->fd, omode);
+#else
+  (void)mrb;
+#endif
+  return len;
 }
 
 static int
@@ -373,6 +428,31 @@ io_init_buf(mrb_state *mrb, struct mrb_io *fptr)
   }
 }
 
+/* What the open flags say of the stream: its access, and what else opens a
+   file the same way again. */
+static void
+io_set_flags(struct mrb_io *fptr, int flags)
+{
+  fptr->readable = OPEN_READABLE_P(flags);
+  fptr->writable = OPEN_WRITABLE_P(flags);
+  fptr->append = (flags & O_APPEND) != 0;
+  fptr->creat = (flags & O_CREAT) != 0;
+  fptr->trunc = (flags & O_TRUNC) != 0;
+  fptr->excl = (flags & O_EXCL) != 0;
+}
+
+static int
+io_flags(const struct mrb_io *fptr)
+{
+  int flags = fptr->writable ? (fptr->readable ? O_RDWR : O_WRONLY) : O_RDONLY;
+
+  if (fptr->append) flags |= O_APPEND;
+  if (fptr->creat) flags |= O_CREAT;
+  if (fptr->trunc) flags |= O_TRUNC;
+  if (fptr->excl) flags |= O_EXCL;
+  return flags;
+}
+
 static struct mrb_io *
 io_alloc(mrb_state *mrb)
 {
@@ -388,6 +468,12 @@ io_alloc(mrb_state *mrb)
   fptr->is_socket = 0;
   fptr->close_fd = 1;
   fptr->close_fd2 = 1;
+  fptr->binmode = 0;
+  fptr->enc_named = 0;
+  fptr->append = 0;
+  fptr->creat = 0;
+  fptr->trunc = 0;
+  fptr->excl = 0;
   return fptr;
 }
 
@@ -564,8 +650,7 @@ io_s_popen(mrb_state *mrb, mrb_value klass)
   }
 
   fptr->pid = pid;
-  fptr->readable = readable;
-  fptr->writable = writable;
+  io_set_flags(fptr, p.flags);
   io_init_buf(mrb, fptr);
 
   DATA_TYPE(io) = &mrb_io_type;
@@ -629,17 +714,18 @@ io_init_copy(mrb_state *mrb, mrb_value copy)
   fptr_orig = io_get_open_fptr(mrb, orig);
   fptr_copy = (struct mrb_io*)DATA_PTR(copy);
   if (fptr_orig == fptr_copy) return copy;
+  mrb_check_frozen(mrb, mrb_obj_ptr(copy));
   if (fptr_copy != NULL) {
     fptr_finalize(mrb, fptr_copy, FALSE);
     mrb_free(mrb, fptr_copy);
   }
   fptr_copy = (struct mrb_io*)io_alloc(mrb);
   fptr_copy->pid = fptr_orig->pid;
-  fptr_copy->readable = fptr_orig->readable;
-  fptr_copy->writable = fptr_orig->writable;
+  io_set_flags(fptr_copy, io_flags(fptr_orig));
   fptr_copy->sync = fptr_orig->sync;
   fptr_copy->is_socket = fptr_orig->is_socket;
   fptr_copy->binmode = fptr_orig->binmode;
+  fptr_copy->enc_named = fptr_orig->enc_named;
 
   io_init_buf(mrb, fptr_copy);
 
@@ -789,8 +875,8 @@ io_init(mrb_state *mrb, mrb_value io)
   }
   /* the lookups can run a Hash's default proc, which can initialize io
      again: ask them all before the struct below is freed and replaced */
-  mrb_bool fd_binary, bom;
-  mrb_bool binmode = io_mode_binary_p(mrb, mode, opt, &fd_binary, &bom);
+  mrb_bool fd_binary, bom, enc_named;
+  mrb_bool binmode = io_mode_binary_p(mrb, mode, opt, &fd_binary, &bom, &enc_named);
   /* after the lookups: one of them may have closed the descriptor */
   if (fd < 0 || fd > 2) check_file_descriptor(mrb, fd);
 
@@ -812,11 +898,11 @@ io_init(mrb_state *mrb, mrb_value io)
   DATA_PTR(io) = fptr;
 
   fptr->fd = (int)fd;
-  fptr->readable = OPEN_READABLE_P(flags);
-  fptr->writable = OPEN_WRITABLE_P(flags);
+  io_set_flags(fptr, flags);
   fptr->close_fd = autoclose;
   fptr->close_fd2 = autoclose;
   fptr->binmode = binmode;
+  fptr->enc_named = enc_named;
   if (fd_binary) io_fd_binmode(fptr);
   io_init_buf(mrb, fptr);
   if (bom && fptr->readable) {
@@ -1017,6 +1103,211 @@ io_s_sysopen(mrb_state *mrb, mrb_value klass)
   return mrb_fixnum_value(fd);
 }
 
+/* Standard input stays readable, and standard output and error writable: what
+   uses them, here or in a child process, is not told of the reopen. */
+static void
+io_reopen_check_access(mrb_state *mrb, const struct mrb_io *fptr, mrb_bool readable, mrb_bool writable)
+{
+  if (fptr->fd < 0 || fptr->fd > 2) return;
+  if (fptr->fd == 0 ? (fptr->readable && !readable) : (fptr->writable && !writable)) {
+    mrb_raise(mrb, E_ARGUMENT_ERROR, "can't change access mode of a standard stream");
+  }
+}
+
+/* The buffer for reading what the stream is reopened with. It is allocated
+   before anything changes, as that can raise. */
+static void
+io_reopen_reserve_buf(mrb_state *mrb, struct mrb_io *fptr)
+{
+  if (fptr->buf == NULL) {
+    fptr->buf = (struct mrb_io_buf*)mrb_malloc(mrb, sizeof(struct mrb_io_buf));
+    io_buf_reset(fptr->buf);
+  }
+}
+
+/* File#path follows the reopen */
+static void
+io_reopen_path(mrb_state *mrb, mrb_value io, mrb_value path)
+{
+  if (mrb_obj_is_kind_of(mrb, io, mrb_class_get_id(mrb, MRB_SYM(File)))) {
+    mrb_iv_set(mrb, io, MRB_IVSYM(path), path);
+  }
+}
+
+static void
+io_reopen_io(mrb_state *mrb, mrb_value io, mrb_value other)
+{
+  struct mrb_io *fptr = io_get_open_fptr(mrb, io);
+  struct mrb_io *orig = io_get_open_fptr(mrb, other);
+
+  mrb_check_frozen(mrb, mrb_obj_ptr(io));
+  if (fptr == orig) return;
+#ifdef _WIN32
+  /* a Winsock handle is no CRT descriptor, for _dup2() to take */
+  if (fptr->is_socket || orig->is_socket) {
+    mrb_raise(mrb, E_NOTIMP_ERROR, "reopen of a socket");
+  }
+#endif
+  /* with two descriptors, it is the one to read that takes the number */
+  io_reopen_check_access(mrb, fptr, orig->readable, orig->writable && orig->fd2 < 0);
+  if (orig->readable) io_reopen_reserve_buf(mrb, fptr);
+
+  /* the write end of its own; its number is no one's to know */
+  int fd2 = -1;
+  if (orig->fd2 >= 0) {
+    fd2 = mrb_hal_io_dup(mrb, orig->fd2);
+    if (fd2 >= 0 && fd2 == fptr->fd) {
+      /* the number to keep, when another IO has closed it */
+      int n = mrb_hal_io_dup(mrb, orig->fd2);
+      int err = errno;
+      mrb_hal_io_close(mrb, fd2);
+      errno = err;
+      fd2 = n;
+    }
+    if (fd2 < 0) mrb_sys_fail(mrb, "dup");
+  }
+  if (fptr->fd != orig->fd && mrb_hal_io_dup2(mrb, orig->fd, fptr->fd) < 0) {
+    int err = errno;
+    if (fd2 >= 0) mrb_hal_io_close(mrb, fd2);
+    errno = err;
+    mrb_sys_fail(mrb, "dup2");
+  }
+  /* the same number, when another IO has closed it */
+  if (fptr->fd2 >= 0 && fptr->close_fd2 && fptr->fd2 != fd2) mrb_hal_io_close(mrb, fptr->fd2);
+  fptr->fd2 = fd2;
+  fptr->close_fd2 = 1;
+
+  /* The two share a position from here on, which is where the caller of
+     `other` is and not the end of what it read ahead. What cannot be given
+     back, as from a pipe, stays with `other`. */
+  if (orig->buf && orig->buf->len > 0 &&
+      mrb_hal_io_lseek(mrb, orig->fd, -io_readahead_len(mrb, orig), MRB_IO_SEEK_CUR) >= 0) {
+    io_buf_reset(orig->buf);
+  }
+  if (fptr->buf) io_buf_reset(fptr->buf);
+
+  /* `pid` stays: each stream waits for the child it started */
+  io_set_flags(fptr, io_flags(orig));
+  fptr->eof = 0;
+  fptr->sync = orig->sync;
+  fptr->is_socket = orig->is_socket;
+  fptr->binmode = orig->binmode;
+  fptr->enc_named = orig->enc_named;
+  io_reopen_path(mrb, io, mrb_iv_get(mrb, other, MRB_IVSYM(path)));
+}
+
+/*
+ * call-seq:
+ *   ios.reopen(other_io)              -> ios
+ *   ios.reopen(path, mode, **options) -> ios
+ *
+ * Reopens the stream with what `other_io` reads from or writes to, or with
+ * the file at `path`. The stream keeps its file descriptor number, so a child
+ * process started afterwards has a reopened standard stream too.
+ *
+ * With an IO, the stream takes its position and its mode. With a path, the
+ * mode and the options are those of IO.new, and without them the stream
+ * keeps the mode it has. Standard input has to stay readable, and standard
+ * output and error writable.
+ *
+ * Unlike in CRuby, the class of the stream does not change.
+ *
+ *   $stdout.reopen("out.log", "w")
+ *   $stdout.reopen(w)
+ */
+static mrb_value
+io_reopen(mrb_state *mrb, mrb_value io)
+{
+  mrb_value arg, mode = mrb_nil_value(), opt = mrb_nil_value();
+  mrb_int argc = mrb_get_args(mrb, "o|oH", &arg, &mode, &opt);
+
+  io_get_fptr(mrb, io);
+  if (argc == 1) {
+    mrb_value other = arg;
+    if (!mrb_data_check_get_ptr(mrb, other, &mrb_io_type) &&
+        mrb_respond_to(mrb, other, MRB_SYM(to_io))) {
+      other = mrb_funcall_argv(mrb, other, MRB_SYM(to_io), 0, NULL);
+      if (!mrb_nil_p(other) && !mrb_data_check_get_ptr(mrb, other, &mrb_io_type)) {
+        mrb_raisef(mrb, E_TYPE_ERROR, "can't convert %T to IO (%T#to_io gives %T)", arg, arg, other);
+      }
+    }
+    if (mrb_data_check_get_ptr(mrb, other, &mrb_io_type)) {
+      io_reopen_io(mrb, io, other);
+      return io;
+    }
+  }
+
+  if (mrb_hash_p(mode) && mrb_nil_p(opt)) {
+    opt = mode;
+    mode = mrb_nil_value();
+  }
+  if (mrb_nil_p(mode) && !mrb_nil_p(opt)) {
+    mode = mrb_hash_get(mrb, opt, mrb_symbol_value(MRB_SYM(mode)));
+  }
+  mrb_bool keep = mrb_nil_p(mode) && mrb_nil_p(opt);
+  mrb_bool fd_binary = FALSE, bom = FALSE, enc_named = FALSE, binmode = FALSE;
+  int flags = 0;
+  if (!keep) {
+    flags = io_mode_to_flags(mrb, mode);
+    binmode = io_mode_binary_p(mrb, mode, opt, &fd_binary, &bom, &enc_named);
+  }
+  mrb_value path = mrb_io_path(mrb, arg);
+  const char *cpath = RSTRING_CSTR(mrb, path);
+
+  /* no Ruby runs from here on, which could close the stream */
+  struct mrb_io *fptr = io_get_fptr(mrb, io);
+  mrb_check_frozen(mrb, mrb_obj_ptr(io));
+#ifdef _WIN32
+  if (fptr->is_socket) mrb_raise(mrb, E_NOTIMP_ERROR, "reopen of a socket");
+#endif
+  if (keep) {
+    flags = io_flags(fptr);
+    binmode = fd_binary = fptr->binmode;
+#ifdef _WIN32
+    /* "rb:UTF-8" leaves the stream without `binmode`, but not the descriptor */
+    if (fptr->fd >= 0) {
+      int omode = _setmode(fptr->fd, _O_BINARY);
+      if (omode != -1) {
+        fd_binary = (omode & _O_BINARY) != 0;
+        _setmode(fptr->fd, omode);
+      }
+    }
+#endif
+    enc_named = fptr->enc_named;
+  }
+  io_reopen_check_access(mrb, fptr, OPEN_READABLE_P(flags), OPEN_WRITABLE_P(flags));
+  if (OPEN_READABLE_P(flags)) io_reopen_reserve_buf(mrb, fptr);
+
+  int fd = io_cloexec_open(mrb, cpath, flags, 0666);
+  if (fptr->fd < 0) {
+    /* a closed stream has no number to keep */
+    fptr->fd = fd;
+    fptr->close_fd = 1;
+  }
+  else if (fptr->fd != fd) {  /* the same number, when another IO has closed it */
+    int n = mrb_hal_io_dup2(mrb, fd, fptr->fd);
+    int err = errno;
+    mrb_hal_io_close(mrb, fd);
+    if (n < 0) {
+      errno = err;
+      mrb_sys_fail(mrb, "dup2");
+    }
+  }
+  if (fptr->fd2 >= 0 && fptr->close_fd2) mrb_hal_io_close(mrb, fptr->fd2);
+  fptr->fd2 = -1;
+
+  if (fptr->buf) io_buf_reset(fptr->buf);
+  io_set_flags(fptr, flags);
+  fptr->eof = 0;
+  fptr->is_socket = 0;
+  fptr->binmode = binmode;
+  fptr->enc_named = enc_named;
+  if (fd_binary) io_fd_binmode(fptr);
+  io_reopen_path(mrb, io, path);
+  if (bom && fptr->readable) io_skip_bom(mrb, fptr);
+  return io;
+}
+
 static void
 eof_error(mrb_state *mrb)
 {
@@ -1120,7 +1411,7 @@ io_sysread(mrb_state *mrb, mrb_value io)
   mrb_value buf = mrb_nil_value();
   mrb_int maxlen;
 
-  mrb_get_args(mrb, "i|S", &maxlen, &buf);
+  mrb_get_args(mrb, "i|S!", &maxlen, &buf);
 
   mrb_bool given = !mrb_nil_p(buf);
   struct mrb_io *fptr;
@@ -1361,7 +1652,9 @@ io_sysseek(mrb_state *mrb, mrb_value io)
   mrb_int offset, whence;
 
   io_seek_args(mrb, &offset, &whence);
-  return io_seek_to(mrb, io_get_open_fptr(mrb, io), offset, whence);
+  struct mrb_io *fptr = io_get_open_fptr(mrb, io);
+  mrb_check_frozen(mrb, mrb_obj_ptr(io));
+  return io_seek_to(mrb, fptr, offset, whence);
 }
 
 static mrb_value
@@ -1372,14 +1665,16 @@ io_seek(mrb_state *mrb, mrb_value io)
   io_seek_args(mrb, &offset, &whence);
 
   struct mrb_io *fptr = io_get_open_fptr(mrb, io);
+  mrb_check_frozen(mrb, mrb_obj_ptr(io));
   if (whence == MRB_IO_SEEK_CUR && fptr->buf && fptr->buf->len > 0) {
     /* The descriptor sits at the end of what was read ahead, and the caller
        sits at the front of it. A relative seek counts from where the caller
        is, so what is still buffered is given back to the descriptor first. */
-    if (offset < MRB_INT_MIN + fptr->buf->len) {
+    mrb_int len = io_readahead_len(mrb, fptr);
+    if (offset < MRB_INT_MIN + len) {
       mrb_raise(mrb, E_ARGUMENT_ERROR, "seek offset too far back for mrb_int");
     }
-    offset -= fptr->buf->len;
+    offset -= len;
   }
   mrb_value pos = io_seek_to(mrb, fptr, offset, whence);
   if (fptr->buf) {
@@ -1448,7 +1743,7 @@ io_prepare_write(mrb_state *mrb, struct mrb_io *fptr)
     if (errno == ESPIPE) return;
     mrb_sys_fail(mrb, "lseek");
   }
-  n = (off_t)mrb_hal_io_lseek(mrb, fptr->fd, (mrb_int)(n - fptr->buf->len), MRB_IO_SEEK_SET);
+  n = (off_t)mrb_hal_io_lseek(mrb, fptr->fd, (mrb_int)(n - io_readahead_len(mrb, fptr)), MRB_IO_SEEK_SET);
   if (n == -1) mrb_sys_fail(mrb, "lseek(2)");
   fptr->buf->start = fptr->buf->len = 0;
 }
@@ -1788,12 +2083,7 @@ io_pos(mrb_state *mrb, mrb_value io)
   off_t pos = (off_t)mrb_hal_io_lseek(mrb, fptr->fd, 0, MRB_IO_SEEK_CUR);
   if (pos == -1) mrb_sys_fail(mrb, 0);
 
-  if (fptr->buf) {
-    return mrb_int_value(mrb, pos - fptr->buf->len);
-  }
-  else {
-    return mrb_int_value(mrb, pos);
-  }
+  return mrb_int_value(mrb, pos - io_readahead_len(mrb, fptr));
 }
 
 /*
@@ -1957,14 +2247,15 @@ io_s_select(mrb_state *mrb, mrb_value klass)
     tp = &timerec;
   }
 
+  /* The sets are the GC's to release, which is what this method needs: the
+     argument checks, io_get_open_fptr() and mrb_hal_io_fdset_set() all raise,
+     and there is nowhere between here and the return to free them. */
   mrb_io_fdset *pset = mrb_hal_io_fdset_alloc(mrb);
-  mrb_io_fdset *rset = NULL;
   mrb_io_fdset *rp = NULL;
   mrb_hal_io_fdset_zero(mrb, pset);
   if (!mrb_nil_p(read)) {
     mrb_check_type(mrb, read, MRB_TT_ARRAY);
-    rset = mrb_hal_io_fdset_alloc(mrb);
-    rp = rset;
+    rp = mrb_hal_io_fdset_alloc(mrb);
     mrb_hal_io_fdset_zero(mrb, rp);
     /* Hoist pointer retrieval outside loop */
     mrb_value *read_ptr = RARRAY_PTR(read);
@@ -1985,12 +2276,10 @@ io_s_select(mrb_state *mrb, mrb_value klass)
     }
   }
 
-  mrb_io_fdset *wset = NULL;
   mrb_io_fdset *wp = NULL;
   if (!mrb_nil_p(write)) {
     mrb_check_type(mrb, write, MRB_TT_ARRAY);
-    wset = mrb_hal_io_fdset_alloc(mrb);
-    wp = wset;
+    wp = mrb_hal_io_fdset_alloc(mrb);
     mrb_hal_io_fdset_zero(mrb, wp);
     /* Hoist pointer retrieval outside loop */
     mrb_value *write_ptr = RARRAY_PTR(write);
@@ -2007,12 +2296,10 @@ io_s_select(mrb_state *mrb, mrb_value klass)
     }
   }
 
-  mrb_io_fdset *eset = NULL;
   mrb_io_fdset *ep = NULL;
   if (!mrb_nil_p(except)) {
     mrb_check_type(mrb, except, MRB_TT_ARRAY);
-    eset = mrb_hal_io_fdset_alloc(mrb);
-    ep = eset;
+    ep = mrb_hal_io_fdset_alloc(mrb);
     mrb_hal_io_fdset_zero(mrb, ep);
     /* Hoist pointer retrieval outside loop */
     mrb_value *except_ptr = RARRAY_PTR(except);
@@ -2036,10 +2323,6 @@ retry:
   n = mrb_hal_io_select(mrb, max, rp, wp, ep, tp);
   if (n < 0) {
     if (errno != EINTR) {
-      mrb_hal_io_fdset_free(mrb, pset);
-      mrb_hal_io_fdset_free(mrb, rset);
-      mrb_hal_io_fdset_free(mrb, wset);
-      mrb_hal_io_fdset_free(mrb, eset);
       mrb_sys_fail(mrb, "select failed");
     }
     if (tp == NULL)
@@ -2048,10 +2331,6 @@ retry:
   }
 
   if (!pending && n == 0) {
-    mrb_hal_io_fdset_free(mrb, pset);
-    mrb_hal_io_fdset_free(mrb, rset);
-    mrb_hal_io_fdset_free(mrb, wset);
-    mrb_hal_io_fdset_free(mrb, eset);
     return mrb_nil_value();
   }
 
@@ -2107,11 +2386,6 @@ retry:
       }
     }
   }
-
-  mrb_hal_io_fdset_free(mrb, pset);
-  mrb_hal_io_fdset_free(mrb, rset);
-  mrb_hal_io_fdset_free(mrb, wset);
-  mrb_hal_io_fdset_free(mrb, eset);
 
   return result;
 }
@@ -2188,6 +2462,7 @@ io_set_close_on_exec(mrb_state *mrb, mrb_value io)
   mrb_bool b;
 
   mrb_get_args(mrb, "b", &b);
+  mrb_check_frozen(mrb, mrb_obj_ptr(io));
 
   int flag = b ? FD_CLOEXEC : 0;
   int ret;
@@ -2234,6 +2509,7 @@ io_set_sync(mrb_state *mrb, mrb_value io)
   mrb_bool b;
 
   mrb_get_args(mrb, "b", &b);
+  mrb_check_frozen(mrb, mrb_obj_ptr(io));
   fptr->sync = b;
   return mrb_bool_value(b);
 }
@@ -2269,6 +2545,7 @@ static mrb_value
 io_binmode(mrb_state *mrb, mrb_value io)
 {
   struct mrb_io *fptr = io_get_open_fptr(mrb, io);
+  mrb_check_frozen(mrb, mrb_obj_ptr(io));
   fptr->binmode = 1;
   io_fd_binmode(fptr);
   return io;
@@ -2286,6 +2563,119 @@ io_binmode_p(mrb_state *mrb, mrb_value io)
 {
   struct mrb_io *fptr = io_get_open_fptr(mrb, io);
   return mrb_bool_value(fptr->binmode);
+}
+
+/* The constant `name` of Encoding, or nil in a build without
+   mruby-encoding */
+static mrb_value
+io_encoding_const(mrb_state *mrb, mrb_sym name)
+{
+  mrb_value object = mrb_obj_value(mrb->object_class);
+  if (!mrb_const_defined(mrb, object, MRB_SYM(Encoding))) return mrb_nil_value();
+  return mrb_const_get(mrb, mrb_const_get(mrb, object, MRB_SYM(Encoding)), name);
+}
+
+/*
+ * call-seq:
+ *   ios.external_encoding -> encoding or nil
+ *
+ * Returns the encoding the stream reads: Encoding::BINARY in binary mode
+ * and Encoding::UTF_8 otherwise. As in CRuby, a stream that can be
+ * written and has no encoding named by its mode, its options or
+ * #set_encoding returns nil, as $stdout does. Without mruby-encoding the
+ * method returns nil.
+ *
+ *   $stdin.external_encoding                    #=> "UTF-8"
+ *   $stdout.external_encoding                   #=> nil
+ *   File.open("f", "rb").external_encoding      #=> "ASCII-8BIT"
+ */
+static mrb_value
+io_external_encoding(mrb_state *mrb, mrb_value io)
+{
+  /* a closed stream answers too, as in CRuby */
+  struct mrb_io *fptr = io_get_fptr(mrb, io);
+  if (fptr->writable && !fptr->enc_named && !fptr->binmode) {
+    return mrb_nil_value();
+  }
+  return io_encoding_const(mrb, fptr->binmode ? MRB_SYM(ASCII_8BIT) : MRB_SYM(UTF_8));
+}
+
+/*
+ * call-seq:
+ *   ios.internal_encoding -> nil
+ *
+ * Returns nil: mruby converts no encoding on read.
+ */
+static mrb_value
+io_internal_encoding(mrb_state *mrb, mrb_value io)
+{
+  io_get_fptr(mrb, io);
+  return mrb_nil_value();
+}
+
+/* Is the encoding a mode or #set_encoding names ("UTF-8", "BOM|UTF-8",
+   "BINARY:UTF-8") one that mruby reads? */
+static mrb_bool
+io_enc_known_p(const char *p, mrb_int len)
+{
+  const char *colon = (const char*)memchr(p, ':', len);
+  if (colon) len = colon - p;
+  if (len >= 4 && io_enc_name_p(p, 4, "BOM|")) {
+    p += 4;
+    len -= 4;
+  }
+  return io_enc_name_p(p, len, "UTF-8") ||
+         io_enc_name_p(p, len, "BINARY") || io_enc_name_p(p, len, "ASCII-8BIT") ||
+         io_enc_name_p(p, len, "US-ASCII") || io_enc_name_p(p, len, "ASCII");
+}
+
+/*
+ * call-seq:
+ *   ios.set_encoding(ext_enc)            -> ios
+ *   ios.set_encoding("ext:int")          -> ios
+ *   ios.set_encoding(ext_enc, int_enc)   -> ios
+ *
+ * Sets the encoding the stream reads. mruby reads UTF-8 and binary only.
+ * ASCII-8BIT and BINARY make reads return binary strings, and UTF-8 and
+ * US-ASCII make them return UTF-8 strings. nil names no encoding again.
+ * A name that mruby does not read is ignored with a warning, as CRuby
+ * ignores a name it does not know. mruby converts nothing on read, so the
+ * internal encoding and the keyword options are taken and ignored.
+ *
+ * As in CRuby, the method leaves the line ending translation of the
+ * descriptor (Windows) as it is, and "BOM|" skips no byte order mark:
+ * only an open does these.
+ *
+ *   f = File.open("f")
+ *   f.set_encoding("BINARY")
+ *   f.read.encoding        #=> "ASCII-8BIT"
+ */
+static mrb_value
+io_set_encoding(mrb_state *mrb, mrb_value io)
+{
+  mrb_value ext, int_enc, opts;
+  mrb_kwargs kw = { 0, 0, NULL, NULL, &opts };
+
+  mrb_get_args(mrb, "o|o:", &ext, &int_enc, &kw);
+  struct mrb_io *fptr = io_get_open_fptr(mrb, io);
+  if (mrb_nil_p(ext)) {
+    fptr->binmode = 0;
+    fptr->enc_named = 0;
+    return io;
+  }
+  mrb_ensure_string_type(mrb, ext);
+  const char *p = RSTRING_PTR(ext);
+  mrb_int len = RSTRING_LEN(ext);
+  if (!io_enc_known_p(p, len)) {
+    mrb_warn(mrb, "Unsupported encoding %v ignored", ext);
+    return io;
+  }
+
+  mrb_bool named = FALSE, binary = FALSE, bom = FALSE;
+  io_enc_parse(p, len, &named, &binary, &bom);
+  fptr->enc_named = 1;
+  fptr->binmode = binary;
+  return io;
 }
 
 #ifndef MRB_USE_IO_PREAD_PWRITE
@@ -2559,7 +2949,7 @@ io_read(mrb_state *mrb, mrb_value io)
   mrb_bool length_given;
   struct mrb_io *fptr = io_get_read_fptr(mrb, io);
 
-  mrb_get_args(mrb, "|o?S", &len, &length_given, &outbuf);
+  mrb_get_args(mrb, "|o?S!", &len, &length_given, &outbuf);
   mrb_bool given = !mrb_nil_p(outbuf);
   if (length_given) {
     if (mrb_nil_p(len)) {
@@ -2618,57 +3008,164 @@ io_find_index(struct mrb_io *fptr, const char *rs, mrb_int rslen)
   return -1;
 }
 
+/* Takes the separator off the end of a line, and the "\r" of a "\r\n" too
+   where the separator is the newline. */
 static mrb_value
-io_gets_str(mrb_state *mrb, mrb_value io)
+io_chomp_rs(mrb_state *mrb, mrb_value line, mrb_value rs)
+{
+  mrb_int rslen = RSTRING_LEN(rs);
+  mrb_int len = RSTRING_LEN(line) - rslen;
+
+  if (rslen == 1 && RSTRING_PTR(rs)[0] == '\n' &&
+      len > 0 && RSTRING_PTR(line)[len-1] == '\r') {
+    len--;
+  }
+  return mrb_str_resize(mrb, line, len);
+}
+
+/* The arguments of #gets, #readline and #readlines. */
+struct io_gets_args {
+  mrb_value rs;                 /* the separator, or nil for none */
+  mrb_int limit;
+  mrb_bool limit_given;
+  mrb_bool chomp;
+  mrb_bool paragraph;           /* an empty separator was given */
+};
+
+static void
+io_get_gets_args(mrb_state *mrb, struct io_gets_args *args)
 {
   mrb_value rs = mrb_nil_value();
   mrb_bool rs_given = FALSE;    /* newline break */
+  mrb_value lim = mrb_nil_value();
+  mrb_bool lim_given = FALSE;
   mrb_int limit = 0;
   mrb_bool limit_given = FALSE; /* no limit */
-  struct mrb_io *fptr = io_get_read_fptr(mrb, io);
-  struct mrb_io_buf *buf = fptr->buf;
+  mrb_bool paragraph = FALSE;
+  const mrb_sym kw_names[] = { MRB_SYM(chomp) };
+  mrb_value kw_values[1] = { mrb_undef_value() };
+  const mrb_kwargs kw = { 1, 0, kw_names, kw_values, NULL };
 
-  mrb_get_args(mrb, "|o?i?", &rs, &rs_given, &limit, &limit_given);
+  /* ":" makes a Hash also where no keyword is given, which a #gets for each
+     line of a file has no use for */
+  if (mrb->c->ci->kw) {
+    mrb_get_args(mrb, "|o?o?:", &rs, &rs_given, &lim, &lim_given, &kw);
+  }
+  else {
+    mrb_get_args(mrb, "|o?o?", &rs, &rs_given, &lim, &lim_given);
+  }
 
-  if (limit_given == FALSE) {
-    if (rs_given) {
-      if (!mrb_nil_p(rs) && !mrb_string_p(rs)) {
-        limit = mrb_as_int(mrb, rs);
-        limit_given = TRUE;
-        rs = mrb_nil_value();
-      }
+  if (lim_given) {
+    if (!mrb_nil_p(lim)) {      /* nil is no limit */
+      limit = mrb_as_int(mrb, lim);
+      limit_given = TRUE;
     }
   }
+  else if (rs_given && !mrb_nil_p(rs) && !mrb_string_p(rs)) {
+    limit = mrb_as_int(mrb, rs);
+    limit_given = TRUE;
+    rs_given = FALSE;           /* a limit alone keeps the default separator */
+  }
   if (rs_given) {
-    if (mrb_nil_p(rs)) {
-      rs_given = FALSE;
-    }
-    else {
+    if (!mrb_nil_p(rs)) {
       mrb_ensure_string_type(mrb, rs);
       if (RSTRING_LEN(rs) == 0) { /* paragraph mode */
         rs = mrb_str_new_lit(mrb, "\n\n");
+        paragraph = TRUE;
       }
     }
   }
   else {
     rs = mrb_str_new_lit(mrb, "\n");
-    rs_given = TRUE;
   }
 
-  /* from now on rs_given==FALSE means no RS */
-  io_fill_buf(mrb, fptr);
-  if (fptr->eof) return mrb_nil_value();
+  args->paragraph = paragraph;
+  args->rs = rs;
+  args->limit = limit;
+  args->limit_given = limit_given;
+  args->chomp = !mrb_undef_p(kw_values[0]) && mrb_test(kw_values[0]);
+}
 
-  if (mrb_nil_p(rs) && !limit_given) {
-    return io_read_all(mrb, fptr, mrb_str_new_capa(mrb, MRB_IO_BUF_SIZE));
+/* Skips the newlines at the position. Paragraphs can be any number of empty
+   lines apart. */
+static void
+io_skip_newlines(mrb_state *mrb, struct mrb_io *fptr)
+{
+  struct mrb_io_buf *buf = fptr->buf;
+
+  for (;;) {
+    io_fill_buf(mrb, fptr);
+    if (fptr->eof) return;
+    mrb_int n = 0;
+    while (n < buf->len && buf->mem[buf->start+n] == '\n') n++;
+    mrb_bool more = (n == buf->len);
+    io_buf_shift(buf, n);
+    if (!more) return;
   }
+}
 
-  mrb_value outbuf;
+/* Reads the rest of the character that a limit has cut in two at the end of
+   the line. */
+static mrb_value
+io_complete_char(mrb_state *mrb, struct mrb_io *fptr, mrb_value line)
+{
+#ifdef MRB_UTF8_STRING
+  struct mrb_io_buf *buf = fptr->buf;
+  const char *s = RSTRING_PTR(line);
+  const char *e = s + RSTRING_LEN(line);
+  const char *p = e - 1;
+
+  if (fptr->binmode) return line;          /* binary mode reads bytes */
+  while (p > s && e - p < 4 && ((unsigned char)*p & 0xc0) == 0x80) p--;
+
+  const unsigned char c = (unsigned char)*p;
+  const int have = (int)(e - p);
+  const int want = (c < 0xc2 || c > 0xf4) ? 1 : (c < 0xe0) ? 2 : (c < 0xf0) ? 3 : 4;
+  if (have >= want) return line;
+
+  /* Stops at a byte that cannot go on with the character, so that a pipe is
+     not waited on for more than that. */
+  const int rest = want - have;
+  for (int i=0; i<rest; i++) {
+    if (buf->len <= i && io_fill_buf_comp(mrb, fptr) == 0) return line;
+    if (((unsigned char)buf->mem[buf->start+i] & 0xc0) != 0x80) return line;
+  }
+  char ch[4];
+  memcpy(ch, p, have);
+  memcpy(ch+have, buf->mem+buf->start, rest);
+  if (mrb_utf8len(ch, ch+want) == want) {
+    io_buf_cat(mrb, line, buf, rest);
+  }
+#endif
+  return line;
+}
+
+static mrb_value
+io_gets_line(mrb_state *mrb, struct mrb_io *fptr, const struct io_gets_args *args)
+{
+  struct mrb_io_buf *buf = fptr->buf;
+  const mrb_value rs = args->rs;
+  const mrb_bool rs_given = !mrb_nil_p(rs);
+  const mrb_bool limit_given = args->limit_given;
+  mrb_int limit = args->limit;
+  const mrb_bool chomp = args->chomp;
+
   if (limit_given) {
     if (limit < 0) {
       mrb_raisef(mrb, E_ARGUMENT_ERROR, "negative length %i given", limit);
     }
     if (limit == 0) return mrb_str_new(mrb, NULL, 0);
+  }
+
+  io_fill_buf(mrb, fptr);
+  if (fptr->eof) return mrb_nil_value();
+
+  if (!rs_given && !limit_given) {
+    return io_read_all(mrb, fptr, mrb_str_new_capa(mrb, MRB_IO_BUF_SIZE));
+  }
+
+  mrb_value outbuf;
+  if (limit_given) {
     outbuf = mrb_str_new_capa(mrb, limit);
   }
   else {
@@ -2681,11 +3178,16 @@ io_gets_str(mrb_state *mrb, mrb_value io)
       mrb_int idx = io_find_index(fptr, RSTRING_PTR(rs), rslen);
       if (idx >= 0) {              /* found */
         mrb_int n = idx+rslen;
-        if (limit_given && limit < n) {
-          n = limit;
+        if (limit_given && limit < n) {  /* the separator is not read whole */
+          const mrb_int len = RSTRING_LEN(outbuf) + n;
+          io_buf_cat(mrb, outbuf, buf, limit);
+          outbuf = io_complete_char(mrb, fptr, outbuf);
+          /* unless the character that was cut ends with it */
+          if (RSTRING_LEN(outbuf) != len) return outbuf;
+          return chomp ? io_chomp_rs(mrb, outbuf, rs) : outbuf;
         }
         io_buf_cat(mrb, outbuf, buf, n);
-        return outbuf;
+        return chomp ? io_chomp_rs(mrb, outbuf, rs) : outbuf;
       }
     }
     /* A separator of more than one byte can lie across the seam between what
@@ -2701,7 +3203,7 @@ io_gets_str(mrb_state *mrb, mrb_value io)
     mrb_int avail = buf->len - keep;
     if (limit_given && limit <= avail) {
       io_buf_cat(mrb, outbuf, buf, limit);
-      return outbuf;
+      return io_complete_char(mrb, fptr, outbuf);
     }
     if (limit_given) limit -= avail;
     io_buf_cat(mrb, outbuf, buf, avail);
@@ -2710,7 +3212,7 @@ io_gets_str(mrb_state *mrb, mrb_value io)
          seam ends the last line rather than starting a separator. */
       if (limit_given && limit < buf->len) {
         io_buf_cat(mrb, outbuf, buf, limit);
-        return outbuf;
+        return io_complete_char(mrb, fptr, outbuf);
       }
       io_buf_cat_all(mrb, outbuf, buf);
       if (RSTRING_LEN(outbuf) == 0) return mrb_nil_value();
@@ -2720,10 +3222,25 @@ io_gets_str(mrb_state *mrb, mrb_value io)
 }
 
 static mrb_value
+io_gets_str(mrb_state *mrb, struct mrb_io *fptr, const struct io_gets_args *args)
+{
+  if (!args->paragraph || (args->limit_given && args->limit == 0)) {
+    return io_gets_line(mrb, fptr, args);
+  }
+  io_skip_newlines(mrb, fptr);
+  mrb_value line = io_gets_line(mrb, fptr, args);
+  if (!mrb_nil_p(line)) io_skip_newlines(mrb, fptr);
+  return line;
+}
+
+static mrb_value
 io_gets(mrb_state *mrb, mrb_value io)
 {
-  mrb_value str = io_gets_str(mrb, io);
-  return io_str_read(io_get_read_fptr(mrb, io), str);
+  struct mrb_io *fptr = io_get_read_fptr(mrb, io);
+  struct io_gets_args args;
+
+  io_get_gets_args(mrb, &args);
+  return io_str_read(fptr, io_gets_str(mrb, fptr, &args));
 }
 
 static mrb_value
@@ -2739,12 +3256,22 @@ io_readline(mrb_state *mrb, mrb_value io)
 static mrb_value
 io_readlines(mrb_state *mrb, mrb_value io)
 {
+  struct mrb_io *fptr = io_get_read_fptr(mrb, io);
+  struct io_gets_args args;
+
+  io_get_gets_args(mrb, &args);
+  if (args.limit_given && args.limit == 0) {
+    /* would read nothing forever */
+    mrb_raise(mrb, E_ARGUMENT_ERROR, "invalid limit: 0 for readlines");
+  }
   mrb_value ary = mrb_ary_new(mrb);
+  int ai = mrb_gc_arena_save(mrb);
   for (;;) {
-    mrb_value line = io_gets(mrb, io);
+    mrb_value line = io_str_read(fptr, io_gets_str(mrb, fptr, &args));
 
     if (mrb_nil_p(line)) return ary;
     mrb_ary_push(mrb, ary, line);
+    mrb_gc_arena_restore(mrb, ai);
   }
 }
 
@@ -2867,6 +3394,7 @@ io_set_autoclose(mrb_state *mrb, mrb_value io)
   mrb_bool b;
 
   mrb_get_args(mrb, "b", &b);
+  mrb_check_frozen(mrb, mrb_obj_ptr(io));
   fptr->close_fd = b;
   fptr->close_fd2 = b;
   return mrb_bool_value(b);
@@ -2895,16 +3423,20 @@ io_autoclose_p(mrb_state *mrb, mrb_value io)
 static const mrb_mt_entry io_rom_entries[] = {
   MRB_MT_ENTRY(io_init,              MRB_SYM(initialize), MRB_ARGS_ARG(1,2)),
   MRB_MT_ENTRY(io_init_copy, MRB_SYM(initialize_copy), MRB_ARGS_REQ(1) | MRB_MT_PRIVATE),
+  MRB_MT_ENTRY(io_reopen,            MRB_SYM(reopen),        MRB_ARGS_ARG(1,2)),
   MRB_MT_ENTRY(io_isatty,            MRB_SYM(isatty),        MRB_ARGS_NONE()),
   MRB_MT_ENTRY(io_eof,               MRB_SYM_Q(eof),         MRB_ARGS_NONE()),  /* 15.2.20.5.6 */
   MRB_MT_ENTRY(io_getc,              MRB_SYM(getc),          MRB_ARGS_NONE()),  /* 15.2.20.5.8 */
-  MRB_MT_ENTRY(io_gets,              MRB_SYM(gets), MRB_ARGS_OPT(2)),  /* 15.2.20.5.9 */
+  MRB_MT_ENTRY(io_gets,              MRB_SYM(gets), MRB_ARGS_OPT(2) | MRB_ARGS_KEY(1,0)),  /* 15.2.20.5.9 */
   MRB_MT_ENTRY(io_read,              MRB_SYM(read), MRB_ARGS_OPT(2)),  /* 15.2.20.5.14 */
   MRB_MT_ENTRY(io_readchar,          MRB_SYM(readchar),      MRB_ARGS_NONE()),  /* 15.2.20.5.15 */
-  MRB_MT_ENTRY(io_readline,          MRB_SYM(readline), MRB_ARGS_OPT(2)),  /* 15.2.20.5.16 */
-  MRB_MT_ENTRY(io_readlines,         MRB_SYM(readlines), MRB_ARGS_OPT(2)),  /* 15.2.20.5.17 */
+  MRB_MT_ENTRY(io_readline,          MRB_SYM(readline), MRB_ARGS_OPT(2) | MRB_ARGS_KEY(1,0)),  /* 15.2.20.5.16 */
+  MRB_MT_ENTRY(io_readlines,         MRB_SYM(readlines), MRB_ARGS_OPT(2) | MRB_ARGS_KEY(1,0)),  /* 15.2.20.5.17 */
   MRB_MT_ENTRY(io_binmode,           MRB_SYM(binmode),       MRB_ARGS_NONE()),
   MRB_MT_ENTRY(io_binmode_p,         MRB_SYM_Q(binmode),     MRB_ARGS_NONE()),
+  MRB_MT_ENTRY(io_external_encoding, MRB_SYM(external_encoding), MRB_ARGS_NONE()),
+  MRB_MT_ENTRY(io_internal_encoding, MRB_SYM(internal_encoding), MRB_ARGS_NONE()),
+  MRB_MT_ENTRY(io_set_encoding,      MRB_SYM(set_encoding),  MRB_ARGS_ARG(1,1) | MRB_ARGS_KEY(0,1)),
   MRB_MT_ENTRY(io_sync,              MRB_SYM(sync),          MRB_ARGS_NONE()),  /* 15.2.20.5.18 */
   MRB_MT_ENTRY(io_set_sync,          MRB_SYM_E(sync), MRB_ARGS_REQ(1)),  /* 15.2.20.5.19 */
   MRB_MT_ENTRY(io_sysread,           MRB_SYM(sysread), MRB_ARGS_ARG(1,1)),

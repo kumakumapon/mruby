@@ -45,6 +45,56 @@ class Array
 
   ##
   # call-seq:
+  #   array.collect {|element| ... } -> new_array
+  #   array.collect -> new_enumerator
+  #
+  # Calls the given block for each element of `self`
+  # and returns the results in a new array.
+  #
+  # Enumerable has it too, and takes several values from `each` at a time,
+  # which an array never gives.
+  def collect(&block)
+    return to_enum(:collect) unless block
+
+    ary = []
+    idx = 0
+    while idx < length
+      ary << yield(self[idx])
+      idx += 1
+    end
+    ary
+  end
+
+  ##
+  # call-seq:
+  #   array.map {|element| ... } -> new_array
+  #   array.map -> new_enumerator
+  #
+  # Alias for collect
+  alias map collect
+
+  ##
+  # call-seq:
+  #   array.select {|element| ... } -> new_array
+  #   array.select -> new_enumerator
+  #
+  # Returns a new array of the elements for which the block returns a
+  # truthy value.
+  def select(&block)
+    return to_enum(:select) unless block
+
+    ary = []
+    idx = 0
+    while idx < length
+      elem = self[idx]
+      ary << elem if yield(elem)
+      idx += 1
+    end
+    ary
+  end
+
+  ##
+  # call-seq:
   #   array.collect! {|element| ... } -> self
   #   array.collect! -> new_enumerator
   #
@@ -57,11 +107,11 @@ class Array
     return to_enum(:collect!) unless block
     # An empty array assigns no element below, so nothing else on this path
     # asks whether the receiver may be written to.
-    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
+    __check_frozen
 
     idx = 0
-    len = size
-    while idx < len
+    # The block may change the size of the array.
+    while idx < size
       self[idx] = yield(self[idx])
       idx += 1
     end
@@ -88,7 +138,8 @@ class Array
   # With a block, the block orders each pair of elements as it does for
   # `Array#sort!`, which states what the block is to return.
   def sort(&block)
-    self.dup.sort!(&block)
+    # Not `dup`, which would answer an instance of the receiver's subclass.
+    [*self].sort!(&block)
   end
 
   ##

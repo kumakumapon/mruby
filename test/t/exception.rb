@@ -65,6 +65,71 @@ end
 
 # Not ISO specified
 
+assert('Exception#==') do
+  e = RuntimeError.new('a')
+  assert_true e == e
+  assert_true e == e.dup
+  assert_true e == RuntimeError.new('a')
+  assert_true RuntimeError.new == RuntimeError.new
+  assert_true [e] == [RuntimeError.new('a')]
+
+  assert_false e == RuntimeError.new('b')
+  assert_false e == StandardError.new('a')
+  assert_false e == 'a'
+  assert_false RuntimeError.new == RuntimeError.new('RuntimeError')
+
+  f = RuntimeError.new('a')
+  f.set_backtrace(['x:1'])
+  assert_false e == f
+  e.set_backtrace(['x:1'])
+  assert_true e == f
+  e.set_backtrace(['x:2'])
+  assert_false e == f
+end
+
+assert('Exception#set_backtrace with nil') do
+  e = RuntimeError.new('a')
+  e.set_backtrace(RuntimeError.new('b').backtrace)
+  assert_nil e.backtrace
+
+  # takes a backtrace away, and raise records a new one
+  e.set_backtrace(['x:1'])
+  assert_nil e.set_backtrace(nil)
+  assert_nil e.backtrace
+  begin
+    raise e
+  rescue => e
+  end
+  assert_kind_of Array, e.backtrace
+  assert_not_include e.backtrace, 'x:1'
+end
+
+assert('Exception#set_backtrace with nil after the backtrace was read') do
+  e = RuntimeError.new('a')
+  begin
+    raise e
+  rescue => e
+  end
+  # what was read is kept, and must not come back
+  e.backtrace << 'x:1'
+
+  e.set_backtrace(nil)
+  assert_nil e.backtrace
+  begin
+    raise e
+  rescue => e
+  end
+  assert_kind_of Array, e.backtrace
+  assert_not_include e.backtrace, 'x:1'
+end
+
+assert('Exception frozen mutation') do
+  e = RuntimeError.new('a').freeze
+  assert_raise(FrozenError) { e.__send__(:initialize, 'b') }
+  assert_raise(FrozenError) { e.set_backtrace(['x:1']) }
+  assert_raise(FrozenError) { e.set_backtrace(nil) }
+end
+
 assert('Exception 1') do
 r=begin
     1+1
@@ -352,10 +417,33 @@ assert('Exception 19') do
   assert_equal [true, true], Class4Exception19.new.a
 end
 
+assert('Exception#message and #inspect with to_s overridden') do
+  c = Class.new(StandardError) do
+    def to_s; "<#{super}>"; end
+  end
+  assert_equal "<a>", c.new("a").message
+  assert_include c.new("a").inspect, ": <a>>"
+  begin
+    raise c, "b"
+  rescue => e
+    assert_equal "<b>", e.message
+  end
+
+  empty = Class.new(StandardError) { def to_s; ""; end }
+  assert_equal "", empty.new("a").message
+  assert_equal empty.to_s, empty.new("a").inspect
+
+  # message is overridden apart from to_s
+  d = Class.new(StandardError) { def message; "m"; end }
+  assert_equal "a", d.new("a").to_s
+  assert_include d.new("a").inspect, ": a>"
+end
+
 assert('Exception#inspect') do
   assert_equal "Exception", Exception.new.inspect
   assert_equal "Exception", Exception.new("").inspect
   assert_equal "#<Exception: error!>", Exception.new("error!").inspect
+  assert_equal '#<Exception:"a\nb\"">', Exception.new("a\nb\"").inspect
 end
 
 assert('Exception#backtrace') do
@@ -385,6 +473,48 @@ def backtrace_available?
     return false if exception.backtrace.empty?
     not exception.backtrace[0].include?("unknown")
   end
+end
+
+assert('rescue asks a class or module with a `===` of its own') do
+  temporary = Module.new { def self.===(e) = e.message[0, 9] == "temporary" }
+  strict = Class.new(StandardError) { def self.===(e) = e.class == self && :yes }
+  try = lambda do |*args|
+    raise(*args)
+  rescue temporary
+    :temporary
+  rescue strict
+    :strict
+  rescue => e
+    e.message
+  end
+
+  assert_equal :temporary, try.call("temporary outage")
+  assert_equal :temporary, try.call(strict, "temporary")
+  assert_equal :strict, try.call(strict, "gone")
+  assert_equal "gone", try.call(Class.new(strict), "gone")
+
+  # what `===` raises takes the place of the exception
+  broken = Module.new { def self.===(e) = raise(TypeError, "in ===") }
+  assert_raise_with_message(TypeError, "in ===") do
+    begin
+      raise "x"
+    rescue broken
+      flunk
+    end
+  end
+
+  # the call can move the stack the frame lives on
+  deep = Module.new do
+    def self.down(n) = n == 0 || [down(n - 1), 1, 2, 3, 4, 5, 6, 7, 8, 9][0]
+    def self.===(e) = down(30)
+  end
+  a, b = 1, 2
+  r = begin
+    raise "x"
+  rescue deep => e
+    [a, b, e.message]
+  end
+  assert_equal [1, 2, "x"], r
 end
 
 assert('GC in rescue') do
@@ -422,6 +552,56 @@ assert('Method call in rescue') do
     assert_equal("#{__FILE__}:#{line}",
                  exception.backtrace.first)
   end
+end
+
+assert('the line of a call written over several lines') do
+  skip "backtrace isn't available" unless backtrace_available?
+  # lines from the start of the block to the call that raised
+  at = lambda do |from, &blk|
+    begin
+      blk.call
+    rescue NoMethodError, TypeError => e
+      e.backtrace[0][(__FILE__.size + 1)..-1].to_i - from
+    end
+  end
+  o = Object.new
+  def o.me; self; end
+
+  # the line of the method name, not the one of the last argument
+  assert_equal 1, at.call(__LINE__) {
+    o.no_such_method(
+      1,
+      2
+    )
+  }
+  # and not the one the receiver starts on
+  assert_equal 3, at.call(__LINE__) {
+    o
+      .me
+      .no_such_method
+  }
+  assert_equal 1, at.call(__LINE__) {
+    1 +
+      nil
+  }
+  assert_equal 2, at.call(__LINE__) {
+    x = 1
+    x +=
+      nil
+  }
+  # the line of the target of a multiple assignment, not the one of a value
+  # or of an index
+  assert_equal 2, at.call(__LINE__) {
+    x,
+    o.no_such_writer = 1,
+      2
+  }
+  assert_equal 1, at.call(__LINE__) {
+    1[
+      0
+    ], x = 1,
+      2
+  }
 end
 
 assert('break value from begin/rescue/ensure in while loop') do
@@ -464,6 +644,55 @@ assert('next inside rescue continues the loop') do
     end
   end
   assert_equal 300, v
+end
+
+assert('retry in an else clause') do
+  # it retries the begin whose rescue clause it is in, not its own begin
+  a = []
+  n = 0
+  begin
+    a << :body
+    raise 'a' if n < 2
+  rescue
+    begin
+      a << :inner
+      n += 1
+    rescue
+      a << :unreachable
+    else
+      retry if n < 3
+    end
+    a << :after
+  end
+  assert_equal [:body, :inner, :body, :inner, :body], a
+
+  # the ensure clauses on the way run
+  a = []
+  n = 0
+  begin
+    a << :body
+    raise 'a' if n < 2
+  rescue
+    begin
+      n += 1
+    rescue
+      a << :unreachable
+    else
+      begin
+        a << :else
+      rescue
+        a << :unreachable
+      else
+        retry if n < 3
+      ensure
+        a << :ensure
+      end
+    ensure
+      a << :ensure2
+    end
+    a << :after
+  end
+  assert_equal [:body, :else, :ensure, :ensure2, :body, :else, :ensure, :ensure2, :body], a
 end
 
 assert('$! names the exception a rescue clause is running') do
@@ -961,6 +1190,89 @@ assert('Exception#cause stays off what every SystemStackError shares') do
   assert_nil e.cause
 end
 
+assert('SystemStackError keeps its message across GC') do
+  GC.start
+  2.times do
+    msg, frozen = 1.times do
+      begin
+        exc_cause_overflow
+      rescue SystemStackError => e
+        e.backtrace
+        break [e.message, e.message.frozen?]
+      end
+    end
+    assert_equal "stack level too deep", msg
+    assert_true frozen
+    GC.start
+  end
+end
+
+class SystemStackError
+  def __gc_gray_test_tag; @__gc_gray_test_tag; end
+  def __gc_gray_test_tag=(v); @__gc_gray_test_tag = v; end
+end
+
+assert('SystemStackError held in a container during incremental GC keeps backtrace and ivars') do
+  origin_gen = GC.generational_mode
+  origin_limit = GC.step_limit
+  origin_thresh = GC.malloc_threshold
+  begin
+    keep = Array.new(200) { [Object.new] }
+    GC.generational_mode = false
+    GC.step_limit = 1
+    GC.malloc_threshold = 4096
+    GC.start
+
+    # Advance one byte-triggered step into MRB_GC_STATE_MARK while gc_debt
+    # still has >= 1024 objects of credit so small allocations below do not
+    # step (under MRB_GC_STRESS every allocation runs a full GC instead).
+    "x" * 8192
+
+    box = 1.times do
+      begin
+        exc_cause_overflow
+      rescue SystemStackError => e
+        e.set_backtrace(["kept:1"])
+        e.__gc_gray_test_tag = :alive
+        break [e]
+      end
+    end
+    1.times do
+      a = b = c = d = nil
+      [a, b, c, d]
+    end
+
+    # Finish the in-progress mark (runs final_marking_phase) and sweep.
+    GC.step_limit = 0
+    4.times { "x" * 8192 }
+
+    assert_equal 200, keep.size
+    assert_equal ["kept:1"], box[0].backtrace
+    assert_equal :alive, box[0].__gc_gray_test_tag
+
+    # Once the container is dropped, the next GC still clears ivars (#5789).
+    box = nil
+    1.times do
+      a = b = c = d = nil
+      [a, b, c, d]
+    end
+    GC.start
+    tag_after = 1.times do
+      begin
+        exc_cause_overflow
+      rescue SystemStackError => e
+        break e.__gc_gray_test_tag
+      end
+    end
+    assert_nil tag_after
+  ensure
+    GC.malloc_threshold = origin_thresh
+    GC.step_limit = origin_limit
+    GC.generational_mode = origin_gen
+    GC.start
+  end
+end
+
 assert('Kernel#raise with cause: leaves a frozen exception as it is') do
   f = RuntimeError.new("f").freeze
   e = begin
@@ -986,4 +1298,80 @@ assert('Exception#dup and #clone keep the message and the backtrace') do
   e2.set_backtrace(["a:1"])
   assert_equal "set", e2.dup.message
   assert_equal ["a:1"], e2.dup.backtrace
+end
+
+assert('Exception with nil for the message') do
+  assert_equal 'StandardError', StandardError.new(nil).message
+  assert_equal 'StandardError', StandardError.new('a').exception(nil).message
+  assert_equal 'NameError', NameError.new.message
+  assert_equal 'NoMethodError', NoMethodError.new.message
+  e = assert_raise(NameError) { raise NameError }
+  assert_equal 'NameError', e.message
+  e = assert_raise(RuntimeError) { raise RuntimeError, nil }
+  assert_equal 'RuntimeError', e.message
+
+  assert_equal '', StandardError.new('').message
+  assert_equal 'false', StandardError.new(false).message
+end
+
+assert('rescue => attribute or element') do
+  o = Class.new do
+    attr_accessor :e
+    def run; begin; raise 'self'; rescue => self.e; end; end
+  end.new
+  begin; raise 'attribute'; rescue => o.e; end
+  assert_equal 'attribute', o.e.message
+  o.run
+  assert_equal 'self', o.e.message
+
+  h = {}
+  begin; raise 'element'; rescue => h[:a]; end
+  begin; raise 'splat'; rescue TypeError; rescue => h[*[:b]]; end
+  assert_equal ['element', 'splat'], h.values.map(&:message)
+end
+
+assert('raise calls exception') do
+  raised = ->(*args) do
+    begin
+      raise(*args)
+    rescue Exception => e
+      [e.class, e.message]
+    end
+  end
+
+  # an object that is not an exception
+  o = Object.new
+  def o.exception(*args) ArgumentError.new("from #{args.inspect}"); end
+  assert_equal [ArgumentError, 'from []'], raised.(o)
+  assert_equal [ArgumentError, 'from ["m"]'], raised.(o, 'm')
+  assert_equal [ArgumentError, 'from [nil]'], raised.(o, nil)
+
+  # a class and an instance that override it
+  c = Class.new(StandardError) do
+    def self.exception(*args) ArgumentError.new("class #{args.inspect}"); end
+    def exception(*args) ArgumentError.new("object #{args.inspect}"); end
+  end
+  assert_equal [ArgumentError, 'class []'], raised.(c)
+  assert_equal [ArgumentError, 'class ["m"]'], raised.(c, 'm')
+  assert_equal [ArgumentError, 'object []'], raised.(c.new)
+  assert_equal [ArgumentError, 'object ["m"]'], raised.(c.new, 'm')
+
+  # the exception itself without a message, a copy with one
+  e = RuntimeError.new('a')
+  assert_same e, (begin; raise e; rescue => x; x; end)
+  copy = (begin; raise e, 'b'; rescue => x; x; end)
+  assert_not_same e, copy
+  assert_equal ['a', 'b'], [e.message, copy.message]
+  # nil is a message that was given
+  assert_equal [RuntimeError, 'RuntimeError'], raised.(e, nil)
+end
+
+assert('raise with what is not an exception') do
+  [Object, Class, Module.new, Object.new, 1, nil].each do |x|
+    assert_raise_with_message(TypeError, 'exception class/object expected') { raise x }
+    assert_raise_with_message(TypeError, 'exception class/object expected') { raise x, 'm' }
+  end
+  o = Object.new
+  def o.exception(*) 1; end
+  assert_raise_with_message(TypeError, 'exception object expected') { raise o }
 end

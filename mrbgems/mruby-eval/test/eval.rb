@@ -418,6 +418,43 @@ assert('symbol GC keeps the names in a backtrace') do
   assert_equal "symbol-gc-backtrace-file.rb:1:in symbol_gc_backtrace_method", e.backtrace[0]
 end
 
+assert('a program can hold more names than MRB_SYMBOL_MAX') do
+  stress
+  # The limit is for the symbols a program makes at run time. The names in the
+  # code do not count, neither while it is loaded nor once it has been, held by
+  # the code or, as the name of a method, by the class.
+  n = 1400   # with three names each
+  c = Class.new
+  c.class_eval((0...n).map { |i|
+    "def method_in_a_long_program_#{i}(arg_in_a_long_program_#{i}) = :value_in_a_long_program_#{i}\n"
+  }.join)
+  GC.start
+  o = c.new
+  assert_equal "value_in_a_long_program_0", o.method_in_a_long_program_0(1).to_s
+  assert_equal "value_in_a_long_program_1399", o.method_in_a_long_program_1399(1).to_s
+
+  made = (0...100).map { |i| "made-by-a-long-program-#{i}".to_sym }
+  assert_equal "made-by-a-long-program-99", made.last.to_s
+end
+
+assert('names in code load while a program holds MRB_SYMBOL_MAX symbols') do
+  stress
+  kept = []
+  begin
+    10000.times { |i| kept << "kept-at-the-limit-#{i}".to_sym }
+    skip 'no symbol limit in this build'
+  rescue RuntimeError
+  end
+
+  # They are not counted, so that they neither run into the limit nor start a
+  # symbol GC for each new one, as one more `to_sym` does.
+  count = GC.stat[:dynamic_symbol_count]
+  names = eval("[" + (0...500).map { |i| ":name_in_code_at_the_limit_#{i}" }.join(",") + "]", nil, "at_the_limit.rb")
+  assert_equal "name_in_code_at_the_limit_499", names.last.to_s
+  assert_equal count, GC.stat[:dynamic_symbol_count]
+  assert_raise(RuntimeError) { "one-more-at-the-limit".to_sym }
+end
+
 assert('eval in a scope whose locals are named after a presym literal') do
   # An anonymous rest parameter is recorded under the local name `*`, which is
   # also one of the compiler's presym literals. Parsing the eval interns the
@@ -939,6 +976,27 @@ assert('eval of a multiple assignment with more post-splat targets than fit') do
   assert_raise(SyntaxError) { eval(masgn.call(256)) }
 end
 
+assert('`def obj.x` is public after more blocks than an operand holds') do
+  # The index of the method body does not fit OP_SDEF then, and the method is
+  # defined with OP_SCLASS, OP_METHOD and OP_DEF instead.
+  blocks = "proc{};" * 256
+
+  c = eval("Class.new { #{blocks} private; def self.a; :a; end; def b; end }")
+  assert_equal :a, c.a
+  assert_raise(NoMethodError) { c.new.b }
+
+  m = eval("Module.new { #{blocks} module_function; def self.a; :a; end; def b; :b; end }")
+  assert_equal :a, m.a
+  assert_equal :b, m.b
+  assert_false m.singleton_class.respond_to?(:a)
+
+  # a `private` in the body of `class << self` still applies
+  c = Class.new
+  c.class_eval("class << self; #{blocks} private; def a; :a; end; public; def b; a; end; end")
+  assert_raise(NoMethodError) { c.a }
+  assert_equal :a, c.b
+end
+
 assert('eval of a local variable whose name is too long for a symbol') do
   # The lv table is dumped with a 16-bit name length, and every lv name is
   # interned into an mrb_sym, which refuses 0xffff bytes and up. A name that
@@ -964,4 +1022,55 @@ assert('eval with a filename too long for a symbol') do
   assert_raise_with_message(ArgumentError, "filename too long") { eval("1", nil, file) }
   assert_raise_with_message(ArgumentError, "filename too long") { eval("1", binding, file) }
   assert_equal 1, eval("1", binding, "f" * 0xfffe)
+end
+
+eval_lvar_outside_the_body = 1
+class EvalAfterBareVisibility
+  inner = 2
+  private
+  R1 = eval("inner")
+  R2 = (eval("eval_lvar_outside_the_body") rescue :none)
+end
+
+assert('eval in a class body that wrote a bare visibility sees the body\'s locals only') do
+  # The body is given its own frame's env to keep the visibility in, and is
+  # still where a walk for local variables ends.
+  assert_equal 2, EvalAfterBareVisibility::R1
+  assert_equal :none, EvalAfterBareVisibility::R2
+end
+
+assert('eval in the body of a for loop') do
+  # The body is a block that `for` makes and Ruby code does not see. It has no
+  # locals of its own, so the string has to find the ones around the loop.
+  def eval_in_for(ary)
+    a = 1
+    seen = []
+    for i in ary
+      b = i * 2
+      seen << eval("[a, i, b]")
+      eval("a += i")
+    end
+    seen << a
+  end
+  assert_equal [[1, 10, 20], [11, 20, 40], 31], eval_in_for([10, 20])
+
+  def eval_in_nested_for
+    a = 1
+    seen = []
+    for i, j in [[2, 3]]
+      for k in [4]
+        [5].each { |l| seen << eval("[a, i, j, k, l]") }
+      end
+    end
+    seen
+  end
+  assert_equal [[1, 2, 3, 4, 5]], eval_in_nested_for
+
+  def eval_in_for_without_a_local
+    for @eval_in_for in [1]
+      a = 2
+      return eval("[@eval_in_for, a]")
+    end
+  end
+  assert_equal [1, 2], eval_in_for_without_a_local
 end

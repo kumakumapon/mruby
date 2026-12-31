@@ -126,6 +126,55 @@ assert('super forwards the keyword arguments at their current values') do
   assert_equal [1, {c: 2}], anon.new.rest(a: 1, c: 2)
 end
 
+assert('recursion with rest and keyword parameters') do
+  # used to overflow the arena under MRB_GC_FIXED_ARENA
+  o = Class.new {
+    def foo(n, *a, k: 0); n == 0 ? [a, k] : foo(n - 1, n, k: n); end
+  }.new
+  assert_equal [[1], 1], o.foo(50)
+end
+
+assert('super after an assignment to the rest parameter') do
+  # what is passed is `*args` with the value args has then
+  base = Class.new { def foo(*a); a; end }
+  args = [1, 2]
+  assert_equal [1], Class.new(base) { def foo(*a); a = a.first; super; end }.new.foo(*args)
+  assert_equal [1, 5, 6, 7, 3], Class.new(base) {
+    def foo(x, *a, y); a = 5..7; super; end
+  }.new.foo(1, 2, 3)
+  assert_equal ["s"], Class.new(base) {
+    def foo(*a); a = "s"; [0].map { super }.first; end
+  }.new.foo(*args)
+
+  # to_a that needs more of the stack; not so deep that it overflows the arena
+  # under MRB_GC_FIXED_ARENA
+  deep = Class.new do
+    def fill(n, *a, k: 0); n == 0 ? [8, 9] : fill(n - 1, 1, 2, 3, 4, 5, 6, 7, k: 8); end
+    def to_a; fill(20); end
+  end
+  assert_equal [1, 8, 9, 3], Class.new(base) {
+    def foo(x, *a, y); a = a[0].new; super; end
+  }.new.foo(1, deep, 3)
+  assert_equal [1, 8, 9, 3], Class.new(base) {
+    def foo(x, *a, y); a = a[0].new; [0].map { super }.first; end
+  }.new.foo(1, deep, 3)
+
+  # to_a that assigns to the other parameters
+  assert_equal [1, 8, 9, 30], Class.new(base) {
+    def foo(x, *a, y)
+      a = Class.new { define_method(:to_a) { x = 10; y = 30; [8, 9] } }.new
+      super
+    end
+  }.new.foo(1, 2, 3)
+  r = Class.new(base) {
+    def foo(*a)
+      a = Class.new { define_method(:to_a) { a = nil } }.new
+      super
+    end
+  }.new.foo(1)
+  assert_equal [1, true], [r.size, r[0].respond_to?(:to_a)]
+end
+
 assert('super in a block in a define_method body made by another method') do
   # the body closed over the defining method's env; a block in it must take
   # the name of the method being run, not that of the one that defined it
@@ -137,6 +186,54 @@ assert('super in a block in a define_method body made by another method') do
     make(:foo)
   end
   assert_equal :base, sub.new.foo
+end
+
+assert('super in a block given to instance_eval') do
+  # the block runs under the singleton class of its receiver, but super goes
+  # up from the class of the method the block is written in
+  base = Class.new do
+    def foo(*a, k: 0, &b); [a, k, b && b.call]; end
+    def self.bar; :base; end
+  end
+  sub = Class.new(base) do
+    def foo(*a, k: 0, &b); instance_eval { super }; end
+    def self.bar; instance_eval { [:sub, super()] }; end
+  end
+  assert_equal [[1, 2], 3, :b], sub.new.foo(1, 2, k: 3) { :b }
+  assert_equal [:sub, :base], sub.bar
+
+  # a block in the block, two levels of it, a lambda that outlives the method
+  assert_equal [[1], 0, nil], Class.new(sub) {
+    def foo(a); instance_eval { [a].map { |x| instance_eval { super(x) } }.first }; end
+  }.new.foo(1)
+  assert_equal [[4], 0, nil], Class.new(sub) {
+    def foo(a); instance_eval { -> { super(a) } }; end
+  }.new.foo(4).call
+
+  # a method made by define_method is where the search ends
+  made = Class.new(base) do
+    def self.foo(name); define_method(name) { |x| instance_eval { super(x) } }; end
+    foo(:foo)
+  end
+  assert_equal [[5], 0, nil], made.new.foo(5)
+
+  # another receiver has to be one the method could be called on
+  other = Class.new(base) do
+    def foo(o); o.instance_eval { super(6) }; end
+  end
+  assert_equal [[6], 0, nil], other.new.foo(other.new)
+  assert_raise(TypeError) { other.new.foo(base.new) }
+
+  # an Integer has no singleton class to run the block under
+  assert_raise(TypeError) { Class.new(base) { def foo; 5.instance_eval { super }; end }.new.foo }
+  assert_raise(TypeError) { Class.new(base) { def foo; 5.instance_eval { super() }; end }.new.foo }
+
+  asks = Class.new(base) do
+    def foo; instance_eval { defined?(super) }; end
+    def baz; instance_eval { defined?(super) }; end
+  end
+  assert_equal 'super', asks.new.foo
+  assert_nil asks.new.baz
 end
 
 assert('super forwards from a scope that has closed') do
@@ -356,6 +453,77 @@ assert('local variable or/and-assignment yields its value') do
   assert_equal 5, outer
 end
 
+assert('operator assignment to a constant in a path') do
+  m = Module.new
+  m::A ||= 1
+  assert_equal 1, m::A
+  m::A ||= 2
+  assert_equal 1, m::A
+  m::A &&= 3
+  assert_equal 3, m::A
+  m::A += 4
+  assert_equal 7, m::A
+
+  # nil and false are assigned over by ||= and left alone by &&=
+  m::B = nil
+  assert_nil (m::B &&= 1)
+  assert_nil m::B
+  assert_equal [0, 2, 3], [0, (m::B ||= 2), 3]
+  assert_equal [2, 5, 9], [m::B, (m::B += 3), (m::B &&= 9)]
+
+  # the module is evaluated once
+  count = 0
+  get = -> { count += 1; m }
+  get.call::C ||= [1]
+  get.call::C ||= raise
+  get.call::C += [2]
+  assert_equal [3, [1, 2]], [count, m::C]
+
+  ::OpAssignTopLevel ||= 1
+  ::OpAssignTopLevel += 1
+  assert_equal 2, OpAssignTopLevel
+
+  # only ||= takes a missing constant
+  assert_raise(NameError) { m::Missing &&= 1 }
+  assert_raise(NameError) { m::Missing += 1 }
+  assert_raise(NameError) { m::Missing::D ||= 1 }
+  assert_raise(TypeError) { 5::D ||= 1 }
+end
+
+assert('constant in a path as an assignment target') do
+  m = Module.new
+  m::A, b = 1, 2
+  assert_equal [1, 2], [m::A, b]
+  a, m::B = [3, 4]
+  assert_equal [3, 4], [a, m::B]
+  a, *m::C, b = 5, 6, 7, 8
+  assert_equal [5, [6, 7], 8], [a, m::C, b]
+  a, (m::D, *m::E) = 1, [2, 3, 4]
+  assert_equal [1, 2, [3, 4]], [a, m::D, m::E]
+
+  # the value of the whole assignment
+  assert_equal [0, [1, 2], 3], [0, (m::F, m::G = 1, 2), 3]
+  assert_equal [1, 2], [m::F, m::G]
+
+  ::PathTargetTopLevel, a = 9, 10
+  assert_equal [9, 10], [PathTargetTopLevel, a]
+
+  begin
+    raise 'path target'
+  rescue => m::H
+    e = $!
+  end
+  assert_equal 'path target', m::H.message
+  assert_same e, m::H
+
+  for m::I in [1] do a = m::I end
+  assert_equal [1, 1], [m::I, a]
+  for a, m::J in [[2, 3]] do end
+  assert_equal [2, 3], [a, m::J]
+
+  assert_raise(TypeError) { 5::K, a = 1, 2 }
+end
+
 assert('attribute or/and-assignment persists the write in a value context') do
   acc = Class.new { attr_accessor :x }
 
@@ -448,6 +616,46 @@ assert('redo', '11.5.2.4.5') do
     [x, rest, y, z, w, o, k]
   }.call(1, [5, 6], 7, 2, 3, 4)
   assert_equal [31, [2, 3], 4, 8, 6, 10, 4], r
+
+  # redo leaves an ensure that the block body begins with
+  a = []
+  n = 0
+  1.times do
+    begin
+      n += 1
+      redo if n < 3
+    ensure
+      a.push n
+    end
+  end
+  assert_equal [1, 2, 3], a
+
+  a = []
+  n = 0
+  1.times do
+    n += 1
+    redo if n < 3
+  ensure
+    a.push n
+  end
+  assert_equal [1, 2, 3], a
+
+  a = []
+  n = 0
+  1.times do
+    begin
+      begin
+        n += 1
+        raise "x" if n == 2
+        redo if n < 4
+      ensure
+        a.push n
+      end
+    rescue
+      retry
+    end
+  end
+  assert_equal [1, 2, 3, 4], a
 end
 
 assert('Abbreviated variable assignment', '11.4.2.3.2') do
@@ -640,6 +848,11 @@ assert('Splat without assignment') do
   * = [0]
   a, * = [1, 2]
   assert_equal 1, a
+
+  # nothing else in these blocks takes a register past the values
+  assert_equal 1, Proc.new { b, * = 1, 2, 3; b }.call
+  assert_equal 3, Proc.new { *, b = 1, 2, 3; b }.call
+  assert_equal [1, 4], Proc.new { b, *, c = 1, 2, 3, 4; [b, c] }.call
 end
 
 assert('multiple assignment (rest)') do
@@ -1847,6 +2060,32 @@ assert('pattern matching - alternative patterns') do
   assert_equal :matched, result
 end
 
+assert('pattern matching - an alternative nested on the left of another') do
+  # the first choice of the inner alternation matches; the JMPNOT->JMPIF
+  # peephole on the outer `|` used to send that success to the right side
+  m = ->(v) do
+    case v
+    in (2 | 5) | 7 then :paren
+    in [1 | 2] | 7 then :array
+    in {b: 1 | 2} | {age: 3} then :hash
+    in ((8 | 9) | 10) | 11 then :deep
+    else :none
+    end
+  end
+  assert_equal :paren, m.(2)
+  assert_equal :paren, m.(5)
+  assert_equal :paren, m.(7)
+  assert_equal :array, m.([1])
+  assert_equal :array, m.([2])
+  assert_equal :hash, m.({b: 1})
+  assert_equal :hash, m.({age: 3})
+  assert_equal :deep, m.(8)
+  assert_equal :deep, m.(9)
+  assert_equal :deep, m.(11)
+  assert_equal :none, m.(3)
+  assert_equal :none, m.([3])
+end
+
 assert('pattern matching - pin operator') do
   x = 1
   # pin matches exact value
@@ -1932,6 +2171,13 @@ assert('pattern matching - one-line =>') do
   assert_equal 1, first
   assert_equal [2, 3], middle
   assert_equal 4, last
+end
+
+assert('pattern matching - => binding a local that is then returned') do
+  # MATCHERR uses a register of its own; the method has to reserve it
+  m = ->(a) { a => x; x }
+  assert_equal(1, m.call(1))
+  assert_equal([2], [2].map { |a| a => x; x })
 end
 
 assert('pattern matching - NoMatchingPatternError') do
@@ -3355,6 +3601,19 @@ assert('case/in - an alternation after a pattern that compiles to a plain jump')
   end
 end
 
+assert('case/in - an array literal, self, __LINE__ and __FILE__') do
+  # Each of these parsed, and then failed to match whatever it was given.
+  assert_equal :words, (case ["a", "b"]; in %w[a b] then :words; else :other; end)
+  assert_equal :other, (case ["a", "c"]; in %w[a b] then :words; else :other; end)
+  assert_equal :symbols, (case { k: [:a] }; in { k: %i[a] } then :symbols; else :other; end)
+
+  assert_equal :self, (case self; in self then :self; else :other; end)
+  assert_equal :other, (case Object.new; in self then :self; else :other; end)
+  assert_true((__LINE__ in __LINE__))
+  assert_false((0 in __LINE__))
+  assert_true((__FILE__ in __FILE__))
+end
+
 assert('case/in - a pattern in parentheses') do
   # Parentheses group a pattern, as around an alternation that is one element
   # of an array pattern. Left unread, every such pattern failed to match.
@@ -3401,4 +3660,80 @@ assert('super(...)') do
     end
   end
   assert_equal [:kept, [[1], {}, nil]], c.new.f(1)
+end
+
+assert('empty double splat to a method with only required arguments') do
+  h = {}
+  o = Class.new do
+    def zero; block_given? ? yield : 0; end
+    def one(a); block_given? ? yield(a) : a; end
+    def two(a, b) = [a, b]
+  end.new
+  assert_equal 0, o.zero(**h)
+  assert_equal :b, o.zero(**h) { :b }
+  assert_equal 1, o.one(1, **h)
+  assert_equal [1], o.one(1, **h) { |x| [x] }
+  assert_equal [1, 2], o.two(1, 2, **h)
+  assert_equal 1, ->(a) { a }.call(1, **h)
+  assert_raise(ArgumentError) { o.one(**h) }
+
+  # a hash with keys is still the last argument
+  assert_equal [1, {k: 2}], o.two(1, **{k: 2})
+  assert_raise(ArgumentError) { o.one(1, **{k: 2}) }
+end
+
+assert('double splat of nil adds nothing') do
+  def splat_nil_rest(*a, **k) = [a, k]
+  def splat_nil_args(*a) = a
+  def splat_nil_opt(a = 1, k: 2) = [a, k]
+  x = nil
+
+  assert_equal [[], {}], splat_nil_rest(**nil)
+  assert_equal [[1], {}], splat_nil_rest(1, **x)
+  assert_equal [[1], {}], splat_nil_rest(*[1], **x)
+  assert_equal [[], {z: 1}], splat_nil_rest(z: 1, **x)
+  assert_equal [[], {z: 1}], splat_nil_rest(**x, z: 1)
+  assert_equal [[], {q: 1}], splat_nil_rest(**x, **{q: 1}, **x)
+  assert_equal [1, 2], splat_nil_opt(**x)
+
+  # no keyword was given, so there is no Hash among the arguments
+  assert_equal [], splat_nil_args(**x)
+  assert_equal [1], splat_nil_args(1, **x)
+
+  h = {a: 1}
+  assert_equal({}, {**x})
+  assert_equal({a: 1, b: 2}, {a: 1, **x, b: 2})
+  copy = {**h, **x}
+  assert_equal h, copy
+  assert_not_same h, copy
+
+  assert_raise(TypeError) { splat_nil_rest(**false) }
+  assert_raise(TypeError) { splat_nil_rest(**1) }
+end
+
+assert('an optional parameter that was not passed is nil in its default') do
+  # its register may hold what the caller put there: the block, the keywords
+  # or a later argument
+  def opt_self(a = a) a; end
+  def opt_read(a = (b = a; 1)) b; end
+  def opt_second(a = 1, b = b) b; end
+  def opt_rest(a = a, *r) a; end
+  def opt_post(a = a, z) [a, z]; end
+  def opt_key(a = a, k: 1) [a, k]; end
+
+  assert_nil opt_self { }
+  assert_nil opt_read { }
+  assert_nil opt_second(5) { }
+  assert_nil opt_rest { }
+  assert_equal [nil, 9], opt_post(9) { }
+  assert_equal [nil, 1], opt_key { }
+  assert_equal [nil, 2], opt_key(k: 2) { }
+  assert_nil ->(a = a) { a }.call { }
+  assert_nil Proc.new { |a = a| a }.call { }
+
+  # or what an earlier call left on the stack
+  def opt_fill(a, b, c, d) d; end
+  def opt_many(a = a, b = b, c = c) [a, b, c]; end
+  opt_fill('a', 'b', 'c', 'd')
+  assert_equal [nil, nil, nil], opt_many
 end

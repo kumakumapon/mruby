@@ -1329,19 +1329,21 @@ mpn_divexact_3(mp_limb *rp, const mp_limb *ap, size_t n)
    * Division by 3 using multiplicative inverse.
    * For mod 2^32: inverse of 3 is 0xAAAAAAAB
    * For mod 2^64: inverse of 3 is 0xAAAAAAAAAAAAAAAB
+   * For mod 2^16: inverse of 3 is 0xAAAB (the 64-bit value truncated)
    * x / 3 = x * inverse (mod 2^bits), with borrow propagation
    */
 #if DIG_SIZE == 32
   const mp_limb inv3 = 0xAAAAAAABUL;
 #else
-  const mp_limb inv3 = 0xAAAAAAAAAAAAAAABULL;
+  const mp_limb inv3 = (mp_limb)0xAAAAAAAAAAAAAAABULL;
 #endif
 
   mp_limb borrow = 0;
   for (size_t i = 0; i < n; i++) {
     mp_limb old_a = ap[i];  /* save before potential in-place overwrite */
     mp_limb a = old_a - borrow;
-    mp_limb q = a * inv3;
+    /* a 16-bit mp_limb promotes to int, where the product can overflow */
+    mp_limb q = (mp_limb)((mp_dbl_limb)a * inv3);
     rp[i] = q;
     /* borrow = (q * 3 > a) ? ceil((q*3 - a) / 2^DIG_SIZE) : 0 */
     /* Simplified: borrow for next iteration */
@@ -5101,7 +5103,7 @@ mpz_sqrt(mpz_ctx_t *ctx, mpz_t *z, mpz_t *x)
  */
 
 /*
- * Compute rho = -n[0]^(-1) mod 2^64 using Newton's method.
+ * Compute rho = -n[0]^(-1) mod 2^DIG_SIZE using Newton's method.
  * This is the Montgomery constant needed for reduction.
  */
 static mp_limb
@@ -5119,12 +5121,15 @@ montgomery_setup(mp_limb n0)
    */
   mp_limb x = 1;
 
-  /* 6 iterations: 1 -> 2 -> 4 -> 8 -> 16 -> 32 -> 64 bits */
+  /* 6 iterations: 1 -> 2 -> 4 -> 8 -> 16 -> 32 -> 64 bits,
+     enough for any DIG_SIZE */
   for (int i = 0; i < 6; i++) {
-    x = x * (2 - n0 * x);  /* Implicit mod 2^64 via overflow */
+    /* mod 2^DIG_SIZE by truncation; mp_dbl_limb keeps a 16-bit mp_limb
+       from promoting to int, where the products can overflow */
+    x = (mp_limb)(x * (2 - (mp_dbl_limb)n0 * x));
   }
 
-  /* Return -x mod 2^64 = negation of modular inverse */
+  /* Return -x mod 2^DIG_SIZE = negation of modular inverse */
   return (mp_limb)0 - x;
 }
 
@@ -5147,7 +5152,7 @@ mpn_montgomery_reduce_inplace(mp_limb *rp, mp_limb *work,
    * Since T < R*n and sum(m_i * B^i * n) < R*n, the total stays < 2*R*n < 2*B^(2k),
    * so carries never exceed work[2k] (at most 1). */
   for (size_t i = 0; i < k; i++) {
-    mp_limb m = work[i] * rho;
+    mp_limb m = (mp_limb)((mp_dbl_limb)work[i] * rho);
     mp_limb carry = mpn_addmul_1(work + i, np, k, m);
 
     for (size_t j = i + k; carry && j <= 2 * k; j++) {
@@ -5380,9 +5385,17 @@ bint_set(mpz_ctx_t *ctx, struct RBigint *b, mpz_t *x)
 }
 
 static struct RBigint*
+bint_alloc(mrb_state *mrb)
+{
+  struct RBigint *b = MRB_OBJ_ALLOC(mrb, MRB_TT_BIGINT, mrb->integer_class);
+  b->frozen = 1;                /* as every Integer is */
+  return b;
+}
+
+static struct RBigint*
 bint_new(mpz_ctx_t *ctx, mpz_t *x)
 {
-  struct RBigint *b = MRB_OBJ_ALLOC(MPZ_MRB(ctx), MRB_TT_BIGINT, MPZ_MRB(ctx)->integer_class);
+  struct RBigint *b = bint_alloc(MPZ_MRB(ctx));
   bint_set(ctx, b, x);
   return b;
 }
@@ -5396,7 +5409,7 @@ bint_new_uint64(mrb_state *mrb, uint64_t u, short sn)
   mpz_from_uint64(&z, buf, u, sn);
   if (MPZ_INT_LIMBS <= RBIGINT_EMBED_SIZE_MAX ||
       z.sz <= RBIGINT_EMBED_SIZE_MAX) {
-    struct RBigint *b = MRB_OBJ_ALLOC(mrb, MRB_TT_BIGINT, mrb->integer_class);
+    struct RBigint *b = bint_alloc(mrb);
     RBIGINT_SET_EMBED_SIZE(b, z.sz);
     RBIGINT_SET_EMBED_SIGN(b, z.sn);
     if (z.sz > 0) {
@@ -5536,7 +5549,7 @@ mrb_bint_new_float(mrb_state *mrb, mrb_float x)
   size_t digs = shift / DIG_SIZE;
   unsigned int bs = (unsigned int)(shift % DIG_SIZE);
 
-  struct RBigint *b = MRB_OBJ_ALLOC(mrb, MRB_TT_BIGINT, mrb->integer_class);
+  struct RBigint *b = bint_alloc(mrb);
   mp_limb *p;
   if (sz <= RBIGINT_EMBED_SIZE_MAX) {
     RBIGINT_SET_EMBED_SIZE(b, sz);
@@ -5778,6 +5791,17 @@ mrb_bint_add(mrb_state *mrb, mrb_value x, mrb_value y)
     return mrb_float_value(mrb,v1+v2);
   }
 #endif
+  /* bint_operand() takes `y` as an Integer, which would cut a Rational */
+#ifdef MRB_USE_RATIONAL
+  if (mrb_type(y) == MRB_TT_RATIONAL) {
+    return mrb_rational_add(mrb, y, x);
+  }
+#endif
+#ifdef MRB_USE_COMPLEX
+  if (mrb_type(y) == MRB_TT_COMPLEX) {
+    return mrb_complex_add(mrb, y, x);
+  }
+#endif
   return bint_add(mrb, x, y, TRUE);
 }
 
@@ -5825,6 +5849,20 @@ mrb_bint_sub(mrb_state *mrb, mrb_value x, mrb_value y)
     return mrb_float_value(mrb,v1-v2);
   }
 #endif
+#ifdef MRB_USE_RATIONAL
+  if (mrb_type(y) == MRB_TT_RATIONAL) {
+    return mrb_rational_sub(mrb, mrb_as_rational(mrb, x), y);
+  }
+#endif
+#ifdef MRB_USE_COMPLEX
+  if (mrb_type(y) == MRB_TT_COMPLEX) {
+#ifdef MRB_COMPLEX_FLOAT_ONLY
+    return mrb_complex_sub(mrb, mrb_complex_new(mrb, mrb_as_float(mrb, x), 0), y);
+#else
+    return mrb_complex_sub(mrb, mrb_complex_new_value(mrb, x, mrb_fixnum_value(0)), y);
+#endif
+  }
+#endif
   return bint_sub(mrb, x, y, TRUE);
 }
 
@@ -5855,6 +5893,16 @@ mrb_bint_mul(mrb_state *mrb, mrb_value x, mrb_value y)
     mrb_float v1 = mrb_bint_as_float(mrb, x);
     mrb_float v2 = mrb_float(y);
     return mrb_float_value(mrb,v1*v2);
+  }
+#endif
+#ifdef MRB_USE_RATIONAL
+  if (mrb_type(y) == MRB_TT_RATIONAL) {
+    return mrb_rational_mul(mrb, y, x);
+  }
+#endif
+#ifdef MRB_USE_COMPLEX
+  if (mrb_type(y) == MRB_TT_COMPLEX) {
+    return mrb_complex_mul(mrb, y, x);
   }
 #endif
   return bint_mul(mrb, x, y, TRUE);
@@ -6543,17 +6591,6 @@ mrb_bint_rshift(mrb_state *mrb, mrb_value x, mrb_int width)
   return bint_shift(mrb, x, FALSE, (mrb_uint)width);
 }
 
-void
-mrb_bint_copy(mrb_state *mrb, mrb_value x, mrb_value y)
-{
-  mpz_t b, temp;
-  MPZ_CTX_INIT(mrb, ctx, pool);
-
-  bint_as_mpz(RBIGINT(y), &b);
-  mpz_init_set(ctx, &temp, &b);
-  bint_set(ctx, RBIGINT(x), &temp);
-}
-
 size_t
 mrb_bint_memsize(mrb_value x)
 {
@@ -6655,6 +6692,41 @@ mrb_bint_bit_length(mrb_value x)
     if (pow2) bits--;
   }
   return bits;
+}
+
+/* The bit at position `pos` of a Bignum read as a two's complement of
+   unlimited width (Ruby's Integer#[]): 0 or 1. `pos` is 64 bits wide for
+   every mrb_int, since a Bignum can have more bits than a 32-bit mrb_int
+   counts. It reads the limb in place and allocates nothing. */
+int
+mrb_bint_bit_at(mrb_value x, uint64_t pos)
+{
+  mpz_t z;
+  size_t n;
+
+  bint_as_mpz(RBIGINT(x), &z);
+  bint_abs_bit_length(&z, &n);
+  if (n == 0) return 0;
+
+  /* above the magnitude: the sign */
+  if (pos / DIG_SIZE >= n) return z.sn < 0;
+
+  size_t idx = (size_t)(pos / DIG_SIZE);
+  mp_limb limb = z.p[idx];
+  if (z.sn < 0) {
+    /* -|x| is ~(|x| - 1). The 1 borrows from this limb only when every
+       limb below it is zero; a zero limb then wraps and borrows on. */
+    mrb_bool borrow = TRUE;
+    for (size_t i = 0; i < idx; i++) {
+      if (z.p[i] != 0) {
+        borrow = FALSE;
+        break;
+      }
+    }
+    if (borrow) limb--;
+    limb = (mp_limb)~limb;
+  }
+  return (int)((limb >> (pos % DIG_SIZE)) & 1);
 }
 
 mrb_int

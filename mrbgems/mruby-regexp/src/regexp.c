@@ -19,10 +19,63 @@
 
 #include <string.h>
 
+#if MRB_REGEXP_CACHE_SIZE > 0
+/* The patterns compiled last. A regexp literal makes a new Regexp each time it
+   is run, and one made of a source and flags found here takes the pattern over
+   instead of compiling it again. A pattern counts the Regexps it belongs to
+   and its place here (`refs`), and the last of them to go frees it. */
+typedef struct {
+  mrb_regexp_pattern *pat;
+  char *source;
+  mrb_int len;
+  uint32_t hash;
+  uint32_t flags;           /* as given to the compile, which may add to them */
+} re_cached;
+
+#define RE_CACHED_BINARY (1U << 31)  /* in `flags`: of a binary String */
+
+typedef struct {
+  re_cached entry[MRB_REGEXP_CACHE_SIZE];
+  unsigned int next;        /* the entry to replace, the oldest one */
+} re_cache;
+
+static void
+re_pattern_release(mrb_state *mrb, mrb_regexp_pattern *pat)
+{
+  if (pat && --pat->refs == 0) mrb_re_free(mrb, pat);
+}
+#endif
+
 /* Regexp data type */
 static void regexp_free(mrb_state *mrb, void *ptr) {
+#if MRB_REGEXP_CACHE_SIZE > 0
+  mrb_regexp_pattern *pat = (mrb_regexp_pattern*)ptr;
+  if (pat && pat->refs == 2 && pat->cached) {
+    /* only the cache is left: keep the program, not what a search needs */
+    mrb_free(mrb, pat->cached_vm);
+    pat->cached_vm = NULL;
+  }
+  re_pattern_release(mrb, pat);
+#else
   mrb_re_free(mrb, (mrb_regexp_pattern*)ptr);
+#endif
 }
+
+#if MRB_REGEXP_CACHE_SIZE > 0
+static void
+re_cache_free(mrb_state *mrb, void *ptr)
+{
+  re_cache *cache = (re_cache*)ptr;
+  if (!cache) return;
+  for (int i = 0; i < MRB_REGEXP_CACHE_SIZE; i++) {
+    re_pattern_release(mrb, cache->entry[i].pat);
+    mrb_free(mrb, cache->entry[i].source);
+  }
+  mrb_free(mrb, cache);
+}
+
+static const struct mrb_data_type re_cache_type = { "Regexp cache", re_cache_free };
+#endif
 
 static mrb_bool re_pattern_binary(mrb_value str);
 
@@ -149,6 +202,9 @@ parse_flags(mrb_state *mrb, mrb_value flags_val)
          and are passed over */
       case 'n': flags |= RE_FLAG_NOENCODING; break;
       case 'u': flags |= RE_FLAG_FIXEDENCODING; break;
+      case 'e': case 's': break;
+      default:
+        mrb_raisef(mrb, E_ARGUMENT_ERROR, "unknown regexp option: %v", flags_val);
       }
     }
     return flags;
@@ -211,6 +267,75 @@ re_source_flags(mrb_state *mrb, mrb_value pattern, uint32_t flags)
   return flags | RE_FLAG_FIXEDENCODING;
 }
 
+#if MRB_REGEXP_CACHE_SIZE > 0
+/* The object holding the cache hangs off the `Regexp` class, which may be a
+   superclass of the one `re` is of. */
+static struct RData*
+re_cache_data(mrb_state *mrb, mrb_value re)
+{
+  for (struct RClass *c = mrb_obj_class(mrb, re); c; c = c->super) {
+    mrb_value v = mrb_iv_get(mrb, mrb_obj_value(c), MRB_SYM(__patterns));
+    if (mrb_type(v) == MRB_TT_CDATA) return RDATA(v);
+  }
+  return NULL;
+}
+
+static mrb_regexp_pattern*
+re_cache_get(const struct RData *d, mrb_value source, uint32_t hash, uint32_t flags)
+{
+  if (!d || !d->data) return NULL;
+
+  const re_cache *cache = (const re_cache*)d->data;
+  mrb_int len = RSTRING_LEN(source);
+  for (int i = 0; i < MRB_REGEXP_CACHE_SIZE; i++) {
+    const re_cached *e = &cache->entry[i];
+    if (e->hash == hash && e->pat && e->flags == flags && e->len == len &&
+        memcmp(e->source, RSTRING_PTR(source), len) == 0) {
+      return e->pat;
+    }
+  }
+  return NULL;
+}
+
+/* Nothing here raises: a pattern there is no memory to keep is not kept. */
+static void
+re_cache_put(mrb_state *mrb, struct RData *d, mrb_regexp_pattern *pat,
+             mrb_value source, uint32_t hash, uint32_t flags)
+{
+  if (!d) return;
+
+  mrb_int len = RSTRING_LEN(source);
+  char *copy = (char*)mrb_malloc_simple(mrb, len + 1);
+  if (!copy) return;
+  memcpy(copy, RSTRING_PTR(source), len);
+
+  re_cache *cache = (re_cache*)d->data;
+  if (!cache) {
+    cache = (re_cache*)mrb_malloc_simple(mrb, sizeof(re_cache));
+    if (!cache) {
+      mrb_free(mrb, copy);
+      return;
+    }
+    memset(cache, 0, sizeof(re_cache));
+    d->data = cache;
+  }
+  re_cached *e = &cache->entry[cache->next];
+  cache->next = (cache->next + 1) % MRB_REGEXP_CACHE_SIZE;
+  if (e->pat) {
+    e->pat->cached = FALSE;
+    re_pattern_release(mrb, e->pat);
+    mrb_free(mrb, e->source);
+  }
+  pat->refs++;
+  pat->cached = TRUE;
+  e->pat = pat;
+  e->source = copy;
+  e->len = len;
+  e->hash = hash;
+  e->flags = flags;
+}
+#endif
+
 /* Compile `pattern` under `flags` into `self` and publish everything a Regexp
    answers from. `Regexp.new` and `dup`/`clone` differ only in where the two
    come from, so they share this and cannot drift apart in what they leave
@@ -236,18 +361,38 @@ re_initialize(mrb_state *mrb, mrb_value self, mrb_value pattern, uint32_t flags)
   mrb_iv_set(mrb, self, MRB_IVSYM(source), pattern);
   mrb_iv_set(mrb, self, MRB_IVSYM(flags), mrb_int_value(mrb, (mrb_int)flags));
 
-  /* Hand the pattern over before the compile starts. mrb_re_compile() raises
-     to report a bad pattern and mrb_realloc() raises to report an allocation
-     it cannot make, and either longjmps past the compiler's frame with
-     nothing left to unwind it; what the object holds, regexp_free() reaches
-     however the compile ends. Until the compile finishes, code_len is zero
-     and re_uninitialized_p() refuses what it holds. */
-  pat = (mrb_regexp_pattern*)mrb_calloc(mrb, 1, sizeof(mrb_regexp_pattern));
-  DATA_TYPE(self) = &regexp_type;
-  DATA_PTR(self) = pat;
+  mrb_bool binary = re_pattern_binary(pattern);
+#if MRB_REGEXP_CACHE_SIZE > 0
+  struct RData *cache = re_cache_data(mrb, self);
+  uint32_t hash = mrb_str_hash(mrb, pattern);
+  uint32_t cflags = binary ? flags | RE_CACHED_BINARY : flags;
+  pat = re_cache_get(cache, pattern, hash, cflags);
+  if (pat) {
+    pat->refs++;
+    DATA_TYPE(self) = &regexp_type;
+    DATA_PTR(self) = pat;
+  }
+  else
+#endif
+  {
+    /* Hand the pattern over before the compile starts. mrb_re_compile() raises
+       to report a bad pattern and mrb_realloc() raises to report an allocation
+       it cannot make, and either longjmps past the compiler's frame with
+       nothing left to unwind it; what the object holds, regexp_free() reaches
+       however the compile ends. Until the compile finishes, code_len is zero
+       and re_uninitialized_p() refuses what it holds. */
+    pat = (mrb_regexp_pattern*)mrb_calloc(mrb, 1, sizeof(mrb_regexp_pattern));
+#if MRB_REGEXP_CACHE_SIZE > 0
+    pat->refs = 1;
+#endif
+    DATA_TYPE(self) = &regexp_type;
+    DATA_PTR(self) = pat;
 
-  mrb_re_compile(mrb, pat, RSTRING_PTR(pattern), RSTRING_LEN(pattern), flags,
-                 re_pattern_binary(pattern));
+    mrb_re_compile(mrb, pat, RSTRING_PTR(pattern), RSTRING_LEN(pattern), flags, binary);
+#if MRB_REGEXP_CACHE_SIZE > 0
+    re_cache_put(mrb, cache, pat, pattern, hash, cflags);
+#endif
+  }
   /* the compile adds what the escapes fixed the encoding to */
   if (pat->flags != flags) {
     mrb_iv_set(mrb, self, MRB_IVSYM(flags), mrb_int_value(mrb, (mrb_int)pat->flags));
@@ -1044,6 +1189,43 @@ re_fold_leading_group(mrb_state *mrb, mrb_value src, const char **ptrp, mrb_int 
   *flagsp = flags;
 }
 
+/* Append a source the way a literal has to spell it, as CRuby's
+   rb_reg_expr_str() does: a `/` that is not escaped would end the literal
+   and is written `\/`, and a control character that is no white space as the
+   escape that matches it. A byte past ASCII is written so too when
+   `escape_high`, which a source that is read by byte asks for. A source that
+   goes into another one and not into a literal is no `literal`, and keeps
+   its `/`. */
+static void
+re_source_cat(mrb_state *mrb, mrb_value dst, const char *ptr, mrb_int len,
+              mrb_bool literal, mrb_bool escape_high)
+{
+  static const char hex[] = "0123456789ABCDEF";
+  mrb_int start = 0;
+
+  for (mrb_int i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)ptr[i];
+    char esc[4] = { '\\', 'x', hex[c >> 4], hex[c & 15] };
+    mrb_int n = 4;
+
+    if (c == '/' && literal) {
+      esc[1] = '/';
+      n = 2;
+    }
+    else if (c == '\\' && i + 1 < len && (unsigned char)ptr[i+1] < 0x80) {
+      i++;                      /* the pair stays as it is */
+      continue;
+    }
+    else if (c < 0x80 ? (c >= ' ' && c != 0x7f) || ISSPACE(c) : !escape_high) {
+      continue;
+    }
+    mrb_str_cat(mrb, dst, ptr + start, i - start);
+    mrb_str_cat(mrb, dst, esc, n);
+    start = i + 1;
+  }
+  mrb_str_cat(mrb, dst, ptr + start, len - start);
+}
+
 /*
  * Regexp#to_s - (?on-off:source) format
  *
@@ -1059,7 +1241,7 @@ re_fold_leading_group(mrb_state *mrb, mrb_value src, const char **ptrp, mrb_int 
  * touched; CRuby draws the same line.
  */
 static mrb_value
-regexp_to_s(mrb_state *mrb, mrb_value self)
+re_to_s(mrb_state *mrb, mrb_value self, mrb_bool literal)
 {
   mrb_value src = re_check_initialized(mrb, self);
   uint32_t flags = get_iflags(mrb, self);
@@ -1084,9 +1266,15 @@ regexp_to_s(mrb_state *mrb, mrb_value self)
     mrb_str_cat(mrb, result, off, noff);
   }
   mrb_str_cat_lit(mrb, result, ":");
-  mrb_str_cat(mrb, result, ptr, len);
+  re_source_cat(mrb, result, ptr, len, literal, FALSE);
   mrb_str_cat_lit(mrb, result, ")");
   return result;
+}
+
+static mrb_value
+regexp_to_s(mrb_state *mrb, mrb_value self)
+{
+  return re_to_s(mrb, self, TRUE);
 }
 
 static mrb_value
@@ -1111,25 +1299,9 @@ regexp_inspect(mrb_state *mrb, mrb_value self)
   flags = get_iflags(mrb, self);
 
   mrb_value result = mrb_str_new_lit(mrb, "/");
-  if (re_pattern_binary(src)) {
-    /* A BINARY pattern's bytes past ASCII spell no character, so they are
-       written as the escapes that match them, as CRuby writes /\xFF/. */
-    const unsigned char *p = (const unsigned char*)RSTRING_PTR(src);
-    mrb_int len = RSTRING_LEN(src);
-    for (mrb_int i = 0; i < len; i++) {
-      if (p[i] < 0x80) {
-        mrb_str_cat(mrb, result, (const char*)&p[i], 1);
-      }
-      else {
-        static const char hex[] = "0123456789ABCDEF";
-        char esc[4] = { '\\', 'x', hex[p[i] >> 4], hex[p[i] & 15] };
-        mrb_str_cat(mrb, result, esc, 4);
-      }
-    }
-  }
-  else {
-    mrb_str_cat_str(mrb, result, src);
-  }
+  /* A BINARY pattern's bytes past ASCII spell no character, so they are
+     written as the escapes that match them, as CRuby writes /\xFF/. */
+  re_source_cat(mrb, result, RSTRING_PTR(src), RSTRING_LEN(src), TRUE, re_pattern_binary(src));
   mrb_str_cat_lit(mrb, result, "/");
   mrb_re_flags_cat(mrb, result, flags);
   if (flags & RE_FLAG_NOENCODING) mrb_str_cat_lit(mrb, result, "n");
@@ -1238,7 +1410,13 @@ regexp_escape(mrb_state *mrb, mrb_value self)
 {
   mrb_value str;
   mrb_get_args(mrb, "S", &str);
-  return re_escape_str(mrb, str);
+  mrb_value result = re_escape_str(mrb, str);
+  /* The bytes of a BINARY String past ASCII are kept as they are, so the
+     answer is BINARY too, for a //n literal to take it. */
+  if (re_pattern_binary(str) && re_has_high_byte(str)) {
+    RSTR_ENCODING_SET(mrb_str_ptr(result), MRB_STR_ENCODING_BINARY);
+  }
+  return result;
 }
 
 /*
@@ -1289,7 +1467,7 @@ regexp_union(mrb_state *mrb, mrb_value self)
     mrb_value e = argv[i];
     if (i > 0) mrb_str_cat_lit(mrb, src, "|");
     if (mrb_obj_is_kind_of(mrb, e, re_class)) {
-      mrb_str_cat_str(mrb, src, regexp_to_s(mrb, e));
+      mrb_str_cat_str(mrb, src, re_to_s(mrb, e, FALSE));
       /* A BINARY operand's to_s spells its bytes as escapes, so the union
          is told: it is BINARY too, with no //n of its own, as in CRuby. */
       if (re_encoding_kind(get_iflags(mrb, e)) == 2) {
@@ -1722,11 +1900,9 @@ matchdata_length(mrb_state *mrb, mrb_value self)
   return mrb_fixnum_value(md->num_captures);
 }
 
-/*
- * MatchData#named_captures
- */
+/* The named groups of a match in a Hash, under Strings or Symbols. */
 static mrb_value
-matchdata_named_captures(mrb_state *mrb, mrb_value self)
+md_named_hash(mrb_state *mrb, mrb_value self, mrb_bool symbolize)
 {
   mrb_match_data *md = DATA_GET_PTR(mrb, self, &matchdata_type, mrb_match_data);
   if (!md) return mrb_hash_new(mrb);
@@ -1746,10 +1922,53 @@ matchdata_named_captures(mrb_state *mrb, mrb_value self)
   mrb_value result = mrb_hash_new_capa(mrb, pat->num_named);
   int ai = mrb_gc_arena_save(mrb);
   for (uint16_t i = 0; i < pat->num_named; i++) {
-    mrb_value name = mrb_str_new(mrb, pat->named_captures[i].name, pat->named_captures[i].name_len);
-    int group = re_name_to_group(md->captures, md->num_captures, pat,
-                                 pat->named_captures[i].name, pat->named_captures[i].name_len);
-    mrb_hash_set(mrb, result, name, md_nth(mrb, md, group));
+    const char *name = pat->named_captures[i].name;
+    uint32_t len = pat->named_captures[i].name_len;
+    mrb_value key = symbolize ? mrb_symbol_value(mrb_intern(mrb, name, len))
+                              : mrb_str_new(mrb, name, len);
+    int group = re_name_to_group(md->captures, md->num_captures, pat, name, len);
+    mrb_hash_set(mrb, result, key, md_nth(mrb, md, group));
+    mrb_gc_arena_restore(mrb, ai);
+  }
+  return result;
+}
+
+/*
+ * MatchData#named_captures
+ */
+static mrb_value
+matchdata_named_captures(mrb_state *mrb, mrb_value self)
+{
+  return md_named_hash(mrb, self, FALSE);
+}
+
+/*
+ * MatchData#deconstruct_keys(array_of_names_or_nil)
+ *
+ * The named groups for a hash pattern, under Symbols: all of them for nil,
+ * else those asked for, up to the first that the pattern does not name, at
+ * which a match has failed already.
+ */
+static mrb_value
+matchdata_deconstruct_keys(mrb_state *mrb, mrb_value self)
+{
+  mrb_value keys = mrb_get_arg1(mrb);
+
+  if (mrb_nil_p(keys)) return md_named_hash(mrb, self, TRUE);
+  mrb_check_type(mrb, keys, MRB_TT_ARRAY);
+
+  /* looked up as Strings, so that no Symbol is made of a name that was not
+     asked for */
+  mrb_value all = md_named_hash(mrb, self, FALSE);
+  mrb_value result = mrb_hash_new(mrb);
+  int ai = mrb_gc_arena_save(mrb);
+  if (RARRAY_LEN(keys) > mrb_hash_size(mrb, all)) return result;
+  for (mrb_int i = 0; i < RARRAY_LEN(keys); i++) {
+    mrb_value key = RARRAY_PTR(keys)[i];
+    mrb_check_type(mrb, key, MRB_TT_SYMBOL);
+    mrb_value name = mrb_sym_str(mrb, mrb_symbol(key));
+    if (!mrb_hash_key_p(mrb, all, name)) break;
+    mrb_hash_set(mrb, result, key, mrb_hash_get(mrb, all, name));
     mrb_gc_arena_restore(mrb, ai);
   }
   return result;
@@ -3423,7 +3642,7 @@ str_scan_m(mrb_state *mrb, mrb_value self)
 }
 
 /*
- * String#split(pattern = nil, limit = 0)
+ * The array of String#split(pattern = nil, limit = 0)
  *
  * The regexp form is answered here; a nil or String pattern goes back to
  * core's split, captured as `__split`, which reaches no search of this
@@ -3434,10 +3653,10 @@ str_scan_m(mrb_state *mrb, mrb_value self)
  * waits behind it.
  */
 static mrb_value
-str_split_m(mrb_state *mrb, mrb_value self)
+str_split(mrb_state *mrb, mrb_value self)
 {
-  mrb_value pattern = mrb_nil_value(), limit_v = mrb_nil_value();
-  mrb_int argc = mrb_get_args(mrb, "|oo", &pattern, &limit_v);
+  mrb_value pattern = mrb_nil_value(), limit_v = mrb_nil_value(), block;
+  mrb_int argc = mrb_get_args(mrb, "|oo&", &pattern, &limit_v, &block);
   mrb_bool limit_given = (argc > 1);
 
   /* mrb_as_int() is mrb_ensure_int_type(), which asks the object nothing:
@@ -3455,11 +3674,13 @@ str_split_m(mrb_state *mrb, mrb_value self)
     /* Read for the refusal alone: core's `split` searches the literal. */
     if (limit != 1) (void)re_subject_binary(mrb, self, FALSE);
     mrb_value split_args[2] = { pattern, mrb_int_value(mrb, limit) };
-    return mrb_funcall_argv(mrb, self, MRB_SYM(__split), limit_given ? 2 : 1, split_args);
+    return mrb_funcall_with_block(mrb, self, MRB_SYM(__split), limit_given ? 2 : 1, split_args, block);
   }
   if (limit == 1) {
     if (RSTRING_LEN(self) == 0) return mrb_ary_new(mrb);
-    return mrb_ary_new_from_values(mrb, 1, &self);
+    /* a new string, not the receiver itself */
+    mrb_value whole = mrb_str_byte_subseq(mrb, self, 0, RSTRING_LEN(self));
+    return mrb_ary_new_from_values(mrb, 1, &whole);
   }
   /* nil and String patterns already went to `__split` above, so the String
      branch of the check is unreachable here and nothing needs quoting. */
@@ -3581,6 +3802,34 @@ done:
     clear_match_globals(mrb);
   }
   return result;
+}
+
+/*
+ * String#split(pattern = nil, limit = 0)
+ * String#split(pattern = nil, limit = 0) { |sub| ... }
+ *
+ * With a block, each substring is passed to it, and the receiver is returned.
+ */
+static mrb_value
+str_split_m(mrb_state *mrb, mrb_value self)
+{
+  const mrb_value *argv;
+  mrb_int argc;
+  mrb_value block;
+
+  mrb_get_args(mrb, "*!&", &argv, &argc, &block);
+  /* core's split has yielded already for these */
+  mrb_bool delegated = argc == 0 || mrb_nil_p(argv[0]) || mrb_string_p(argv[0]);
+  mrb_value result = str_split(mrb, self);
+
+  if (delegated || mrb_nil_p(block)) return result;
+  mrb_basic_ptr(result)->c = NULL; /* hide from ObjectSpace.each_object */
+  for (mrb_int i = 0; i < RARRAY_LEN(result); i++) {
+    int ai = mrb_gc_arena_save(mrb);
+    mrb_yield(mrb, block, RARRAY_PTR(result)[i]);
+    mrb_gc_arena_restore(mrb, ai);
+  }
+  return self;
 }
 
 /*
@@ -4012,7 +4261,12 @@ mrb_mruby_regexp_gem_init(mrb_state *mrb)
   /* Class methods */
   mrb_define_method(mrb, re, "initialize", regexp_init, MRB_ARGS_ARG(1, 2));
   mrb_define_method(mrb, re, "initialize_copy", regexp_init_copy, MRB_ARGS_REQ(1));
-  /* compile is defined in Ruby (mrblib) as alias for new */
+  mrb_define_alias_id(mrb, mrb_singleton_class_ptr(mrb, mrb_obj_value(re)),
+                      MRB_SYM(compile), MRB_SYM(new));
+#if MRB_REGEXP_CACHE_SIZE > 0
+  mrb_iv_set(mrb, mrb_obj_value(re), MRB_SYM(__patterns),
+             mrb_obj_value(mrb_data_object_alloc(mrb, NULL, NULL, &re_cache_type)));
+#endif
   mrb_define_class_method(mrb, re, "escape", regexp_escape, MRB_ARGS_REQ(1));
   mrb_define_class_method(mrb, re, "quote", regexp_escape, MRB_ARGS_REQ(1));
   mrb_define_class_method(mrb, re, "last_match", regexp_s_last_match, MRB_ARGS_OPT(1));
@@ -4069,7 +4323,7 @@ mrb_mruby_regexp_gem_init(mrb_state *mrb)
   mrb_define_method(mrb, str, "gsub", str_gsub_m, MRB_ARGS_ANY()|MRB_ARGS_BLOCK());
   mrb_define_method(mrb, str, "gsub!", str_gsub_bang, MRB_ARGS_ANY()|MRB_ARGS_BLOCK());
   mrb_define_method(mrb, str, "scan", str_scan_m, MRB_ARGS_REQ(1)|MRB_ARGS_BLOCK());
-  mrb_define_method(mrb, str, "split", str_split_m, MRB_ARGS_OPT(2));
+  mrb_define_method(mrb, str, "split", str_split_m, MRB_ARGS_OPT(2) | MRB_ARGS_BLOCK());
   mrb_define_method(mrb, str, "slice!", str_slice_bang, MRB_ARGS_ANY());
   mrb_define_method(mrb, str, "index", str_index_m, MRB_ARGS_ANY());
   mrb_define_method(mrb, str, "rindex", str_rindex_m, MRB_ARGS_ANY());
@@ -4125,6 +4379,7 @@ mrb_mruby_regexp_gem_init(mrb_state *mrb)
   mrb_define_method(mrb, md, "hash", matchdata_hash, MRB_ARGS_NONE());
   mrb_define_method(mrb, md, "[]", matchdata_aref, MRB_ARGS_ARG(1, 1));
   mrb_define_method(mrb, md, "captures", matchdata_captures, MRB_ARGS_NONE());
+  mrb_define_method(mrb, md, "deconstruct", matchdata_captures, MRB_ARGS_NONE());
   mrb_define_method(mrb, md, "to_a", matchdata_to_a, MRB_ARGS_NONE());
   mrb_define_method(mrb, md, "values_at", matchdata_values_at, MRB_ARGS_ANY());
   mrb_define_method(mrb, md, "length", matchdata_length, MRB_ARGS_NONE());
@@ -4139,6 +4394,7 @@ mrb_mruby_regexp_gem_init(mrb_state *mrb)
   mrb_define_method(mrb, md, "__group", matchdata_group, MRB_ARGS_REQ(1));
   mrb_define_method(mrb, md, "__last_group", matchdata_last_group, MRB_ARGS_NONE());
   mrb_define_method(mrb, md, "named_captures", matchdata_named_captures, MRB_ARGS_NONE());
+  mrb_define_method(mrb, md, "deconstruct_keys", matchdata_deconstruct_keys, MRB_ARGS_REQ(1));
   mrb_define_method(mrb, md, "string", matchdata_string, MRB_ARGS_NONE());
   mrb_define_method(mrb, md, "regexp", matchdata_regexp, MRB_ARGS_NONE());
   mrb_define_method(mrb, md, "to_s", matchdata_to_s, MRB_ARGS_NONE());

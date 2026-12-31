@@ -595,16 +595,17 @@ bb_size(int ext)
 }
 
 /*
- * Whether any keyword parameter of the irep is required. OP_ENTER's aspec
- * counts the keywords, not which of them are, so this reads the code that
- * follows it, where the compiler sets each keyword in turn: a required one
- * with OP_KARG, an optional one with OP_KEY_P, an OP_JMPIF to its OP_KARG,
- * and its default between them. The optional positional parameters come
- * first, with a jump table whose last OP_JMP, taken when every one of them
- * is given, goes past their defaults to the keywords.
+ * Whether the keyword parameter idx of the irep is required, or whether any
+ * is when idx is negative. OP_ENTER's aspec counts the keywords, not which
+ * of them are, so this reads the code that follows it, where the compiler
+ * sets each keyword in turn: a required one with OP_KARG, an optional one
+ * with OP_KEY_P, an OP_JMPIF to its OP_KARG, and its default between them.
+ * The optional positional parameters come first, with a jump table whose
+ * last OP_JMP, taken when every one of them is given, goes past their
+ * defaults to the keywords.
  */
-static mrb_bool
-irep_keyreq_p(const mrb_irep *irep, mrb_aspec aspec)
+mrb_bool
+mrb_irep_keyreq_p(const mrb_irep *irep, mrb_aspec aspec, int idx)
 {
   const mrb_code *pc = irep->iseq + 4;  /* past OP_ENTER W */
   const mrb_code *end = irep->iseq + irep->ilen;
@@ -618,8 +619,12 @@ irep_keyreq_p(const mrb_irep *irep, mrb_aspec aspec)
   }
   for (int i = 0; i < MRB_ASPEC_KEY(aspec); i++) {
     if (pc < irep->iseq || !(pc = insn_ext(pc, end, &ext))) return FALSE;
-    if (*pc == OP_KARG) return TRUE;
-    if (*pc != OP_KEY_P) return FALSE;
+    if (*pc == OP_KARG) {
+      if (idx < 0 || i == idx) return TRUE;
+      pc += 1 + bb_size(ext);
+      continue;
+    }
+    if (*pc != OP_KEY_P || i == idx) return FALSE;
     pc += 1 + bb_size(ext);
     /* OP_JMPIF a S, to the keyword's OP_KARG */
     if (!(pc = insn_ext(pc, end, &ext)) || *pc != OP_JMPIF) return FALSE;
@@ -689,10 +694,29 @@ mrb_proc_arity(const struct RProc *p)
   pa = MRB_ASPEC_POST(aspec);
   kw = MRB_ASPEC_KEY(aspec) > 0 || MRB_ASPEC_KDICT(aspec);
   min = ma + pa;
-  if (MRB_ASPEC_KEY(aspec) > 0 && irep_keyreq_p(irep, aspec)) min++;
+  if (MRB_ASPEC_KEY(aspec) > 0 && mrb_irep_keyreq_p(irep, aspec, -1)) min++;
   if (ra) return -(min + 1);
   if (MRB_PROC_STRICT_P(p) && ma + op + pa + kw != min) return -(min + 1);
   return min;
+}
+
+/* Whether a block takes the values yielded together one by one where a method
+   hands them over as one: a lambda with positional parameters for more than
+   one. The lambda of a Symbol, `|obj, *args|`, sends its name to the one. */
+mrb_bool
+mrb_proc_takes_values_p(const struct RProc *p)
+{
+  if (!MRB_PROC_STRICT_P(p) || MRB_PROC_CFUNC_P(p) || MRB_PROC_ALIAS_P(p)) return FALSE;
+
+  const mrb_irep *irep = p->body.irep;
+  if (!irep || *irep->iseq != OP_ENTER) return FALSE;
+
+  mrb_aspec aspec = PEEK_W(irep->iseq+1);
+  int req = MRB_ASPEC_REQ(aspec) + MRB_ASPEC_POST(aspec);
+  if (req + MRB_ASPEC_OPT(aspec) < 2 && !(req == 1 && MRB_ASPEC_REST(aspec))) return FALSE;
+
+  const struct REnv *e = MRB_PROC_ENV(p);
+  return !(e && e->mid == MRB_SYM(to_proc) && e->stack && mrb_symbol_p(e->stack[0]));
 }
 
 mrb_value

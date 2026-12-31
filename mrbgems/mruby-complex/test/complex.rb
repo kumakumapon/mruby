@@ -199,6 +199,17 @@ end
 # no rescue inside a helper can swallow what it asks.
 complex_exact = Complex(1, 0).real.class == Integer
 
+assert 'Complex#<=> compares exact real parts' do
+  skip "float-only build" unless complex_exact
+  begin
+    big = 2 ** 1000
+  rescue RangeError
+    skip 'requires mruby-bigint'
+  end
+  assert_equal(-1, Complex(big, 0) <=> Complex(big + 1, 0))
+  assert_nil Complex(1, 1) <=> Complex(2, 1)
+end
+
 assert 'Complex parts keep their class' do
   skip "float-only build" unless complex_exact
   assert_equal Integer, Complex(1, 2).real.class
@@ -330,6 +341,15 @@ assert 'Complex holds a Bigint part' do
   assert_equal big, c.to_i
 end
 
+assert 'Integer#+, #- and #* of a Bigint and a Complex' do
+  skip "no bigint in this build" unless complex_test_bigint
+  big = complex_test_bigint
+  assert_equal Complex(big + 1, 2), big + Complex(1, 2)
+  assert_equal Complex(big - 1, -2), big - Complex(1, 2)
+  assert_equal Complex(big, big * 2), big * Complex(1, 2)
+  assert_equal Complex(1, 2) + big, big + Complex(1, 2)
+end
+
 assert('Complex#/ by a divisor with a NaN real part and a zero imaginary part') do
   # the divisor is not zero, so this is NaN, not ZeroDivisionError; the
   # quotient used to come from a C division by zero
@@ -348,4 +368,12 @@ assert 'Complex#** with exact parts stops where Integer#** does' do
   assert_equal Complex(0, 1), Complex(0, 1) ** 1_000_000_001
   # float parts do not grow
   assert_kind_of Complex, Complex(1.0, 2) ** 1_000_000_000
+end
+
+assert('Complex#dup and #clone') do
+  n = Complex(1, 2)
+  assert_same n, n.dup
+  assert_same n, n.clone
+  assert_same n, n.clone(freeze: true)
+  assert_raise(ArgumentError) { n.clone(freeze: false) }
 end

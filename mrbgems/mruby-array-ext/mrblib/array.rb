@@ -18,19 +18,10 @@ class Array
   def uniq!(&block)
     # The block form below answers nil without touching the array when it
     # holds no duplicate, and __uniq! returns early for one element or none.
-    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
+    __check_frozen
 
     if block
-      hash = {}
-      result = []
-      self.each do |val|
-        key = block.call(val)
-        unless hash.key?(key)
-          hash[key] = true
-          result << val
-        end
-      end
-
+      result = __uniq_by(&block)
       if result.size == self.size
         nil
       else
@@ -56,12 +47,25 @@ class Array
   #
   def uniq(&block)
     if block
-      ary = self.dup
-      ary.uniq!(&block)
-      ary
+      __uniq_by(&block)
     else
       __uniq
     end
+  end
+
+  # Does the work of uniq and uniq! with a block. Neither calls the other,
+  # since a subclass may define one of them through the other.
+  def __uniq_by
+    hash = {}
+    result = []
+    self.each do |val|
+      key = yield(val)
+      unless hash.key?(key)
+        hash[key] = true
+        result << val
+      end
+    end
+    result
   end
 
   # for efficiency
@@ -150,19 +154,20 @@ class Array
   #     a.fill(0..1) { |i| i+1 } #=> [1, 2, 3, 27]
   #
 
-  def fill(arg0=nil, arg1=nil, arg2=nil, &block)
-    if arg0.nil? && arg1.nil? && arg2.nil? && !block
+  def fill(*args, &block)
+    if args.empty? && !block
       raise ArgumentError, "wrong number of arguments (given 0, expected 1..3)"
     end
 
-    # Use shared C argument parser for all cases
-    start, length = __fill_parse_arg(arg0, arg1, arg2, &block)
+    # Use shared C argument parser for all cases. It is given the arguments
+    # as they came, since a nil it gets is a nil that was passed.
+    start, length = __fill_parse_arg(*args, &block)
 
     if block
       # A run of zero elements assigns nothing below, so nothing on this path
       # asks whether the receiver may be written to. __fill_exec answers for
       # the value form. Asked before the block runs, as CRuby does.
-      raise FrozenError, "can't modify frozen #{self.class}" if frozen?
+      __check_frozen
 
       # Block-based filling in Ruby
       i = start
@@ -172,7 +177,7 @@ class Array
       end
     else
       # Use fast C implementation for value filling
-      __fill_exec(start, length, arg0)
+      __fill_exec(start, length, args[0])
     end
 
     self
@@ -198,16 +203,8 @@ class Array
   def delete_if(&block)
     return to_enum(:delete_if) unless block
 
-    result = []
-    idx = 0
-    len = size
-    while idx < len
-      elem = self[idx]
-      result << elem unless block.call(elem)
-      idx += 1
-    end
-
-    self.replace(result)
+    __delete_if(&block)
+    self
   end
 
   ##
@@ -227,25 +224,43 @@ class Array
 
   def reject!(&block)
     return to_enum(:reject!) unless block
-    # Rejecting nothing skips the `replace` below, which is what would
-    # otherwise refuse a frozen receiver.
-    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
 
-    result = []
+    __delete_if(&block)
+  end
+
+  # Does the work of delete_if and reject!, and answers nil when nothing is
+  # removed. The elements kept are moved up in place as the walk goes, so what
+  # the block does to the array is not lost, and the elements the walk did not
+  # reach stay when the block leaves by `break` or an exception. The size is
+  # asked before each element is read, since a subclass may define `[]` to
+  # answer something else than nil past the end, or to raise there.
+  def __delete_if
+    __check_frozen
+
+    # Nothing moves until the first removal.
     idx = 0
-    len = size
-    while idx < len
-      elem = self[idx]
-      result << elem unless block.call(elem)
+    while true
+      return nil unless idx < size
+      break if yield(self[idx])
       idx += 1
     end
 
-    return nil if len == result.size
-
-    self.replace(result)
+    kept = idx
+    idx += 1
+    begin
+      while idx < size
+        elem = self[idx]
+        unless yield(elem)
+          __store(kept, elem)
+          kept += 1
+        end
+        idx += 1
+      end
+    ensure
+      __remove_range(kept, idx - kept) if kept < size
+    end
+    self
   end
-
-
 
   ##
   #  call-seq:
@@ -300,7 +315,7 @@ class Array
   #  undefined which value is actually picked up at each iteration.
 
   def bsearch(&block)
-    return to_enum(:bsearch) unless block
+    return to_enum(:bsearch) { nil } unless block
 
     if idx = bsearch_index(&block)
       self[idx]
@@ -322,7 +337,7 @@ class Array
   #  element itself. For more details consult the documentation for #bsearch.
 
   def bsearch_index(&block)
-    return to_enum(:bsearch_index) unless block
+    return to_enum(:bsearch_index) { nil } unless block
 
     low = 0
     high = size
@@ -374,16 +389,8 @@ class Array
   def keep_if(&block)
     return to_enum(:keep_if) unless block
 
-    result = []
-    idx = 0
-    len = size
-    while idx < len
-      elem = self[idx]
-      result << elem if block.call(elem)
-      idx += 1
-    end
-
-    self.replace(result)
+    __keep_if(&block)
+    self
   end
 
   ##
@@ -402,22 +409,38 @@ class Array
 
   def select!(&block)
     return to_enum(:select!) unless block
-    # Keeping every element skips the `replace` below, which is what would
-    # otherwise refuse a frozen receiver.
-    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
 
-    result = []
+    __keep_if(&block)
+  end
+
+  # Does the work of keep_if and select!, as __delete_if does for the opposite
+  # answer of the block.
+  def __keep_if
+    __check_frozen
+
+    # Nothing moves until the first removal.
     idx = 0
-    len = size
-    while idx < len
-      elem = self[idx]
-      result << elem if block.call(elem)
+    while true
+      return nil unless idx < size
+      break unless yield(self[idx])
       idx += 1
     end
 
-    return nil if len == result.size
-
-    self.replace(result)
+    kept = idx
+    idx += 1
+    begin
+      while idx < size
+        elem = self[idx]
+        if yield(elem)
+          __store(kept, elem)
+          kept += 1
+        end
+        idx += 1
+      end
+    ensure
+      __remove_range(kept, idx - kept) if kept < size
+    end
+    self
   end
 
   ##
@@ -432,7 +455,13 @@ class Array
     idx = Integer.__ensure(idx)
     n = self[idx]
     if args.size > 0
-      n&.dig(*args)
+      begin
+        n&.dig(*args)
+      rescue NoMethodError
+        # a BasicObject has no #respond_to? to ask
+        raise if !(Object === n) || n.respond_to?(:dig)
+        raise TypeError, "#{n.class} does not have #dig method"
+      end
     else
       n
     end
@@ -550,6 +579,7 @@ class Array
 
   alias append push
   alias prepend unshift
+  alias filter select
   alias filter! select!
 
   ##
@@ -644,7 +674,7 @@ class Array
 
   def __combination(mode, k, &block)
     k = Integer.__ensure(k)
-    return to_enum(mode, k) unless block
+    return to_enum(mode, k) { nil } unless block
 
     case k
     when 0
@@ -672,33 +702,53 @@ class Array
   # call-seq:
   #   array.max -> element
   #   array.max {|a, b| ... } -> element
+  #   array.max(n) -> array
+  #   array.max(n) {|a, b| ... } -> array
   #
-  # Returns the element of `self` that no other element is greater than.
+  # Returns the element of `self` that no other element is greater than, or an
+  # array of the `n` greatest elements, the greatest first.
   #
   # This is an optimized version of Enumerable#max for arrays: without a block
   # the walk is made in C, where an Integer, a Float and a String are compared
   # without a `<=>` send, as they are by Array#sort.
   #
   #    [3, 1, 2].max                    #=> 3
+  #    [3, 1, 2].max(2)                 #=> [3, 2]
   #    [3, 1, 2].max {|a, b| b <=> a }  #=> 1
   #
-  def max(&block)
-    block ? super : __max
+  def max(n = nil, &block)
+    unless n.nil?
+      n = Integer.__ensure(n)
+      raise ArgumentError, "negative size (#{n})" if n < 0
+      return [] if n == 0
+      return sort(&block).reverse.first(n)
+    end
+    block ? super(&block) : __max
   end
 
   ##
   # call-seq:
   #   array.min -> element
   #   array.min {|a, b| ... } -> element
+  #   array.min(n) -> array
+  #   array.min(n) {|a, b| ... } -> array
   #
-  # Returns the element of `self` that no other element is less than.
+  # Returns the element of `self` that no other element is less than, or an
+  # array of the `n` least elements, the least first.
   # See Array#max for how the two forms are walked.
   #
   #    [3, 1, 2].min                    #=> 1
+  #    [3, 1, 2].min(2)                 #=> [1, 2]
   #    [3, 1, 2].min {|a, b| b <=> a }  #=> 3
   #
-  def min(&block)
-    block ? super : __min
+  def min(n = nil, &block)
+    unless n.nil?
+      n = Integer.__ensure(n)
+      raise ArgumentError, "negative size (#{n})" if n < 0
+      return [] if n == 0
+      return sort(&block).first(n)
+    end
+    block ? super(&block) : __min
   end
 
   ##
@@ -717,7 +767,7 @@ class Array
   #    [1, 2, 3, 4].find(->{0}) { |x| x > 10 } #=> 0
   #
   def find(ifnone=nil, &block)
-    return to_enum(:find, ifnone) unless block
+    return to_enum(:find, ifnone) { nil } unless block
 
     idx = 0
     len = self.size
@@ -745,7 +795,7 @@ class Array
   #    [1, 2, 3, 4].rfind(->{0}) { |x| x > 10 } #=> 0
   #
   def rfind(ifnone=nil, &block)
-    return to_enum(:rfind, ifnone) unless block
+    return to_enum(:rfind, ifnone) { nil } unless block
 
     idx = self.size - 1
     while idx >= 0

@@ -17,6 +17,39 @@ assert("Regexp.new refuses what is neither a String nor a Regexp") do
   end
 end
 
+assert("Regexp.new of the same source") do
+  # a pattern compiled before is used again, under a Regexp of its own
+  r1 = Regexp.new("a(b)?")
+  r2 = Regexp.new("a(b)?")
+  assert_false r1.equal?(r2)
+  r1.instance_variable_set(:@foo, 1)
+  assert_nil r2.instance_variable_get(:@foo)
+  assert_equal "ab", r2.match("xab")[0]
+
+  # the options and the encoding are part of it
+  assert_nil Regexp.new("a(b)?") =~ "AB"
+  assert_equal 0, Regexp.new("a(b)?", Regexp::IGNORECASE) =~ "AB"
+  assert_nil Regexp.new("a(b)?") =~ "AB"
+  assert_equal 0, Regexp.new("a b", Regexp::EXTENDED) =~ "ab"
+  assert_nil Regexp.new("a b") =~ "ab"
+
+  # what an escape adds to the flags comes along
+  2.times do
+    re = Regexp.new("\\u3042")
+    assert_true re.fixed_encoding?
+    assert_equal 0, re =~ "\u3042"
+  end
+
+  # an error is raised each time
+  2.times { assert_raise(RegexpError) { Regexp.new("(a") } }
+
+  # and the patterns outlive the Regexps that go first
+  res = (0...100).map { |i| Regexp.new("k#{i}(\\d)") }
+  100.times { |i| assert_equal "7", Regexp.new("k#{i}(\\d)").match("k#{i}7")[1] }
+  GC.start
+  res.each_with_index { |re, i| assert_equal "7", re.match("k#{i}7")[1] }
+end
+
 class RegexpInitializedTwice < Regexp
   def initialize(first, second)
     super(first)
@@ -193,6 +226,13 @@ assert("backward search - the match the globals describe is the answered one") d
   assert_equal 4, "abcabc".rindex(/b(c)/)
   assert_equal "c", $1
   assert_equal "bc", Regexp.last_match(0)
+end
+
+assert("Regexp.escape - a BINARY String stays BINARY") do
+  skip unless Object.const_defined?(:Encoding) && "".respond_to?(:force_encoding)
+  str = "a.\xFF".dup.force_encoding("ASCII-8BIT")
+  assert_equal Encoding::BINARY, Regexp.escape(str).encoding
+  assert_equal 2, (/#{Regexp.escape(str)}/n =~ "xya.\xFF".dup.force_encoding("ASCII-8BIT"))
 end
 
 assert("Regexp.escape") do
@@ -1200,4 +1240,26 @@ assert('Regexp first-byte set found across scan chunks') do
   assert_equal 299, (("x" * 299) + "b1" + "a2") =~ /(?:a|b)\d/
   assert_equal 300, (("x" * 300) + "a1") =~ /(?:a|b|c)\d/
   assert_equal ["a1", "c2", "b3"], ("x" * 100 + "a1" + "x" * 1000 + "c2" + "x" * 70000 + "b3").scan(/[abc]\d/)
+end
+
+assert('Regexp#inspect and #to_s escape what a literal cannot hold') do
+  [
+    ['a/b', 'a\/b'], ['a\/b', 'a\/b'], ['a\\\\/b', 'a\\\\\/b'], ['[/]', '[\/]'],
+    ['//', '\/\/'], ["\x01/", '\x01\/'], ["\x7f", '\x7F'], ["\0", '\x00'],
+    ["a\n\tb", "a\n\tb"], ["\u3042/", "\u3042\\/"], ["\\\u3042/", "\\\u3042\\/"]
+  ].each do |source, escaped|
+    re = Regexp.new(source)
+    assert_equal "/#{escaped}/", re.inspect
+    assert_equal "(?-mix:#{escaped})", re.to_s
+    assert_equal source, re.source
+  end
+  assert_equal '/\xFF\//', Regexp.new("\xff/".b).inspect
+
+  # the escapes match what they stand for
+  assert_true Regexp.new(%r{a/b}.to_s).match?('a/b')
+  assert_true Regexp.new(Regexp.new("\x01/").to_s).match?("\x01/")
+
+  # Regexp.union makes a source, which keeps the slash
+  assert_equal '(?-mix:a/)|b/', Regexp.union(%r{a/}, 'b/').source
+  assert_equal ['a/b'], Regexp.union(Regexp.new('(?<a/b>x)'), 'y').names
 end

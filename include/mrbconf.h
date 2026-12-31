@@ -28,6 +28,12 @@
 /* exclude floating-point numbers */
 //#define MRB_NO_FLOAT
 
+/* leave out the multi-word arithmetic that converts a Float to and from more
+   digits than it takes to tell it apart; smaller, but "%f" writes zeros for
+   the last digits of a large number, and reading 20 digits or more can be off
+   by one unit in the last place */
+//#define MRB_NO_EXACT_FLOAT_CONV
+
 /* obsolete configuration */
 #if defined(MRB_USE_FLOAT)
 # define MRB_USE_FLOAT32
@@ -106,7 +112,8 @@
 //#define MRB_UTF8_STRING
 
 /* maximum length of strings */
-/* the default value is 1MB */
+/* the default value is zero on Linux, macOS, FreeBSD and OpenBSD, */
+/* and 1MB on all other platforms */
 /* set this value to zero to skip the check */
 //#define MRB_STR_LENGTH_MAX 1048576
 
@@ -165,6 +172,7 @@
 /* -DMRB_USE_XXXX to enable following features */
 //#define MRB_USE_DEBUG_HOOK /* hooks for debugger */
 //#define MRB_USE_ALL_SYMBOLS /* Symbol.all_symbols */
+//#define MRB_USE_TO_ARY /* multiple assignment and blocks call to_ary */
 
 /* Symbol table configuration */
 /* count reductions in the VM: one per method call and per taken jump */
@@ -181,13 +189,15 @@
 #define MRB_GC_REDUCTION_SLACK 64
 #endif
 
-/* Threshold for switching from linear search to hash table */
+/* Threshold for switching from linear search to hash table;
+   a large value saves the memory of the table */
 #ifndef MRB_SYMBOL_LINEAR_THRESHOLD
 #define MRB_SYMBOL_LINEAR_THRESHOLD 256
 #endif
 
 /* Maximum number of dynamic symbols (created at runtime via to_sym etc.)
-   Presyms, inline symbols, and mrb_intern_static symbols are excluded.
+   Presyms, inline symbols, mrb_intern_static symbols, and the names in the
+   code of a program are excluded.
    Set to 0 to disable the limit. */
 #ifndef MRB_SYMBOL_MAX
 #define MRB_SYMBOL_MAX 4096
@@ -229,12 +239,24 @@
 #  define MRB_NO_METHOD_CACHE
 # endif
 
+# ifndef MRB_NO_IV_CACHE
+#  define MRB_NO_IV_CACHE
+# endif
+
+# ifndef MRB_CONST_CACHE_SIZE
+#  define MRB_CONST_CACHE_SIZE 16
+# endif
+
 # ifndef KHASH_INITIAL_SIZE
 #  define KHASH_INITIAL_SIZE 16
 # endif
 
 # ifndef MRB_HEAP_PAGE_SIZE
 #  define MRB_HEAP_PAGE_SIZE 256
+# endif
+
+# ifndef MRB_GRAY_STACK_SIZE
+#  define MRB_GRAY_STACK_SIZE 64
 # endif
 
 /* A profile for default mruby */
@@ -250,6 +272,10 @@
 #  define MRB_HEAP_PAGE_SIZE 4096
 # endif
 
+# ifndef MRB_GRAY_STACK_SIZE
+#  define MRB_GRAY_STACK_SIZE 1024
+# endif
+
 /* A profile for server; mruby vm is long life */
 #elif defined(MRB_HIGH_PROFILE)
 # ifndef MRB_METHOD_CACHE_SIZE
@@ -258,6 +284,10 @@
 
 # ifndef MRB_HEAP_PAGE_SIZE
 #  define MRB_HEAP_PAGE_SIZE 4096
+# endif
+
+# ifndef MRB_GRAY_STACK_SIZE
+#  define MRB_GRAY_STACK_SIZE 1024
 # endif
 #endif
 

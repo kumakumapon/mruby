@@ -41,6 +41,18 @@ struct mrc_irep_catch_handler {
   uint8_t target[4];    /* The address to jump to if a match is made. */
 };
 
+/*
+ * As wide as mrb_irep_refcnt of <mruby/irep.h>. A host may hand an mrc_irep
+ * to the VM as an mrb_irep, with no dump and load in between, so the two
+ * structs must have the same layout. mruby/c has no MRB_64BIT and does not
+ * read the field.
+ */
+#ifdef MRB_64BIT
+typedef uint32_t mrc_irep_refcnt;
+#else
+typedef uint16_t mrc_irep_refcnt;
+#endif
+
 /* Program data array struct */
 typedef struct mrc_irep {
   uint16_t nlocals;        /* Number of local variables */
@@ -65,7 +77,7 @@ typedef struct mrc_irep {
   uint32_t ilen;
   uint16_t plen, slen;
   uint16_t rlen;
-  uint16_t refcnt;
+  mrc_irep_refcnt refcnt;
 } mrc_irep;
 
 #define MRC_ISEQ_NO_FREE 1
@@ -76,8 +88,11 @@ struct mrc_insn_data {
   uint32_t a;
   uint16_t b;
   uint16_t cc;
-  const mrc_code *addr;
+  const mrc_code *addr;         /* the decoded instruction */
+  const mrc_code *next;         /* the instruction after it */
 };
+
+struct mrc_insn_data mrc_decode_insn(const mrc_code *pc);
 
 #define mrc_irep_catch_handler_pack(n, v)   mrc_uint32_to_bin(n, v)
 #define mrc_irep_catch_handler_unpack(v)    mrc_bin_to_uint32(v)

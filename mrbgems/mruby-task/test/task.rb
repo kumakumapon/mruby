@@ -49,6 +49,89 @@ assert("Task.new raises without block") do
   assert_raise(ArgumentError) { Task.new }
 end
 
+# self in the block of a task
+
+class TaskSelfTest
+  attr_reader :seen, :count
+
+  def initialize
+    @count = 1
+    @seen = []
+  end
+
+  def start
+    Task.new do
+      @seen << self
+      @count += 1
+      bump
+      [10].each { |n| @count += n }
+    end
+  end
+
+  def start_with(&block)
+    Task.new(&block)
+  end
+
+  def start_nested
+    Task.new { Task.new { @seen << self }.join }
+  end
+
+  def start_counter
+    Task.new { sleep 0; @count }
+  end
+
+  def start_fiber
+    Task.new { Fiber.new { @seen << self }.resume }
+  end
+
+  private
+
+  def bump
+    @count += 100
+  end
+end
+
+assert("Task.new - self is that of the block") do
+  obj = TaskSelfTest.new
+  obj.start
+  Task.run
+  assert_equal 1, obj.seen.size
+  assert_same obj, obj.seen[0]
+  assert_equal 112, obj.count
+end
+
+assert("Task.new - self of a block made elsewhere") do
+  seen = nil
+  here = self
+  TaskSelfTest.new.start_with { seen = self }
+  Task.run
+  assert_same here, seen
+
+  obj = Object.new
+  obj.instance_eval { Task.new { seen = self } }
+  Task.run
+  assert_same obj, seen
+end
+
+assert("Task.new - self in a task and in a fiber of a task") do
+  skip unless Object.const_defined?(:Fiber)
+  obj = TaskSelfTest.new
+  obj.start_nested
+  obj.start_fiber
+  Task.run
+  assert_equal 2, obj.seen.size
+  assert_same obj, obj.seen[0]
+  assert_same obj, obj.seen[1]
+end
+
+assert("Task.new - self outlives the method that made the block") do
+  tasks = []
+  5.times { tasks << TaskSelfTest.new.start_counter }
+  GC.start
+  Task.run
+  assert_equal [1] * 5, tasks.map { |t| t.value }
+end
+
 # Task state tests
 
 assert("Task#status returns symbol") do
@@ -264,6 +347,27 @@ assert("Task#terminate on self triggers context switch to next task") do
   assert_false order.include?(:a_zombie)
 end
 
+assert("Task#terminate on self in a block that C code called") do
+  zombie = 0
+  pr = nil
+  Task.new do
+    n = 7
+    begin
+      [2, 1, 3].sort { pr = -> { n += 1 }; Task.current.terminate }
+      zombie += 1
+    rescue ArgumentError
+      zombie += 1
+    end
+  end
+  # Hash#[] is an instruction, not a call: the task ends at the next call
+  Task.new { h = Hash.new { Task.current.terminate; 5 }; h[1]; h.size; zombie += 1 }
+  Task.new { (0..1000).to_a.sort! { |a, b| Task.current.terminate; b <=> a }; zombie += 1 }
+  Task.run
+  assert_equal 0, zombie
+  # the locals of the frames it left outlive them
+  assert_equal [8, 9], [pr.call, pr.call]
+end
+
 assert("sleep() no-arg suspends the calling task, not another") do
   order = []
 
@@ -408,6 +512,21 @@ assert("a switch pending inside a fiber is honored once the fiber returns") do
   assert_equal [:second_task, :first_task], order
 end
 
+assert("sleep in a task does not end early") do
+  # part of the tick the sleep starts in has passed already, so as many ticks
+  # as fit in the time are not enough. A tick that comes late can hide that.
+  ticks = []
+  Task.new do
+    10.times do
+      start = Task.tick
+      sleep_ms 8
+      ticks << Task.tick - start
+    end
+  end
+  Task.run
+  assert_operator ticks.min, :>, 8
+end
+
 assert("sleep inside a fiber parks the task and lets the others run") do
   skip unless Object.const_defined?(:Fiber)
   order = []
@@ -462,6 +581,14 @@ assert("a task that resumed a fiber runs a new body after reset_context") do
   TaskTest.rerun(t) { :fourth }
   Task.run
   assert_equal :fourth, t.value
+end
+
+assert("a task terminated in a rescue clause runs a new body with $! unset") do
+  t = Task.new { begin; raise "first"; rescue; Task.current.terminate; end }
+  Task.run
+  TaskTest.rerun(t) { $!.inspect }
+  Task.run
+  assert_equal "nil", t.value
 end
 
 assert("exception raised from C after blocking is not leaked into Task#value") do
@@ -822,6 +949,39 @@ assert("a fiber transfers back to Fiber.current of its own task") do
   end
   Task.run
   assert_equal :back, got
+end
+
+assert("a fiber that was transferred to ends in its task") do
+  skip unless Object.const_defined?(:Fiber)
+  ary = []
+  task = Task.new do
+    back = Fiber.current
+    f = Fiber.new { ary << 1; back.transfer; ary << 3; :f }
+    f.transfer
+    ary << 2
+    ary << f.transfer
+    ary << (Fiber.new { raise "foo" }.transfer rescue $!.message)
+    :task
+  end
+  Task.run
+  assert_equal [1, 2, 3, :f, "foo"], ary
+  assert_equal :task, task.value
+end
+
+assert("Fiber.yield in a task outside of a fiber") do
+  skip unless Object.const_defined?(:Fiber)
+  after = nil
+  task = Task.new do
+    begin
+      Fiber.yield 1
+    rescue FiberError => e
+      after = e.class
+    end
+    :done
+  end
+  Task.run
+  assert_equal FiberError, after
+  assert_equal :done, task.value
 end
 
 assert("a task cannot switch to Fiber.current of another task") do
@@ -1428,4 +1588,22 @@ assert("Task#raise on a task the exception's #initialize closes") do
   Task.run
   assert_kind_of ArgumentError, err
   assert_raise(ArgumentError) { v.status }
+end
+
+assert("a task is made without the constant that names its class") do
+  task_class = Task
+  begin
+    Object.__send__(:remove_const, :Task)
+    GC.start
+    a = task_class.new { :a }
+    Object.const_set(:Task, Class.new)
+    b = task_class.new { :b }
+    c = TaskTest.run_sync { task_class.current.class }
+  ensure
+    Object.__send__(:remove_const, :Task) if Object.const_defined?(:Task)
+    Object.const_set(:Task, task_class)
+  end
+  Task.run
+  assert_equal [Task, Task, Task], [a.class, b.class, c]
+  assert_equal [:a, :b], [a.value, b.value]
 end

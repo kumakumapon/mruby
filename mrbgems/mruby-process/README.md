@@ -38,7 +38,9 @@ from, the second the `Struct` `Process::Tms` is one of.
 | Process::CLOCK_THREAD_CPUTIME_ID  | o             | mruby's own value, not the platform's   |
 | Process.exec, Kernel#exec         | o             | a command line or argv; no env, options |
 | Process.fork, Kernel#fork         | o             | NotImplementedError on Windows          |
+| Process.\_fork                    | o             | the hook under `fork`                   |
 | Process.uid, .euid, .gid, .egid   | o             | 0 on Windows, as in CRuby               |
+| Process.setproctitle              | o             | if the port declares it; see below      |
 | Process::Status#pid               | o             |                                         |
 | Process::Status#to_i              | o             | no `#to_int`; mruby converts nothing    |
 | Process::Status#exited?           | o             |                                         |
@@ -53,6 +55,7 @@ from, the second the `Struct` `Process::Tms` is one of.
 | Process::Status#inspect           | o             |                                         |
 | Process::Status#==                | o             | the raw status decides, not the pid     |
 | Process.spawn                     |               | separate change                         |
+| Process.detach                    |               | see mruby-task-thread, a Thread waits   |
 | Process.exit, .exit!              |               | see mruby-exit                          |
 | Process.getpgrp, ...              |               | separate change                         |
 
@@ -68,9 +71,10 @@ and mruby-io mark theirs: `respond_to?` answers false for it and a call raises
 `NotImplementedError`. A port that declares a capability it does not implement
 fails to link.
 
-| macro                      | methods                                           | posix | win |
-| -------------------------- | ------------------------------------------------- | ----- | --- |
-| `MRB_HAL_PROCESS_HAS_WAIT` | `Process.wait`, `.waitpid`, `.wait2`, `.waitpid2` | o     |     |
+| macro                              | methods                                           | posix | win |
+| ---------------------------------- | ------------------------------------------------- | ----- | --- |
+| `MRB_HAL_PROCESS_HAS_WAIT`         | `Process.wait`, `.waitpid`, `.wait2`, `.waitpid2` | o     |     |
+| `MRB_HAL_PROCESS_HAS_SETPROCTITLE` | `Process.setproctitle`                            | o     |     |
 
 `Process::WNOHANG` and `Process::WUNTRACED` are the shape of the call and are
 defined whether or not the port waits. What a port has but cannot do for the
@@ -192,6 +196,16 @@ constrains; this list is a map.
 
 ## Deviations from CRuby
 
+- `Process.setproctitle` sets the command line `ps` shows, as CRuby does:
+  through `setproctitle(3)` on the BSDs, and on Linux and macOS by writing
+  the title over the argv strings the process was started with. The title
+  is cut to the bytes those strings take, where CRuby also uses the room of
+  the environment strings behind them, so a process started with a short
+  command line keeps a short title. A program that embeds mruby loses the
+  strings `main()` was given at the first call. Where the strings are not
+  found (Linux without `/proc`), the call does nothing. The POSIX port
+  declares the method on those platforms only; elsewhere it is not
+  implemented.
 - `Process.kill` does not name a process group through the signal yet: a
   negative signal number, or a name written with a leading `-`, raises
   `ArgumentError` rather than quietly signalling the process. The `pid`

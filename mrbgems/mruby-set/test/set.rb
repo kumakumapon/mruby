@@ -45,6 +45,35 @@ assert("Set.[]") do
   assert_equal([[]], set.to_a)
 end
 
+assert("Set of a subclass whose initialize does not call super") do
+  klass = Class.new(Set) do
+    def initialize(*args)
+      super unless args.empty?
+    end
+  end
+
+  set = klass[1, 2]
+  assert_equal(klass, set.class)
+  assert_equal(Set[1, 2], set)
+
+  set = klass.new([1, 2])
+  intersection = set & Set[2, 3]
+  assert_equal(klass, intersection.class)
+  assert_equal(Set[2], intersection)
+
+  xor = set ^ Set[2, 3]
+  assert_equal(klass, xor.class)
+  assert_equal(Set[1, 3], xor)
+
+  nested = klass.new([Set[1], 2])
+  flattened = nested.flatten
+  assert_equal(klass, flattened.class)
+  assert_equal(Set[1, 2], flattened)
+
+  assert_same(nested, nested.flatten!)
+  assert_equal(Set[1, 2], nested)
+end
+
 assert("Set#clone") do
   set1 = Set.new
   set2 = set1.clone
@@ -167,6 +196,9 @@ end
 
 assert("Set#replace") do
   set = Set[1,2]
+  assert_same set, set.replace(set)
+  assert_equal Set[1,2], set
+
   ret = set.replace(['a','b','c'])
 
   assert_true set.equal?(ret) # assert_same
@@ -229,6 +261,20 @@ assert("Set#flatten") do
   assert_raise(ArgumentError) {
     set1.flatten
   }
+
+  # A finite nesting depth is not recursion.
+  deep = Set[0]
+  32.times { deep = Set[deep] }
+  assert_equal Set[0], deep.flatten
+
+  # comparing by identity keeps #hash from walking down the sets as they are
+  # built
+  nest = ->(depth) {
+    set = Set[0]
+    depth.times { outer = Set[].compare_by_identity; outer << set; set = outer }
+    set
+  }
+  assert_equal [0], nest.(1000).flatten.to_a
 
   # test4; miscellaneous
   empty = Set[]
@@ -386,11 +432,38 @@ assert("Set#proper_subset?") do
   assert_false Set[].proper_subset?(Set[])
 end
 
+assert("Set#<=>") do
+  set = Set[1,2,3]
+
+  assert_equal(-1, set <=> Set[1,2,3,4])
+  assert_equal(-1, Set[2] <=> set)
+  assert_equal(-1, Set[] <=> set)
+  assert_equal 0, set <=> Set[3,2,1]
+  assert_equal 0, Set[] <=> Set[]
+  assert_equal 1, set <=> Set[1,2]
+  assert_equal 1, set <=> Set[]
+
+  assert_nil set <=> Set[1,2,4]
+  assert_nil set <=> Set[1,4]
+  assert_nil set <=> Set[1,2,4,5]
+  assert_nil set <=> [1,2,3]
+
+  assert_equal [Set[1], Set[1,2], set], [set, Set[1], Set[1,2]].sort
+end
+
 assert("Set#intersect?") do
   set = Set[3,4,5]
 
   assert_raise(ArgumentError) { set.intersect?(3) }
-  assert_raise(ArgumentError) { set.intersect?([2,4,6]) }
+  assert_raise(ArgumentError) { set.intersect?(nil) }
+
+  assert_true set.intersect?([2,4,6])
+  assert_true set.intersect?(5..9)
+  assert_true set.intersect?(1..)
+  assert_true Set[[1,2]].intersect?({1=>2})
+  assert_false set.intersect?([])
+  assert_false set.intersect?([2,6])
+  assert_false set.intersect?({3=>4})
 
   assert_true set.intersect?(set)
   assert_true set.intersect?(Set[2,4])
@@ -410,7 +483,12 @@ assert("Set#disjoint?") do
   set = Set[3,4,5]
 
   assert_raise(ArgumentError) { set.disjoint?(3) }
-  assert_raise(ArgumentError) { set.disjoint?([2,4,6]) }
+  assert_raise(ArgumentError) { set.disjoint?(nil) }
+
+  assert_false set.disjoint?([2,4,6])
+  assert_false set.disjoint?(5..9)
+  assert_true set.disjoint?([])
+  assert_true set.disjoint?([2,6])
 
   assert_true(set.disjoint?(Set[]))
   assert_true(set.disjoint?(Set[0,2]))
@@ -565,11 +643,21 @@ assert("Set#merge") do
   ret = set.merge([2,4,6])
   assert_true set.equal?(ret) # assert_same
   assert_equal(Set[1,2,3,4,6], set)
+
+  ret = set.merge([7], Set[8], 9..10)
+  assert_true set.equal?(ret) # assert_same
+  assert_equal(Set[1,2,3,4,6,7,8,9,10], set)
+
+  assert_true set.equal?(set.merge)
+  assert_raise(ArgumentError) { set.merge([11], 12) }
 end
 
 assert("Set#subtract") do
   set = Set[1,2,3]
+  assert_same set, set.subtract(set)
+  assert_true set.empty?
 
+  set = Set[1,2,3]
   ret = set.subtract([2,4,6])
   assert_true set.equal?(ret) # assert_same
   assert_equal(Set[1,3], set)
@@ -689,6 +777,21 @@ assert("Set#==") do
   assert_equal(set1.clone, set1)
 end
 
+assert('Set - rebuilding a table of many elements') do
+  # used to overflow the arena under MRB_GC_FIXED_ARENA on 32-bit platforms
+  s = Set.new
+  500.times { |i| s << i }
+  assert_equal 500, s.size
+  assert_true s.include?(499)
+
+  c = Class.new do
+    def initialize(n); @s = "k#{n}"; end
+    def hash; "#{@s}!".hash; end
+  end
+  a = Array.new(300) { |i| c.new(i) }
+  assert_equal 300, Set.new(a).size
+end
+
 assert("Set#classify") do
   set = Set.new(1..10)
   ret = set.classify { |i| i % 3 }
@@ -802,6 +905,10 @@ assert("Set#hash") do
   assert_equal(hash, Set[3, 1, 2].hash)
   assert_not_equal(hash, Set[1, 2, 4].hash)
   assert_not_equal(hash, Set[].hash)
+
+  recursive = Set.new
+  recursive.add(recursive)
+  assert_kind_of Integer, recursive.hash
 end
 
 assert('Set reentrant mutation during #eql? is rejected, not a use-after-free') do
@@ -827,12 +934,98 @@ assert('Set reentrant mutation during #eql? is rejected, not a use-after-free') 
   assert_raise(RuntimeError) { s.include?(:probe) }
 end
 
+assert('Set takes no element whose #hash or #eql? raises') do
+  cls = Class.new do
+    def initialize(where); @where = where; end
+    def hash; @where == :hash ? raise('hash') : 42; end
+    def eql?(other); self.class === other && raise('eql?'); end
+  end
+
+  s = Set[1, 2, 3, 4, 5, 6]
+  assert_raise_with_message(RuntimeError, 'hash') { s << cls.new(:hash) }
+  assert_raise_with_message(RuntimeError, 'hash') { s.add?(cls.new(:hash)) }
+  assert_equal Set[1, 2, 3, 4, 5, 6], s
+
+  [2, 20].each do |n|
+    s = Set.new([cls.new(:eql?), *1...n])
+    assert_raise_with_message(RuntimeError, 'eql?') { s << cls.new(:eql?) }
+    assert_equal n, s.size
+  end
+end
+
+assert('Set keeps its elements when one raises as the table grows') do
+  cls = Class.new do
+    attr_writer :broken
+    def hash; @broken ? raise('hash') : 42; end
+  end
+
+  elem = cls.new
+  s = Set.new([elem, *1..20])
+  elem.broken = true
+  n = 20
+  assert_raise_with_message(RuntimeError, 'hash') { s << (n += 1) while n < 100 }
+  elem.broken = false
+  assert_equal n, s.size
+  assert_true (1...n).all? { |i| s.include?(i) }
+  assert_true s.include?(elem)
+end
+
+assert('Set keeps its elements alive while the table is rebuilt') do
+  cls = Class.new do
+    class << self
+      attr_accessor :on_eql
+    end
+    attr_reader :name
+    def initialize(name); @name = name; end
+    def hash; 1; end
+    def eql?(other)
+      self.class.on_eql&.call(self)
+      false
+    end
+  end
+
+  s = Set.new
+  12.times { |i| s << cls.new(:element) }
+  names = []
+  others = nil
+  cls.on_eql = lambda do |elem|
+    names << elem.name
+    if names.size == 11
+      # the elements moved so far are only in the new table now
+      s.clear
+      GC.start
+      others = Array.new(1000) { cls.new(:other) }
+    end
+  end
+  assert_raise(RuntimeError) { s.reset }
+  assert_equal [:element], names.uniq
+  assert_equal 15, names.size
+end
+
+assert('Set lets a #hash leave the method it was called from') do
+  cls = Class.new do
+    def initialize(&block); @block = block; end
+    def hash; @block.call; end
+  end
+
+  caller = Class.new do
+    def self.add(set, cls)
+      set << cls.new { return :left }
+      :not_left
+    end
+  end
+
+  s = Set[1, 2, 3, 4, 5, 6]
+  assert_equal :left, caller.add(s, cls)
+  assert_equal 6, s.size
+end
+
 assert('Set - adding and deleting past the small-table mode') do
   # The hash a Set is built on marks a deleted bucket rather than emptying
-  # it, and only the live count decides when to rebuild. A set that is grown
-  # and then has members added and removed one at a time therefore keeps its
-  # live count low while spending a fresh bucket on every turn, until no
-  # bucket is empty and the probe that stops on one has nothing to stop at.
+  # it. A set that is grown and then has members added and removed one at a
+  # time keeps its live count low while spending a fresh bucket on every
+  # turn. The deleted ones have to count when it is time to rebuild: once no
+  # bucket is empty, the probe that stops on one has nothing to stop at.
   # Reported for mrb_gc_register/unregister, which is the same table.
   # Note this fails by not finishing rather than by answering wrongly.
   s = Set.new
@@ -845,6 +1038,65 @@ assert('Set - adding and deleting past the small-table mode') do
   assert_equal 100, s.size
   assert_true s.include?("seed0")
   assert_false s.include?("fresh0")
+end
+
+assert('Set - a window of the last elements added') do
+  [5, 6, 100, 250, 400].each do |n|
+    [Set.new, Set.new.compare_by_identity].each do |s|
+      missing = 0
+      3000.times do |i|
+        s << i
+        s.delete(i - n)
+        missing += 1 if s.include?(i - n) || !s.include?(i) || (i >= n && !s.include?(i - n + 1))
+      end
+      assert_equal 0, missing
+      assert_equal n, s.size
+      assert_equal (3000 - n...3000).to_a, s.to_a.sort
+    end
+  end
+end
+
+assert('Set - #eql? that adds an element') do
+  c = Class.new do
+    attr_accessor :on_eql
+    def hash; 1; end
+    def eql?(other)
+      f, self.on_eql = on_eql, nil
+      f&.call
+      equal?(other)
+    end
+  end
+
+  # it takes the deleted bucket that was free for the outer one
+  first, second, added, last = Array.new(4) { c.new }
+  s = Set[*2..9, first, second]
+  s.delete(first)
+  second.on_eql = -> { s << added }
+  s << last
+  assert_true s.include?(added)
+  assert_true s.include?(last)
+  assert_equal 11, s.size
+
+  # it takes the last bucket before the limit; without an empty one the
+  # search for a missing element would not finish
+  a = Array.new(6) { c.new }
+  s = Set.new
+  a.each { |x| s << x }
+  a[0].on_eql = -> { s << added }
+  s << last
+  assert_equal 8, s.size
+  assert_true s.include?(added)
+  assert_true s.include?(last)
+  assert_false s.include?(c.new)
+end
+
+assert("Set#join joins nested arrays") do
+  assert_equal("1-2-3", Set[[1, [2, 3]]].join("-"))
+  assert_equal("123", Set[[1, [2, 3]]].join)
+  assert_equal("123", Set[[1, [2, 3]]].join(nil))
+  assert_equal("", Set[[]].join("-"))
+  # more elements than a GC arena of fixed size holds; a Set has its own order
+  assert_equal((1..200).to_a, Set.new((1..200).to_a).join("-").split("-").map(&:to_i).sort)
 end
 
 assert("Set#inspect and Set#join keep the string they build out of reach") do
@@ -881,6 +1133,38 @@ assert("Enumerable#to_set") do
   assert_equal Set[2, 4, 6], (1..3).to_set { |x| x * 2 }
   assert_equal Set[[:a, 1]], {a: 1}.to_set
   assert_kind_of Set, [].to_set
+end
+
+assert("Set takes values yielded together for one element") do
+  c = Class.new do
+    include Enumerable
+    def each
+      yield 1, 2
+      yield 3
+      yield
+      yield [4]
+      self
+    end
+  end
+  e = c.new
+  all = Set[[1, 2], 3, nil, [4]]
+
+  assert_equal all, Set.new(e)
+  assert_equal all, e.to_set
+  assert_equal Set[["a", 0], ["b", 1]], %w[a b].each_with_index.to_set
+  assert_equal Set[["a", 0]], Set.new(["a"].each_with_index)
+
+  assert_equal Set[[[1, 2]], [3], [nil], [[4]]], Set.new(e) { |x| [x] }
+  assert_equal Set["a0", "b1"], %w[a b].each_with_index.to_set { |s, i| "#{s}#{i}" }
+  assert_equal Set[[["a", 0]]], ["a"].each_with_index.to_set(&->(x) { [x] })
+
+  assert_equal Set[9, [1, 2], 3, nil, [4]], Set[9].merge(e)
+  assert_equal all, Set[9].replace(e)
+  assert_equal Set[1], Set[1, 3, [1, 2]].subtract(e)
+  assert_equal Set[3, [1, 2]], Set[1, 3, [1, 2]] & e
+  assert_equal Set[1, [1, 2], 3, nil, [4]], Set[1] | e
+  assert_equal Set[1], Set[1, 3, [1, 2]] - e
+  assert_equal Set[1, nil, [4]], Set[1, 3, [1, 2]] ^ e
 end
 
 assert("Set#to_set") do
@@ -932,6 +1216,38 @@ assert('symbol GC keeps the symbols in a Set') do
   assert_equal ["gc-set-element-1"], s.to_a.map(&:to_s)
 end
 
+assert("Set keeps an element it adds alive while the #hash of others runs") do
+  # the table of the result is rebuilt as it grows, which calls #hash again
+  k = Class.new do
+    class << self; attr_accessor :source; end
+    def hash
+      if (s = self.class.source)
+        self.class.source = nil
+        s.clear
+        GC.start
+      end
+      1
+    end
+  end
+  [
+    ->(s) { Set[s].flatten },
+    ->(s) { Set.new.merge(s) },
+    ->(s) { Set.new([1]) | s },
+    ->(s) { Set.new(s) },
+    ->(s) { Set.new ^ s }
+  ].each do |make|
+    source = Set.new
+    5.times { source << k.new }
+    k.source = source
+    result = make.call(source)
+    k.source = nil
+    # these take the slot of an element that was freed
+    fill = Array.new(1000) { "unrelated".dup }
+    assert_equal [k], result.to_a.map(&:class).uniq - [Integer]
+    fill.clear
+  end
+end
+
 assert("Set#flatten keeps a nested set alive while an element's #hash runs") do
   k = Class.new do
     attr_accessor :outer
@@ -950,4 +1266,202 @@ assert("Set#flatten keeps a nested set alive while an element's #hash runs") do
   outer = Set[Set.new([e, *(1..20).map { |i| "x#{i}" }])]
   e.outer = outer
   assert_equal 21, outer.flatten.size
+end
+
+assert("Set#inspect overridden with super") do
+  c = Class.new(Set) { def inspect; "<#{super}>"; end }
+  assert_include c.new([1]).inspect, "[1]>"
+end
+
+assert('Set#compare_by_identity') do
+  a = [1]
+  b = [1]
+  s = Set.new
+  assert_false s.compare_by_identity?
+  assert_same s, s.compare_by_identity
+  assert_true s.compare_by_identity?
+
+  s << a << b << a
+  assert_equal 2, s.size
+  assert_true s.include?(a)
+  assert_true s.include?(b)
+  assert_false s.include?([1])
+  assert_nil s.add?(a)
+  assert_nil s.delete?([1])
+  s.delete(a)
+  assert_equal 1, s.size
+  assert_true s.to_a[0].equal?(b)
+
+  # elements already there are kept
+  s = Set[a, 1, :b]
+  s.compare_by_identity
+  assert_equal 3, s.size
+  assert_true s.include?(a)
+  assert_true s.include?(1)
+  assert_true s.include?(:b)
+  assert_false s.include?(b)
+end
+
+assert('Set#compare_by_identity with many elements') do
+  keys = (0...50).map { "k".dup }
+  s = Set.new.compare_by_identity
+  2.times { keys.each { |k| s << k } }
+  assert_equal 50, s.size
+  assert_true keys.all? { |k| s.include?(k) }
+  assert_false s.include?("k".dup)
+  keys.each_with_index { |k, i| s.delete(k) if i % 2 == 0 }
+  assert_equal 25, s.size
+  s.reset
+  assert_equal 25, s.size
+  assert_true s.include?(keys[1])
+  assert_false s.include?(keys[0])
+
+  # a table that is already hashed is hashed anew
+  arys = (0...50).map { |i| [i] }
+  s = Set.new(arys).compare_by_identity
+  assert_equal 50, s.size
+  assert_true arys.all? { |k| s.include?(k) }
+  assert_false s.include?([1])
+end
+
+assert('Set#compare_by_identity does not call #hash and #eql?') do
+  c = Class.new do
+    def hash; raise "hash"; end
+    def eql?(other); raise "eql?"; end
+  end
+  objs = (0...20).map { c.new }
+  s = Set.new.compare_by_identity
+  objs.each { |o| s << o }
+  assert_equal 20, s.size
+  assert_true objs.all? { |o| s.include?(o) }
+end
+
+assert('Set#compare_by_identity on a frozen set') do
+  assert_raise(FrozenError) { Set[1].freeze.compare_by_identity }
+  s = Set[1].compare_by_identity.freeze
+  assert_same s, s.compare_by_identity
+end
+
+assert('Set#compare_by_identity and the sets made from one') do
+  a = [1]
+  b = [1]
+  s = Set.new.compare_by_identity
+  s << a << b
+  n = Set[[1]]
+
+  assert_true s.dup.compare_by_identity?
+  assert_equal 2, s.dup.size
+  assert_true s.clone.compare_by_identity?
+  assert_false Set.new(s).compare_by_identity?
+  assert_equal 1, Set.new(s).size
+  assert_true s.dup.clear.compare_by_identity?
+
+  # the receiver decides, for a set and for another enumerable
+  [n, n.to_a].each do |other|
+    assert_equal [3, true], (r = s | other; [r.size, r.compare_by_identity?])
+    assert_equal [0, true], (r = s & other; [r.size, r.compare_by_identity?])
+    assert_equal [2, true], (r = s - other; [r.size, r.compare_by_identity?])
+    assert_equal [3, true], (r = s ^ other; [r.size, r.compare_by_identity?])
+  end
+  assert_equal [1, false], (r = n | s; [r.size, r.compare_by_identity?])
+  assert_false((n & s).compare_by_identity?)
+  assert_equal [0, false], (r = n - s; [r.size, r.compare_by_identity?])
+  assert_false((n ^ s).compare_by_identity?)
+  assert_equal [2, true], (r = s ^ Set.new; [r.size, r.compare_by_identity?])
+  assert_equal [2, true], (r = s & [a, b, a]; [r.size, r.compare_by_identity?])
+
+  assert_true s.dup.map! { |x| x }.compare_by_identity?
+  assert_equal 2, s.dup.map! { |x| x }.size
+  assert_equal [2, true], (r = s.classify { 1 }[1]; [r.size, r.compare_by_identity?])
+
+  # replace takes the comparison of a set along with its elements
+  assert_false s.dup.replace(Set[1]).compare_by_identity?
+  assert_equal [2, true], (r = Set[1].replace(s); [r.size, r.compare_by_identity?])
+  assert_true s.dup.replace([1]).compare_by_identity?
+end
+
+assert('Set#compare_by_identity and #flatten') do
+  a = [1]
+  b = [1]
+  s = Set.new.compare_by_identity
+  s << a << Set[b]
+  assert_equal [2, true], (r = s.flatten; [r.size, r.compare_by_identity?])
+  s.flatten!
+  assert_equal [2, true], [s.size, s.compare_by_identity?]
+  assert_true s.flatten.compare_by_identity?
+  assert_equal [1, false], (r = Set[Set[a].compare_by_identity, Set[b]].flatten; [r.size, r.compare_by_identity?])
+end
+
+assert('Set#compare_by_identity and comparing sets') do
+  a = [1]
+  b = [1]
+  id = ->(*x) { Set.new.compare_by_identity.merge(x) }
+  assert_true id[a] == id[a]
+  assert_false id[a] == id[b]
+  assert_false id[1] == Set[1]
+  assert_false Set[1] == id[1]
+  assert_true id[] == Set[]
+  assert_true id[a] <= id[a, 1]
+  assert_false id[a] <= id[b, 1]
+  assert_true id[a].disjoint?(id[b])
+  assert_false id[a].disjoint?(id[a, b])
+end
+
+assert('Set#compare_by_identity and a set replaced by itself') do
+  s = Set.new.compare_by_identity
+  s.replace(s)
+  assert_true s.compare_by_identity?
+end
+
+assert('Set#compare_by_identity in the initialize of a subclass') do
+  c = Class.new(Set) do
+    def initialize(*)
+      super
+      compare_by_identity
+    end
+  end
+  assert_equal 2, c.new.add([1]).add([1]).size
+
+  # however it compares now, what is made from it does the same, and the
+  # elements are found that way
+  s = c.new.replace(Set[1, [2]])
+  id = s.compare_by_identity?
+  assert_equal id, (s & Set[1]).compare_by_identity?
+  assert_equal id, (s & [1]).compare_by_identity?
+  assert_equal id, s.classify { 1 }[1].compare_by_identity?
+  s.map! { |x| x }
+  assert_equal id, s.compare_by_identity?
+  assert_equal !id, s.include?([2])
+  s << Set[3]
+  s.flatten!
+  assert_equal id, s.compare_by_identity?
+  assert_equal !id, s.include?([2])
+  assert_true s.include?(3)
+end
+
+assert('Set#compare_by_identity called by the #hash of an element') do
+  c = Class.new do
+    attr_accessor :set
+    def hash
+      @set.compare_by_identity if @set
+      1
+    end
+  end
+
+  o = c.new
+  s = Set[1, o]
+  o.set = s
+  assert_raise(RuntimeError) { s.reset }
+  assert_true s.include?(o)
+  assert_true s.include?(1)
+
+  o = c.new
+  inner = Set.new.compare_by_identity
+  inner << o << 1 << 2 << 3 << 4 << 5
+  s = Set[inner]
+  o.set = s
+  s.flatten!
+  assert_true s.compare_by_identity?
+  assert_true s.include?(o)
+  assert_true s.include?(5)
 end

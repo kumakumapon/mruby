@@ -44,6 +44,64 @@ int_bit_length(mrb_state *mrb, mrb_value self)
 
 /*
  *  call-seq:
+ *     int[n] -> 0 or 1
+ *
+ *  Returns the bit of self at position `n`; position 0 is the least
+ *  significant bit. A negative integer is read as a two's complement of
+ *  unlimited width, so its bits at position bit_length and up are all 1.
+ *  Returns 0 for a negative `n`.
+ *
+ *     0b1010[0]    # => 0
+ *     0b1010[1]    # => 1
+ *     0b1010[100]  # => 0
+ *     (-1)[100]    # => 1
+ *     0b1010[-1]   # => 0
+ */
+static mrb_value
+int_aref(mrb_state *mrb, mrb_value self)
+{
+  mrb_value pos = mrb_ensure_integer_type(mrb, mrb_get_arg1(mrb));
+  /* 64 bits for every mrb_int: a bigint can have more bits than a
+     32-bit mrb_int counts */
+  uint64_t n;
+
+#ifdef MRB_USE_BIGINT
+  if (mrb_bigint_p(pos)) {
+    size_t bits = mrb_bint_bit_length(pos);
+
+    if (mrb_bint_sign(mrb, pos) < 0) return mrb_fixnum_value(0);
+    if (bits > 64) {
+      /* past uint64_t, so above every bit that an integer can have:
+         the sign of the receiver */
+      if (mrb_bigint_p(self)) {
+        return mrb_fixnum_value(mrb_bint_sign(mrb, self) < 0);
+      }
+      return mrb_fixnum_value(mrb_integer(self) < 0);
+    }
+    /* C code can make a bigint of a value that mrb_int holds */
+    n = mrb_bint_as_uint64(mrb, pos);
+  }
+  else
+#endif
+  {
+    mrb_int i = mrb_integer(pos);
+
+    if (i < 0) return mrb_fixnum_value(0);
+    n = (uint64_t)i;
+  }
+
+#ifdef MRB_USE_BIGINT
+  if (mrb_bigint_p(self)) {
+    return mrb_fixnum_value(mrb_bint_bit_at(self, n));
+  }
+#endif
+  mrb_int x = mrb_integer(self);
+  if (n >= MRB_INT_BIT) return mrb_fixnum_value(x < 0);
+  return mrb_fixnum_value((mrb_int)(((mrb_uint)x >> n) & 1));
+}
+
+/*
+ *  call-seq:
  *     num.remainder(numeric)  ->  real
  *
  *  `x.remainder(y)` means `x-y*(x/y).truncate`.
@@ -56,6 +114,11 @@ int_remainder(mrb_state *mrb, mrb_value x)
   mrb_value y = mrb_get_arg1(mrb);
   mrb_int a, b;
 
+#ifdef MRB_USE_RATIONAL
+  if (mrb_type(y) == MRB_TT_RATIONAL) {
+    return mrb_funcall_argv(mrb, mrb_as_rational(mrb, x), MRB_SYM(remainder), 1, &y);
+  }
+#endif
 #ifdef MRB_USE_BIGINT
   if (mrb_bigint_p(x)) {
     if (mrb_integer_p(y) || mrb_bigint_p(y)) {
@@ -497,6 +560,7 @@ static const mrb_mt_entry integer_ext_rom_entries[] = {
   MRB_MT_ENTRY(int_digits,     MRB_SYM(digits), MRB_ARGS_OPT(1)),
   MRB_MT_ENTRY(int_size,       MRB_SYM(size),    MRB_ARGS_NONE()),
   MRB_MT_ENTRY(int_bit_length, MRB_SYM(bit_length), MRB_ARGS_NONE()),
+  MRB_MT_ENTRY(int_aref,       MRB_OPSYM(aref),  MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(int_odd,        MRB_SYM_Q(odd),   MRB_ARGS_NONE()),
   MRB_MT_ENTRY(int_even,       MRB_SYM_Q(even),  MRB_ARGS_NONE()),
   MRB_MT_ENTRY(int_gcd,        MRB_SYM(gcd), MRB_ARGS_REQ(1)),

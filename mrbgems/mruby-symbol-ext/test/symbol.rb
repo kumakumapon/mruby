@@ -39,11 +39,37 @@ assert("Symbol#upcase") do
   assert_equal :HELLO, :HELLO.upcase
 end
 
+assert("Symbol#capitalize, #downcase, #upcase - :ascii") do
+  assert_equal :"Äb", :"ÄB".downcase(:ascii)
+  assert_equal :"äB", :"äb".upcase(:ascii)
+  assert_equal :"AÖb", :"aÖB".capitalize(:ascii)
+  [:downcase, :upcase, :capitalize].each do |m|
+    assert_raise(ArgumentError) { :a.__send__(m, :bogus) }
+    assert_raise(ArgumentError) { :a.__send__(m, :ascii, :ascii) }
+  end
+end
+
 assert("Symbol#casecmp") do
   assert_equal 0, :HELLO.casecmp(:hEllO)
   assert_equal 1, :HELLO.casecmp(:hEllN)
   assert_equal(-1, :HELLO.casecmp(:hEllP))
   assert_nil :HELLO.casecmp("hEllO")
+  # the characters between "Z" and "a" come before the letters, as in String
+  assert_equal(-1, :foo_bar.casecmp(:foobar))
+  assert_equal(-1, :_.casecmp(:A))
+  assert_equal 1, :a.casecmp(:_)
+end
+
+assert("Symbol#casecmp?") do
+  assert_true :HELLO.casecmp?(:hEllO)
+  assert_false :HELLO.casecmp?(:hEllN)
+  assert_nil :HELLO.casecmp?("hEllO")
+end
+
+assert("Symbol#casecmp, #casecmp? - Unicode") do
+  skip unless "ä".upcase == "Ä"
+  assert_equal 1, :"ä".casecmp(:"Ä")
+  assert_true :"ä".casecmp?(:"Ä")
 end
 
 assert("Symbol#succ") do
@@ -157,4 +183,10 @@ assert('Symbol#end_with?') do
   assert_false :hello.end_with?("heaven")
   assert_false :hello.end_with?
   assert_raise(TypeError) { :hello.end_with?(:lo) }
+end
+
+assert('Symbol#id2name') do
+  assert_equal 'abc', :abc.id2name
+  assert_equal 'with space', :'with space'.id2name
+  assert_false :abc.id2name.frozen?
 end

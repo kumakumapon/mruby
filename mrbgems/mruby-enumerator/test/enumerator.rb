@@ -274,6 +274,25 @@ assert 'Enumerator#feed mixed' do
   assert_equal [1,nil,3], ary
 end
 
+assert 'Enumerator#feed nil and false' do
+  o = Object.new
+  def o.each(ary)
+    3.times { ary << yield }
+  end
+  ary = []
+  e = o.to_enum :each, ary
+  e.next
+  e.feed false
+  assert_raise(TypeError) { e.feed 1 }
+  e.next
+  e.feed nil
+  assert_raise(TypeError) { e.feed 1 }
+  e.next
+  e.feed true
+  assert_raise(StopIteration) { e.next }
+  assert_equal [false, nil, true], ary
+end
+
 assert 'Enumerator#feed twice' do
   o = Object.new
   def o.each(ary)
@@ -553,12 +572,20 @@ end
 
 assert 'Enumerable#zip' do
   assert_equal [[1, 10], [2, 11], [3, 12]], [1,2,3].zip(10..)
+  assert_equal [[1, 4, 7], [2, 5, 8], [3, 6, nil]], (1..3).zip([4, 5, 6, 0], 7..8)
+  assert_equal [[1, 4], [2, nil], [3, nil]], [1,2,3].zip([4])
 
   ret = []
   assert_equal nil, [1,2,3].zip(10..) { |i| ret << i }
   assert_equal [[1, 10], [2, 11], [3, 12]], ret
 
   assert_raise(TypeError) { [1].zip(1) }
+
+  # the argument adds to the receiver while it is read
+  a = [1]
+  e = Enumerator.new { |y| 5.times { |i| a << i; y << i } }
+  assert_equal [1, 0], a.zip(e) { |v| break v }
+  assert_equal [1, 0], a
 end
 
 assert 'Enumerator.produce' do
@@ -637,6 +664,21 @@ assert("Enumerable#chunk") do
   assert_equal [[1, [1]], [1, [3]], [1, [1]]], result
 
 
+  # the keys are compared with ==, not with ===
+  assert_equal [[Integer, [1, 2]]], [1, 2].chunk { Integer }.to_a
+  assert_equal [[1..3, [1, 2]]], [1, 2].chunk { 1..3 }.to_a
+  assert_equal [[Integer, [1]], [5, [2]]], [1, 2].chunk { |x| x == 1 ? Integer : 5 }.to_a
+  assert_equal [[1..3, [1]], [2, [2]]], [1, 2].chunk { |x| x == 1 ? (1..3) : 2 }.to_a
+
+  # the same object is the same key, whatever its == answers
+  key = Object.new
+  def key.==(other) = false
+  assert_equal [[1, 2]], [1, 2].chunk { key }.map(&:last)
+  if Object.const_defined?(:Float)
+    nan = Float::NAN
+    assert_equal [[1, 2]], [1, 2].chunk { nan }.map(&:last)
+  end
+
   e = [1, 2, 3, 2, 1]
   assert_raise(RuntimeError) { e.chunk { |x| :_arbitrary }.to_a }
 
@@ -661,4 +703,111 @@ assert("Enumerable#chunk_while") do
 
   a = [7, 5, 9, 2, 0, 7, 9, 4, 2, 0]
   assert_equal [[7, 5, 9], [2, 0], [7, 9], [4, 2, 0]], a.chunk_while {|i, j| i % 2 == j % 2 }.to_a
+end
+
+assert("Enumerable#slice_when") do
+  a = [1, 2, 4, 5, 7]
+  e = a.slice_when {|i, j| i + 1 != j }
+  assert_equal [[1, 2], [4, 5], [7]], e.to_a
+  assert_equal [[1, 2], [4, 5], [7]], e.to_a
+  assert_equal [[1]], [1].slice_when { true }.to_a
+  assert_equal [], [].slice_when { true }.to_a
+  assert_raise(ArgumentError) { a.slice_when }
+end
+
+assert("Enumerable#slice_before") do
+  a = [1, 2, 4, 5, 7]
+  e = a.slice_before {|i| i % 2 == 0 }
+  assert_equal [[1], [2], [4, 5, 7]], e.to_a
+  assert_equal [[1], [2], [4, 5, 7]], e.to_a
+  assert_equal [[1, 2], [4], [5], [7]], a.slice_before(4..7).to_a
+  assert_equal [[1, 2, 4, 5, 7]], a.slice_before(1).to_a
+  assert_equal [], [].slice_before(1).to_a
+  assert_raise(ArgumentError) { a.slice_before }
+  assert_raise(ArgumentError) { a.slice_before(1, 2) }
+  assert_raise(ArgumentError) { a.slice_before(1) { true } }
+end
+
+assert("Enumerable#slice_after") do
+  a = [1, 2, 4, 5, 7]
+  e = a.slice_after {|i| i % 2 == 0 }
+  assert_equal [[1, 2], [4], [5, 7]], e.to_a
+  assert_equal [[1, 2], [4], [5, 7]], e.to_a
+  assert_equal [[1, 2, 4], [5], [7]], a.slice_after(4..7).to_a
+  assert_equal [], [].slice_after(1).to_a
+  assert_raise(ArgumentError) { a.slice_after }
+  assert_raise(ArgumentError) { a.slice_after(1, 2) }
+  assert_raise(ArgumentError) { a.slice_after(1) { true } }
+end
+
+assert("Enumerable#slice_when, #slice_before and #slice_after with values yielded together") do
+  e = Enumerator.new {|y| y.yield 1, 2; y.yield 3, 4; y.yield 5, 6 }
+  assert_equal [[[1, 2]], [[3, 4], [5, 6]]], e.slice_when {|a, b| a == [1, 2] && b == [3, 4] }.to_a
+  assert_equal [[[1, 2]], [[3, 4], [5, 6]]], e.slice_before([3, 4]).to_a
+  assert_equal [[[1, 2], [3, 4]], [[5, 6]]], e.slice_after {|a, b| b == 4 }.to_a
+end
+
+assert('Enumerable#chunk, #chunk_while and Enumerator#with_object with values yielded together') do
+  c = Class.new do
+    include Enumerable
+    def each; yield 1, 2; yield 3, 4; self; end
+  end
+  e = c.new
+  assert_equal [[true, [[1, 2], [3, 4]]]], e.chunk { |x| x.size == 2 }.to_a
+  assert_equal [[[1, 2], [3, 4]]], e.chunk_while { |a, b| a[1] + 1 == b[0] }.to_a
+  a = []
+  e.to_enum.with_object(:o) { |x, o| a << [x, o] }
+  assert_equal [[[1, 2], :o], [[3, 4], :o]], a
+end
+
+assert("Enumerator#size") do
+  a = [1, 2]
+  e = a.to_enum(:each) { a.size * 10 }
+  a << 3
+  assert_equal 30, e.size
+  assert_equal 30, e.dup.size
+  assert_equal [1, 2, 3], e.to_a
+  assert_equal [[4, 5]], [a.enum_for(:foo, 4, 5) { |*args| args }.size]
+  assert_nil a.enum_for(:foo) { nil }.size
+  assert_nil a.enum_for(:foo, 4) { 1 }.each(5).size
+
+  assert_equal 3, Enumerator.new(3) { |y| y << 1 }.size
+  assert_equal 42, Enumerator.new(-> { 42 }) { |y| y << 1 }.size
+  assert_nil Enumerator.new { |y| y << 1 }.size
+
+  assert_equal 3, a.each.size
+  assert_equal 3, a.each.with_index.size
+  assert_nil Object.new.to_enum(:foo).size
+  assert_nil 5.to_enum(:foo).size
+  assert_nil "abc".to_enum(:foo).size
+end
+
+assert("Enumerator#to_a of a method that looks at the value of its block") do
+  assert_equal [1, 2, 3], [1, 2, 3].find.to_a
+  assert_equal [1, 2, 3], (1..3).find.entries
+  h = {a: 1, b: 2}
+  assert_equal [[:a, 1], [:b, 2]], h.reject!.to_a
+  assert_equal({a: 1, b: 2}, h)
+end
+
+assert("Enumerator#size of the enumerators of Integer and String") do
+  assert_equal 5, 5.times.size
+  assert_equal 0, -5.times.size
+  assert_equal 3, 5.upto(7).size
+  assert_equal 0, 5.upto(4).size
+  assert_equal 5, 5.downto(1).size
+  assert_equal 0, 5.downto(6).size
+  assert_equal 5, 5.times.with_index.size
+  assert_equal 3, "abc".each_byte.size
+  if Object.const_defined?(:Float)
+    assert_equal Float::INFINITY, 1.upto(Float::INFINITY).size
+    assert_equal Float::INFINITY, 1.downto(-Float::INFINITY).size
+    assert_equal 0, 1.upto(-Float::INFINITY).size
+    assert_equal 0, 1.upto(Float::NAN).size
+    assert_equal 0, 1.downto(Float::NAN).size
+    assert_equal 3, 1.upto(3.5).size
+    assert_equal 4, 5.downto(1.5).size
+    e = 5.downto(1.0000000000000002)
+    assert_equal e.to_a.size, e.size
+  end
 end

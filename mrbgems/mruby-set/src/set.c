@@ -19,39 +19,16 @@
 /* Use khash.h for set implementation - set mode (no values, only keys) */
 KHASH_DECLARE(set_val, mrb_value, char, FALSE)  /* FALSE = set mode */
 
-/* Helper for protected hash computation */
-static mrb_value
-kset_hash_body(mrb_state *mrb, void *data)
-{
-  mrb_value *key = (mrb_value*)data;
-  return mrb_int_value(mrb, mrb_obj_hash_code(mrb, *key));
-}
-
-/* Helper for protected equality check */
-struct kset_eql_data {
-  mrb_value a;
-  mrb_value b;
-};
-
-static mrb_value
-kset_eql_body(mrb_state *mrb, void *data)
-{
-  struct kset_eql_data *d = (struct kset_eql_data*)data;
-  return mrb_bool_value(mrb_eql(mrb, d->a, d->b));
-}
-
-/* Hash and equality functions for mrb_value keys */
-/* These use mrb_protect_error to catch exceptions and prevent leaks in khash rebuild */
+/* Hash and equality functions for mrb_value keys. #hash and #eql? can raise,
+   so nothing may be left halfway where one of these is called. What they leave
+   in the arena is released: a rebuild calls them for every element. */
 static inline khint_t
 kset_hash_value(mrb_state *mrb, mrb_value key)
 {
-  mrb_bool error;
-  mrb_value result = mrb_protect_error(mrb, kset_hash_body, &key, &error);
-  if (error) {
-    mrb->exc = mrb_obj_ptr(result);  /* Store exception to raise later */
-    return 0;  /* Return default hash value */
-  }
-  return (khint_t)mrb_integer(result);
+  int ai = mrb_gc_arena_save(mrb);
+  khint_t code = (khint_t)mrb_obj_hash_code(mrb, key);
+  mrb_gc_arena_restore(mrb, ai);
+  return code;
 }
 
 static inline mrb_bool
@@ -75,20 +52,40 @@ kset_equal_value(mrb_state *mrb, mrb_value a, mrb_value b)
     break;
   }
 
-  struct kset_eql_data data = { a, b };
-  mrb_bool error;
-  mrb_value result = mrb_protect_error(mrb, kset_eql_body, &data, &error);
-  if (error) {
-    mrb->exc = mrb_obj_ptr(result);  /* Store exception to raise later */
-    return FALSE;  /* Return not-equal */
-  }
-  return mrb_test(result);
+  int ai = mrb_gc_arena_save(mrb);
+  mrb_bool eql = mrb_eql(mrb, a, b);
+  mrb_gc_arena_restore(mrb, ai);
+  return eql;
 }
 
-KHASH_DEFINE(set_val, mrb_value, char, FALSE, kset_hash_value, kset_equal_value)
+KHASH_DEFINE_BASE(set_val, mrb_value, char, FALSE, kset_hash_value, kset_equal_value)
+
+#define GOLDEN_RATIO_PRIME 0x9e3779b97f4a7c15ULL
+
+/* The same table for a Set that compares by identity, which calls nothing.
+   It shares the struct and the layout with set_val, so only the functions
+   that hash or compare an element differ. */
+static inline khint_t
+kset_hash_identity(mrb_state *mrb, mrb_value key)
+{
+  (void)mrb;
+  /* the object, as mrb_obj_eq() tells objects apart; an id is an address
+     more often than not, whose low bits say little */
+  return (khint_t)(((uint64_t)mrb_obj_id(key) * GOLDEN_RATIO_PRIME) >> 32);
+}
+
+#define kh_set_id_t kh_set_val_t
+#define kh_keys_set_id kh_keys_set_val
+#define kh_vals_set_id kh_vals_set_val
+#define kh_flags_set_id kh_flags_set_val
+KH_FUNC_SCOPE khint_t kh_put_set_id(mrb_state *mrb, kh_set_id_t *h, mrb_value key, int *ret);
+KH_FUNC_SCOPE void kh_resize_set_id(mrb_state *mrb, kh_set_id_t *h, khint_t new_n_buckets);
+KH_FUNC_SCOPE void kh_init_data_set_id(mrb_state *mrb, kh_set_id_t *h, khint_t size);
+KH_FUNC_SCOPE void kh_destroy_data_set_id(mrb_state *mrb, kh_set_id_t *h);
+KH_FUNC_SCOPE void kh_replace_set_id(mrb_state *mrb, kh_set_id_t *dst, const kh_set_id_t *src);
+KHASH_DEFINE(set_id, mrb_value, char, FALSE, kset_hash_identity, mrb_obj_eq)
 
 #define KSET_INITIAL_SIZE 4
-#define GOLDEN_RATIO_PRIME 0x9e3779b97f4a7c15ULL
 
 /* Compatibility layer and type definitions */
 typedef kh_set_val_t kset_t;
@@ -99,10 +96,7 @@ typedef khint_t kset_iter_t;
 #define kset_init_data(mrb, s, sz) kh_init_data(set_val, mrb, s, sz)
 #define kset_destroy_data(mrb, s) kh_destroy_data(set_val, mrb, s)
 #define kset_clear(mrb, s) kh_clear(set_val, mrb, s)
-#define kset_resize(mrb, s, sz) kh_resize(set_val, mrb, s, sz)
-#define kset_put(mrb, s, k) kh_put(set_val, mrb, s, k)
-#define kset_put2(mrb, s, k, r) kh_put2(set_val, mrb, s, k, r)
-#define kset_get(mrb, s, k) kh_get(set_val, mrb, s, k)
+#define kset_put(mrb, s, k) kset_put2(mrb, s, k, NULL)
 #define kset_del(mrb, s, k) kh_del(set_val, mrb, s, k)
 #define kset_exist(s, k) kh_exist(set_val, s, k)
 #define kset_key(s, k) kh_key(set_val, s, k)
@@ -146,7 +140,110 @@ set_get_kset_mut(mrb_state *mrb, mrb_value self)
 /* Get RSet pointer from embedded kset_t pointer */
 #define kset_to_rset(kset) ((struct RBasic*)((char*)(kset) - offsetof(struct RSet, set)))
 
-/* Copy all elements from src to dst (merge operation) */
+/* Flag of a Set that compares its elements by identity */
+#define MRB_SET_COMPARE_BY_IDENTITY (1 << 0)
+#define kset_identity_p(s) ((mrb_bool)((kset_to_rset(s)->flags & MRB_SET_COMPARE_BY_IDENTITY) != 0))
+
+/* Move the elements of h to a new table. That calls #hash and #eql?, which can
+   raise. Until it is done the new table belongs to a Set of its own, which the
+   GC marks, and frees when the move is given up. */
+static void
+kh__rebuild_set_val(mrb_state *mrb, kset_t *h, khint_t new_n_buckets)
+{
+  void *data = h->data;
+  khint_t n_buckets = h->n_buckets, size = h->size;
+  int ai = mrb_gc_arena_save(mrb);
+  struct RSet *to = MRB_OBJ_ALLOC(mrb, MRB_TT_SET, NULL);
+  int ai2 = mrb_gc_arena_save(mrb);
+
+  kset_init_data(mrb, &to->set, new_n_buckets);
+  KSET_FOREACH(h, k) {
+    mrb_value key = kset_key(h, k);
+    mrb_gc_protect(mrb, key);
+    kh_put(set_val, mrb, &to->set, key);
+    mrb_field_write_barrier_value(mrb, (struct RBasic*)to, key);
+    if (h->data != data || h->n_buckets != n_buckets || h->size != size) {
+      mrb_raise(mrb, E_RUNTIME_ERROR, "hash table modified during callback");
+    }
+    mrb_gc_arena_restore(mrb, ai2);
+  }
+  *h = to->set;
+  to->set.data = NULL;
+  mrb_free(mrb, data);
+  mrb_gc_arena_restore(mrb, ai);
+}
+
+/* The operations that hash or compare; every kset_t is one inside a Set */
+static kset_iter_t
+kset_get(mrb_state *mrb, kset_t *set, mrb_value key)
+{
+  if (kset_identity_p(set)) return kh_get(set_id, mrb, set, key);
+  return kh_get(set_val, mrb, set, key);
+}
+
+static kset_iter_t
+kset_put2(mrb_state *mrb, kset_t *set, mrb_value key, int *ret)
+{
+  if (kset_identity_p(set)) return kh_put2(set_id, mrb, set, key, ret);
+  return kh_put2(set_val, mrb, set, key, ret);
+}
+
+static void
+kset_resize(mrb_state *mrb, kset_t *set, khint_t size)
+{
+  if (kset_identity_p(set)) kh_resize(set_id, mrb, set, size);
+  else kh_resize(set_val, mrb, set, size);
+}
+
+/* Make a set compare by identity, or by #eql? again. The table is a new one
+   where it has elements, so that an operation whose callback comes here
+   finds it modified (see KHASH_CHECK_MODIFIED). */
+static void
+kset_compare_as(mrb_state *mrb, kset_t *set, mrb_bool identity)
+{
+  if (identity == kset_identity_p(set)) return;
+  if (!kset_is_uninitialized(set) && (set->n_buckets > 0 || set->size > 0)) {
+    if (!identity) {
+      kh_resize(set_val, mrb, set, set->n_buckets);
+    }
+    else if (set->n_buckets > 0) {
+      kh_resize(set_id, mrb, set, set->n_buckets);
+    }
+    else {
+      /* a small table is searched in order: a copy will do */
+      kset_t copy = { NULL, 0, 0 };
+      kh_replace(set_val, mrb, &copy, set);
+      kset_destroy_data(mrb, set);
+      *set = copy;
+    }
+  }
+  if (identity) kset_to_rset(set)->flags |= MRB_SET_COMPARE_BY_IDENTITY;
+  else kset_to_rset(set)->flags &= ~MRB_SET_COMPARE_BY_IDENTITY;
+}
+
+/* A new empty Set of class c. The initialize of a subclass may not call super,
+   which leaves the table to be made here. */
+static mrb_value
+set_new(mrb_state *mrb, struct RClass *c)
+{
+  mrb_value obj = mrb_obj_new(mrb, c, 0, NULL);
+  kset_t *set = set_get_kset(mrb, obj);
+  if (kset_is_uninitialized(set)) kset_init_data(mrb, set, KSET_INITIAL_SIZE);
+  return obj;
+}
+
+/* A new empty Set of the class of self that compares as self does */
+static mrb_value
+set_new_like(mrb_state *mrb, mrb_value self)
+{
+  mrb_value obj = set_new(mrb, mrb_obj_class(mrb, self));
+  kset_compare_as(mrb, set_get_kset(mrb, obj), kset_identity_p(set_get_kset(mrb, self)));
+  return obj;
+}
+
+/* Copy all elements from src to dst (merge operation). Adding one may call
+   the #hash of others, as dst grows, which can empty src: each is kept on the
+   arena while it is added. */
 static void
 kset_copy_merge(mrb_state *mrb, kset_t *dst, kset_t *src)
 {
@@ -155,6 +252,7 @@ kset_copy_merge(mrb_state *mrb, kset_t *dst, kset_t *src)
     int ai = mrb_gc_arena_save(mrb);
     KSET_FOREACH(src, k) {
       mrb_value key = kset_key(src, k);
+      mrb_gc_protect(mrb, key);
       kset_put(mrb, dst, key);
       mrb_field_write_barrier_value(mrb, dst_obj, key);
       mrb_gc_arena_restore(mrb, ai);
@@ -210,10 +308,8 @@ mrb_set_memsize(mrb_value set)
   size_t size = sizeof(struct RSet);
   struct RSet *s = mrb_set_ptr(set);
   kset_t *kset = &s->set;
-  if (kset->data) {
-    /* New khash layout: keys + flags in single allocation */
-    size += sizeof(mrb_value) * kset->n_buckets; /* keys */
-    size += kset->n_buckets / 4; /* flags */
+  if (kset->data && kset->n_buckets > 0) {
+    size += kh__htable_size_set_val(kset->n_buckets);
   }
   return size;
 }
@@ -267,6 +363,7 @@ set_init_copy(mrb_state *mrb, mrb_value self)
   set_ensure_initialized(mrb, orig_set);
 
   kset_t *self_set = set_get_kset(mrb, self);
+  mrb_bool identity = kset_identity_p(orig_set);
   /* Free existing data if already initialized (for replace semantics) */
   if (!kset_is_uninitialized(self_set)) {
     kset_destroy_data(mrb, self_set);
@@ -277,6 +374,9 @@ set_init_copy(mrb_state *mrb, mrb_value self)
   if (!kset_is_empty(orig_set)) {
     kh_replace(set_val, mrb, self_set, orig_set);
   }
+  /* the table is hashed the way of the original */
+  if (identity) mrb_basic_ptr(self)->flags |= MRB_SET_COMPARE_BY_IDENTITY;
+  else mrb_basic_ptr(self)->flags &= ~MRB_SET_COMPARE_BY_IDENTITY;
   /* the elements came in by a copy, past the barrier on each insert */
   mrb_write_barrier(mrb, mrb_basic_ptr(self));
 
@@ -504,6 +604,12 @@ set_core_subtract(mrb_state *mrb, mrb_value self)
   kset_t *other_set = set_get_kset(mrb, other);
   if (kset_is_empty(other_set)) return mrb_true_value();
 
+  if (mrb_obj_equal(mrb, self, other)) {
+    /* the loop below would delete from the table it walks */
+    kset_clear(mrb, self_set);
+    return mrb_true_value();
+  }
+
   /* Remove all elements that are in other set */
   KSET_FOREACH(other_set, k) {
     mrb_value key = kset_key(other_set, k);
@@ -597,7 +703,7 @@ set_core_intersection(mrb_state *mrb, mrb_value self)
   }
 
   /* Create a new empty set of the same class as self */
-  mrb_value result = mrb_obj_new(mrb, mrb_obj_class(mrb, self), 0, NULL);
+  mrb_value result = set_new_like(mrb, self);
   kset_t *result_set = set_get_kset(mrb, result);
 
   kset_t *self_set = set_get_kset(mrb, self);
@@ -639,7 +745,13 @@ set_core_xor(mrb_state *mrb, mrb_value self)
     return mrb_nil_value();
   }
 
-  mrb_value result = mrb_obj_new(mrb, mrb_obj_class(mrb, self), 0, NULL);
+  /* each lookup below goes by the set it is made in, so the two have to
+     compare alike; the caller makes such a set out of other */
+  if (kset_identity_p(set_get_kset(mrb, self)) != kset_identity_p(set_get_kset(mrb, other))) {
+    return mrb_nil_value();
+  }
+
+  mrb_value result = set_new_like(mrb, self);
   kset_t *result_set = set_get_kset(mrb, result);
   kset_t *self_set, *other_set;
 
@@ -733,6 +845,11 @@ set_equal(mrb_state *mrb, mrb_value self)
     return mrb_false_value();
   }
 
+  /* One compares by identity and the other does not */
+  if (kset_identity_p(self_set) != kset_identity_p(other_set)) {
+    return mrb_false_value();
+  }
+
   /* Compare elements: iterate through the smaller hash for efficiency */
   int ai = mrb_gc_arena_save(mrb);
   KSET_FOREACH(self_set, k) {
@@ -764,6 +881,10 @@ set_hash_m(mrb_state *mrb, mrb_value self)
   /* Include the size of the set in the hash */
   size_t size = kset_size(set);
   hash ^= size * GOLDEN_RATIO_PRIME;
+
+  if (MRB_RECURSIVE_UNARY_P(mrb, MRB_SYM(hash), self)) {
+    return mrb_fixnum_value((mrb_int)hash);
+  }
 
   if (!kset_is_uninitialized(set) && size > 0) {
     /* Process each element - order independent using XOR */
@@ -968,18 +1089,17 @@ set_proper_subset_p(mrb_state *mrb, mrb_value self)
 }
 
 /*
- * call-seq:
- *   set.intersect?(other) -> true or false
- *
- * Returns true if the set and the given set have at least one element in common.
+ * Core implementation of Set-to-Set intersect?
+ * Returns nil if the argument is not a Set
  */
 static mrb_value
-set_intersect_p(mrb_state *mrb, mrb_value self)
+set_core_intersect(mrb_state *mrb, mrb_value self)
 {
   mrb_value other = mrb_get_arg1(mrb);
 
-  /* Check if other is a Set */
-  set_check_type(mrb, other);
+  if (!set_is_set(other)) {
+    return mrb_nil_value();
+  }
 
   kset_t *self_set = set_get_kset(mrb, self);
   kset_t *other_set = set_get_kset(mrb, other);
@@ -1011,19 +1131,6 @@ set_intersect_p(mrb_state *mrb, mrb_value self)
   }
 
   return mrb_false_value(); /* No common elements found */
-}
-
-/*
- * call-seq:
- *   set.disjoint?(other) -> true or false
- *
- * Returns true if the set and the given set have no elements in common.
- */
-static mrb_value
-set_disjoint_p(mrb_state *mrb, mrb_value self)
-{
-  mrb_value result = set_intersect_p(mrb, self);
-  return mrb_bool_value(!mrb_test(result));
 }
 
 /*
@@ -1060,10 +1167,7 @@ set_cmp(mrb_state *mrb, mrb_value self)
     return mrb_fixnum_value(1); /* Any non-empty set is a proper superset of an empty set */
   }
 
-  /* Compare sizes */
-  mrb_int size_diff = kset_size(self_set) - kset_size(other_set);
-
-  if (size_diff < 0) {
+  if (kset_size(self_set) < kset_size(other_set)) {
     /* self might be a proper subset of other */
     int ai = mrb_gc_arena_save(mrb);
     KSET_FOREACH(self_set, k) {
@@ -1078,7 +1182,7 @@ set_cmp(mrb_state *mrb, mrb_value self)
     /* All elements of self are in other, and self is smaller than other */
     return mrb_fixnum_value(-1); /* self is a proper subset of other */
   }
-  else if (size_diff > 0) {
+  else if (kset_size(self_set) > kset_size(other_set)) {
     /* self might be a proper superset of other */
     int ai = mrb_gc_arena_save(mrb);
     KSET_FOREACH(other_set, k) {
@@ -1093,7 +1197,7 @@ set_cmp(mrb_state *mrb, mrb_value self)
     /* All elements of other are in self, and self is larger than other */
     return mrb_fixnum_value(1); /* self is a proper superset of other */
   }
-  else { /* size_diff == 0 */
+  else {
     /* Same size, check if they're equal */
     mrb_bool is_equal = TRUE;
 
@@ -1121,46 +1225,16 @@ set_cmp(mrb_state *mrb, mrb_value self)
  *   set.join(separator = nil) -> string
  *
  * Returns a string created by converting each element of the set to a string,
- * separated by the given separator.
+ * separated by the given separator. Arrays in the set are joined as well, as
+ * Array#join does.
  */
 static mrb_value
 set_join(mrb_state *mrb, mrb_value self)
 {
   mrb_value separator = mrb_nil_value();
-  mrb_get_args(mrb, "|S", &separator);
+  mrb_get_args(mrb, "|S!", &separator);
 
-  kset_t *set = set_get_kset(mrb, self);
-  if (kset_is_empty(set)) {
-    return mrb_str_new_lit(mrb, "");
-  }
-
-  /* Create result string */
-  mrb_value result = mrb_str_new_capa(mrb, 64);  /* Initial capacity */
-  /* an element's to_s must not reach the string under construction */
-  mrb_str_ptr(result)->c = NULL; /* hide from ObjectSpace.each_object */
-  mrb_bool first = TRUE;
-
-  /* Iterate through all elements */
-  int ai = mrb_gc_arena_save(mrb);
-  KSET_FOREACH(set, k) {
-    if (!first) {
-      if (!mrb_nil_p(separator)) {
-        mrb_str_cat(mrb, result, RSTRING_PTR(separator), RSTRING_LEN(separator));
-      }
-    }
-    else {
-      first = FALSE;
-    }
-
-    mrb_value elem = kset_key(set, k);
-    mrb_value str = mrb_obj_as_string(mrb, elem);
-    mrb_str_cat_str(mrb, result, str);
-
-    mrb_gc_arena_restore(mrb, ai);
-  }
-  mrb_str_ptr(result)->c = mrb->string_class;
-
-  return result;
+  return mrb_ary_join(mrb, set_to_a(mrb, self), separator);
 }
 
 /*
@@ -1244,6 +1318,53 @@ set_reset(mrb_state *mrb, mrb_value self)
 }
 
 /*
+ * Make a set compare as another one does; what is not a Set leaves it as
+ * it is.
+ * This is an internal method that will be called from Ruby
+ */
+static mrb_value
+set_core_compare_like(mrb_state *mrb, mrb_value self)
+{
+  mrb_value other = mrb_get_arg1(mrb);
+  kset_t *set = set_get_kset_mut(mrb, self);
+
+  if (set_is_set(other)) {
+    kset_compare_as(mrb, set, kset_identity_p(set_get_kset(mrb, other)));
+  }
+  return self;
+}
+
+/*
+ * call-seq:
+ *   set.compare_by_identity -> self
+ *
+ * Makes the set compare its elements by their identity, so that two
+ * elements are the same only when they are the same object.
+ */
+static mrb_value
+set_compare_by_identity(mrb_state *mrb, mrb_value self)
+{
+  kset_t *set = set_get_kset(mrb, self);
+  set_ensure_initialized(mrb, set);
+  if (kset_identity_p(set)) return self;
+  mrb_check_frozen_value(mrb, self);
+  kset_compare_as(mrb, set, TRUE);
+  return self;
+}
+
+/*
+ * call-seq:
+ *   set.compare_by_identity? -> true or false
+ *
+ * Returns true if the set compares its elements by their identity.
+ */
+static mrb_value
+set_compare_by_identity_p(mrb_state *mrb, mrb_value self)
+{
+  return mrb_bool_value(kset_identity_p(set_get_kset(mrb, self)));
+}
+
+/*
  * call-seq:
  *   set.add_all(*objects) -> self
  *
@@ -1270,65 +1391,6 @@ set_add_all(mrb_state *mrb, mrb_value self)
 }
 
 /*
- * Optimized implementation for flattening sets
- * Uses a more efficient algorithm with minimal memory usage
- */
-
-/* Small array for tracking seen object IDs to detect cycles */
-#define MAX_NESTED_DEPTH 16
-
-/*
- * Recursively flattens a set by merging nested sets into the target set.
- * Adding an element may call its #hash, which can empty the set that held
- * a nested set: each one walked is kept on the arena while it is.
- *
- * @param mrb The mruby state
- * @param target The target set table to add elements to
- * @param source The source set table to flatten
- * @param seen_count Pointer to the current count of seen sets (recursion depth)
- * @return 0 on success, -1 if recursion depth exceeds maximum
- */
-static int
-set_flatten_recursive(mrb_state *mrb, kset_t *target, kset_t *source, int *seen_count)
-{
-  if (!source || !target) return 0;
-  if (*seen_count >= MAX_NESTED_DEPTH) return -1;
-
-  struct RBasic *target_obj = kset_to_rset(target);
-  int ai = mrb_gc_arena_save(mrb);
-  /* Process each element in the source set */
-  KSET_FOREACH(source, k) {
-    mrb_value elem = kset_key(source, k);
-
-    /* Check if element is a Set */
-    if (set_is_set(elem)) {
-      /* Increment recursion depth */
-      (*seen_count)++;
-
-      /* Recursively flatten the nested set */
-      mrb_gc_protect(mrb, elem);
-      kset_t *nested_set = set_get_kset(mrb, elem);
-      if (nested_set) {
-        int nested_result = set_flatten_recursive(mrb, target, nested_set, seen_count);
-        if (nested_result < 0) {
-          return nested_result; /* Propagate error code */
-        }
-      }
-
-      /* Decrement recursion depth */
-      (*seen_count)--;
-    }
-    else {
-      /* Add non-Set element directly */
-      kset_put(mrb, target, elem);
-      mrb_field_write_barrier_value(mrb, target_obj, elem);
-    }
-    mrb_gc_arena_restore(mrb, ai);
-  }
-  return 0;
-}
-
-/*
  * Helper function: Check if a set has any nested sets
  * Returns TRUE if nested sets found, FALSE otherwise
  */
@@ -1348,16 +1410,62 @@ set_has_nested_sets(mrb_state *mrb, kset_t *set)
 }
 
 /*
- * Helper function: Perform the actual flattening operation
- * Returns the flattened set (creates a new kset_t*)
+ * Adds the elements of source, and of the sets nested in it, to target.
+ *
+ * Sets can nest deeper than the C stack is, so the sets to come back to are
+ * kept in an array, each with the position to go on from; the limit on the
+ * length of an array is one on the depth too. `active` has the
+ * sets being walked, compared by identity: one met again inside itself is
+ * refused, while the same set may appear in separate branches. It also keeps
+ * them alive, as adding an element may call #hash, which can empty the set
+ * that held them. The element itself is kept on the arena meanwhile.
  */
 static void
-set_do_flatten(mrb_state *mrb, kset_t *result_set, kset_t *source_set)
+set_do_flatten(mrb_state *mrb, kset_t *target, mrb_value source)
 {
-  int seen_count = 0;
+  struct RBasic *target_obj = kset_to_rset(target);
+  mrb_value stack = mrb_ary_new(mrb);
+  mrb_value active = set_new(mrb, mrb_class_get_id(mrb, MRB_SYM(Set)));
+  kset_t *active_set = set_get_kset(mrb, active);
+  kset_compare_as(mrb, active_set, TRUE);
+  kset_put(mrb, active_set, source);
+  mrb_field_write_barrier_value(mrb, mrb_basic_ptr(active), source);
 
-  if (set_flatten_recursive(mrb, result_set, source_set, &seen_count) < 0) {
-    mrb_raise(mrb, E_ARGUMENT_ERROR, "flatten recursion depth too deep");
+  int ai = mrb_gc_arena_save(mrb);
+  kset_iter_t k = 0;
+  for (;;) {
+    kset_t *set = set_get_kset(mrb, source);
+    if (kset_is_uninitialized(set) || kset_is_end(set, k)) {
+      if (RARRAY_LEN(stack) == 0) break;
+      kset_del(mrb, active_set, kset_get(mrb, active_set, source));
+      k = (kset_iter_t)mrb_integer(mrb_ary_pop(mrb, stack));
+      source = mrb_ary_pop(mrb, stack);
+      continue;
+    }
+    if (!kset_exist(set, k)) {
+      k++;
+      continue;
+    }
+
+    mrb_value elem = kset_key(set, k);
+    k++;
+    mrb_gc_protect(mrb, elem);
+    if (set_is_set(elem)) {
+      if (!kset_is_end(active_set, kset_get(mrb, active_set, elem))) {
+        mrb_raise(mrb, E_ARGUMENT_ERROR, "tried to flatten recursive Set");
+      }
+      kset_put(mrb, active_set, elem);
+      mrb_field_write_barrier_value(mrb, mrb_basic_ptr(active), elem);
+      mrb_ary_push(mrb, stack, source);
+      mrb_ary_push(mrb, stack, mrb_int_value(mrb, (mrb_int)k));
+      source = elem;
+      k = 0;
+    }
+    else {
+      kset_put(mrb, target, elem);
+      mrb_field_write_barrier_value(mrb, target_obj, elem);
+    }
+    mrb_gc_arena_restore(mrb, ai);
   }
 }
 
@@ -1375,7 +1483,7 @@ set_flatten(mrb_state *mrb, mrb_value self)
 
   /* Fast path for empty sets */
   if (kset_is_empty(self_set)) {
-    return mrb_obj_new(mrb, mrb_obj_class(mrb, self), 0, NULL);
+    return set_new_like(mrb, self);
   }
 
   /* Fast path: check if there are any nested sets */
@@ -1384,10 +1492,10 @@ set_flatten(mrb_state *mrb, mrb_value self)
   }
 
   /* Create a new set and flatten into it */
-  mrb_value result = mrb_obj_new(mrb, mrb_obj_class(mrb, self), 0, NULL);
+  mrb_value result = set_new_like(mrb, self);
   kset_t *result_set = set_get_kset(mrb, result);
 
-  set_do_flatten(mrb, result_set, self_set);
+  set_do_flatten(mrb, result_set, self);
 
   return result;
 }
@@ -1415,10 +1523,12 @@ set_flatten_bang(mrb_state *mrb, mrb_value self)
   mrb_check_frozen_value(mrb, self);
 
   /* Create a temporary set to flatten into (GC-protected) */
-  mrb_value temp = mrb_obj_new(mrb, mrb_obj_class(mrb, self), 0, NULL);
+  mrb_value temp = set_new_like(mrb, self);
   kset_t *temp_set = set_get_kset(mrb, temp);
 
-  set_do_flatten(mrb, temp_set, self_set);
+  set_do_flatten(mrb, temp_set, self);
+  /* a callback may have changed how self compares */
+  kset_compare_as(mrb, temp_set, kset_identity_p(self_set));
 
   /* Swap the data between self and temp */
   kset_t temp_data = *self_set;
@@ -1525,7 +1635,7 @@ set_s_create(mrb_state *mrb, mrb_value klass)
   mrb_get_args(mrb, "*", &argv, &argc);
 
   /* Optimized direct creation */
-  mrb_value set = mrb_obj_new(mrb, mrb_class_ptr(klass), 0, NULL);
+  mrb_value set = set_new(mrb, mrb_class_ptr(klass));
   kset_t *ks = set_get_kset(mrb, set);
 
   for (mrb_int i = 0; i < argc; i++) {
@@ -1556,6 +1666,7 @@ static const mrb_mt_entry set_rom_entries[] = {
   MRB_MT_ENTRY(set_core_union,        MRB_SYM(__union), MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(set_core_difference,   MRB_SYM(__difference), MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(set_core_intersection, MRB_SYM(__intersection), MRB_ARGS_REQ(1)),
+  MRB_MT_ENTRY(set_core_intersect,    MRB_SYM(__intersect), MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(set_core_xor,          MRB_SYM(__xor), MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(set_equal,             MRB_OPSYM(eq), MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(set_hash_m,            MRB_SYM(hash),           MRB_ARGS_NONE()),
@@ -1563,6 +1674,9 @@ static const mrb_mt_entry set_rom_entries[] = {
   MRB_MT_ENTRY(set_inspect,           MRB_SYM(inspect),        MRB_ARGS_NONE()),
   MRB_MT_ENTRY(set_inspect,           MRB_SYM(to_s),           MRB_ARGS_NONE()),
   MRB_MT_ENTRY(set_reset,             MRB_SYM(reset),          MRB_ARGS_NONE()),
+  MRB_MT_ENTRY(set_core_compare_like, MRB_SYM(__compare_like), MRB_ARGS_REQ(1)),
+  MRB_MT_ENTRY(set_compare_by_identity, MRB_SYM(compare_by_identity), MRB_ARGS_NONE()),
+  MRB_MT_ENTRY(set_compare_by_identity_p, MRB_SYM_Q(compare_by_identity), MRB_ARGS_NONE()),
   MRB_MT_ENTRY(set_add_all,           MRB_SYM(add_all), MRB_ARGS_ANY()),
   MRB_MT_ENTRY(set_delete_all,        MRB_SYM(delete_all), MRB_ARGS_ANY()),
   MRB_MT_ENTRY(set_include_all_p,     MRB_SYM_Q(include_all), MRB_ARGS_ANY()),
@@ -1575,8 +1689,6 @@ static const mrb_mt_entry set_rom_entries[] = {
   MRB_MT_ENTRY(set_subset_p,          MRB_OPSYM(le), MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(set_proper_subset_p,   MRB_SYM_Q(proper_subset), MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(set_proper_subset_p,   MRB_OPSYM(lt), MRB_ARGS_REQ(1)),
-  MRB_MT_ENTRY(set_intersect_p,       MRB_SYM_Q(intersect), MRB_ARGS_REQ(1)),
-  MRB_MT_ENTRY(set_disjoint_p,        MRB_SYM_Q(disjoint), MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(set_cmp,               MRB_OPSYM(cmp), MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(set_flatten,           MRB_SYM(flatten),        MRB_ARGS_NONE()),
   MRB_MT_ENTRY(set_flatten_bang,      MRB_SYM_B(flatten),      MRB_ARGS_NONE()),

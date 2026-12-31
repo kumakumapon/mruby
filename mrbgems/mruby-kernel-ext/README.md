@@ -87,7 +87,15 @@ end
 
 Returns the backtrace of a raised exception as `Thread::Backtrace::Location`
 objects. Returns `nil` before the exception is raised, and once its
-backtrace has been replaced with `set_backtrace`.
+backtrace has been replaced with strings by `set_backtrace`.
+
+### `Exception#set_backtrace(array) -> array`
+
+### `Exception#set_backtrace(nil) -> nil`
+
+Sets the backtrace to an array of `Thread::Backtrace::Location` objects, as
+`caller_locations` returns, besides an array of strings. The same goes for the
+third argument of `raise`. An array that mixes the two raises `TypeError`.
 
 ### `__method__ -> symbol | nil`
 
@@ -182,8 +190,11 @@ String(:symbol)     #=> "symbol"
 
 Converts `arg` to an `Array`.
 
-- If `arg` responds to `to_a`, it calls `to_a` to convert.
+- If `arg` responds to `to_ary`, it calls `to_ary` to convert.
+- If not, or if that gives `nil`, it does the same with `to_a`.
 - Otherwise, it returns a new array containing `arg` as its single element.
+
+A `TypeError` is raised if either method gives anything else.
 
 Examples:
 

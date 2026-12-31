@@ -52,7 +52,12 @@ struct mrb_io {
                is_socket:1,
                close_fd:1,
                close_fd2:1,
-               binmode:1;
+               binmode:1,
+               enc_named:1,  /* an encoding was named: mode, option or set_encoding */
+               append:1,     /* the rest of the mode, for a reopen without one */
+               creat:1,
+               trunc:1,
+               excl:1;
   struct mrb_io_buf *buf;
 };
 

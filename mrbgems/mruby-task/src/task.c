@@ -29,8 +29,16 @@
     } \
   } while (0)
 
-/* Convert microseconds to tick count */
-#define USEC_TO_TICKS(usec) (((usec) / 1000) / MRB_TICK_UNIT)
+/* The ticks to wait for `usec` microseconds to pass: rounded up, and one
+   more as part of the current tick has passed already. None for 0, which
+   only gives the other tasks a turn. */
+static uint32_t
+usec_to_ticks(uint32_t usec)
+{
+  const uint32_t unit = MRB_TICK_UNIT * 1000;
+  if (usec == 0) return 0;
+  return (usec - 1) / unit + 2;
+}
 
 /* Maximum value for scheduler_lock (uint8_t max) */
 #define MRB_TASK_SCHEDULER_LOCK_MAX 255
@@ -223,6 +231,9 @@ mrb_task_mark_all(mrb_state *mrb)
           }
         }
       }
+
+      /* Mark what `$!` names in the task */
+      mrb_gc_mark(mrb, (struct RBasic*)c->errinfo);
 
       /* Mark fiber */
       mrb_gc_mark(mrb, (struct RBasic*)c->fib);
@@ -421,8 +432,12 @@ task_init_context(mrb_state *mrb, mrb_task *t, const struct RProc *proc)
     }
   }
 
-  /* Set receiver to top self */
-  c->stbase[0] = mrb_top_self(mrb);
+  /* The receiver is the one the block was made with, read off the block's
+     own env: the running context is not asked, as a task can be made where
+     it has no frame. A proc without an env is a program or its like, and
+     runs with top self. */
+  const struct REnv *env = MRB_PROC_ENV(proc);
+  c->stbase[0] = (env && env->stack) ? env->stack[0] : mrb_top_self(mrb);
 
   /* Initialize callinfo stack (allocated above) */
   static const mrb_callinfo ci_zero = { 0 };
@@ -447,22 +462,15 @@ task_init_context(mrb_state *mrb, mrb_task *t, const struct RProc *proc)
 
 /* The task whose slice this is, or NULL on the root context. mrb->c is the
    task's own context, or a fiber the task is running: a fiber's context
-   lies in no mrb_task, so it is followed back through its resumers to the
-   task's, or to the root context when the fiber was resumed outside any
-   task. A transferred fiber has no resumer to follow, so the running task
-   is read off the ready queue, the way mrb_tick does. */
+   lies in no mrb_task, so it is followed back to the task's, or to the root
+   context when the fiber was resumed outside any task. */
 mrb_task*
 mrb_task_running(mrb_state *mrb)
 {
   struct mrb_context *c = mrb->c;
 
   while (c->fib && !MRB_FLAG_TEST(c->fib, MRB_FL_FIBER_BORROWED)) {
-    if (!c->prev) {
-      for (mrb_task *t = q_ready_; t; t = t->next) {
-        if (t->status == MRB_TASK_STATUS_RUNNING) return t;
-      }
-      return NULL;
-    }
+    if (!c->prev) return NULL;
     c = c->prev;
   }
   if (c == mrb->root_c) return NULL;
@@ -956,8 +964,7 @@ sleep_us_impl(mrb_state *mrb, uint32_t usec)
   /* Move to waiting queue */
   t->status = MRB_TASK_STATUS_WAITING;
   t->reason = MRB_TASK_REASON_SLEEP;
-  /* Convert microseconds to ticks (tick unit is in milliseconds) */
-  t->wait.wakeup_tick = mrb_task_normalize_wakeup(tick_ + USEC_TO_TICKS(usec));
+  t->wait.wakeup_tick = mrb_task_normalize_wakeup(tick_ + usec_to_ticks(usec));
 
   /* Update next wakeup time if this task wakes earlier.
    *
@@ -1090,7 +1097,7 @@ task_create_common(mrb_state *mrb, const struct RProc *proc,
   t->reason = MRB_TASK_REASON_NONE;
   t->name = name;
 
-  mrb_value task_obj = mrb_obj_value(mrb_data_object_alloc(mrb, mrb_class_get(mrb, "Task"),
+  mrb_value task_obj = mrb_obj_value(mrb_data_object_alloc(mrb, mrb->task.task_class,
                                                            t, &mrb_task_type));
   t->self = task_obj;
   mrb_gc_register(mrb, task_obj);
@@ -1545,7 +1552,7 @@ mrb_task_raise(mrb_state *mrb, mrb_value self)
 {
   mrb_task *t;
   mrb_value exc = mrb_obj_value(E_RUNTIME_ERROR);
-  mrb_value mesg = mrb_nil_value();
+  mrb_value mesg = mrb_undef_value();
 
   TASK_GET_PTR_OR_RAISE(t, self);
   if (mrb_get_args(mrb, "|oo", &exc, &mesg) == 0) {
@@ -1717,8 +1724,7 @@ mrb_execute_proc_synchronously(mrb_state *mrb, mrb_value proc_val, mrb_int argc,
   task_init_context(mrb, t, proc);
 
   /* Create wrapper object (not registered with GC as we'll free it manually) */
-  struct RClass *task_class = mrb_class_get(mrb, "Task");
-  mrb_value task_obj = mrb_obj_value(mrb_data_object_alloc(mrb, task_class, t, &mrb_task_type));
+  mrb_value task_obj = mrb_obj_value(mrb_data_object_alloc(mrb, mrb->task.task_class, t, &mrb_task_type));
   t->self = task_obj;
 
   /* 3. Move task from DORMANT to READY */
@@ -2096,6 +2102,7 @@ mrb_task_init_context(mrb_state *mrb, mrb_value task, struct RProc *proc)
   }
   mrb_free(mrb, c->svars);
   c->svars = NULL;
+  c->errinfo = NULL;
 
   /* Re-initialize context */
   task_init_context(mrb, t, proc);
@@ -2116,6 +2123,7 @@ mrb_task_reset_context(mrb_state *mrb, mrb_value task)
   task_abandon_fibers(mrb, t);
   c->ci = c->cibase;
   c->status = MRB_TASK_CREATED;
+  c->errinfo = NULL;
   if (c->ci) {
     mrb_vm_ci_target_class_set(c->ci, mrb->object_class);
     /* the special variables of the previous run die with it: the next
@@ -2223,6 +2231,11 @@ mrb_mruby_task_gem_init(mrb_state *mrb)
 
   task_class = mrb_define_class_id(mrb, MRB_SYM(Task), mrb->object_class);
   MRB_SET_INSTANCE_TT(task_class, MRB_TT_DATA);
+
+  /* The class of every task made from here. A script can remove the constant
+     that names it, so it is rooted where no script reaches. */
+  mrb->task.task_class = task_class;
+  mrb_gc_register(mrb, mrb_obj_value(task_class));
 
   /* Task::Error - base error class for task synchronization errors */
   mrb_define_class_under_id(mrb, task_class, MRB_SYM(Error), mrb->eStandardError_class);

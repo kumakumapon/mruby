@@ -45,13 +45,20 @@ class Integer
   #
   # ISO 15.2.8.3.15
   def downto(num, &block)
-    return to_enum(:downto, num) unless block
+    unless block
+      return to_enum(:downto, num) {
+        next 0 unless self >= num
+        num.infinite? ? -num : self - num.ceil + 1
+      }
+    end
 
+    # no step past num, which may be the least Integer there is
     i = self.to_i
-    while i >= num
+    while i > num
       yield i
       i -= 1
     end
+    yield i if i >= num
     self
   end
 
@@ -70,7 +77,7 @@ class Integer
   #
   # ISO 15.2.8.3.22
   def times(&block)
-    return to_enum(:times) unless block
+    return to_enum(:times) { self < 0 ? 0 : self } unless block
 
     i = 0
     while i < self
@@ -86,25 +93,46 @@ class Integer
   #
   # ISO 15.2.8.3.27
   def upto(num, &block)
-    return to_enum(:upto, num) unless block
+    unless block
+      return to_enum(:upto, num) {
+        next 0 unless self <= num
+        num.infinite? ? num : num.floor - self + 1
+      }
+    end
 
+    # no step past num, which may be the greatest Integer there is
     i = self.to_i
-    while i <= num
+    while i < num
       yield i
       i += 1
     end
+    yield i if i <= num
     self
   end
 
   ##
   # Calls the given block from `self` to `num`
-  # incremented by `step` (default 1).
+  # incremented by `step` (default 1). They can be
+  # given as the keywords `to` and `by` as well.
   #
-  def step(num=nil, step=1, &block)
+  def step(num=nil, step=nil, by: nil, to: nil, &block)
+    unless to.nil?
+      raise ArgumentError, "to is given twice" if num
+      num = to
+    end
+    unless by.nil?
+      raise ArgumentError, "step is given twice" if step
+      step = by
+    end
+    step = 1 if step.nil?
     raise ArgumentError, "step can't be 0" if step == 0
     return to_enum(:step, num, step) unless block
 
     i = __coerce_step_counter(step)
+    unless i.equal?(self)
+      i.step(num, step, &block)
+      return self
+    end
     if num == self || step.infinite?
       yield(i) if step > 0 && i <= (num||i) || step < 0 && i >= (num||-i)
     elsif num == nil
@@ -130,15 +158,43 @@ end
 class Float
   ##
   # Calls the given block from `self` to `num`
-  # incremented by `step` (default 1).
+  # incremented by `step` (default 1). Each value is `self + i * step`
+  # where possible, so that errors do not add up. `num` and `step` can be
+  # given as the keywords `to` and `by` as well.
   #
-  def step(num=nil, step=1, &block)
+  def step(num=nil, step=nil, by: nil, to: nil, &block)
+    unless to.nil?
+      raise ArgumentError, "to is given twice" if num
+      num = to
+    end
+    unless by.nil?
+      raise ArgumentError, "step is given twice" if step
+      step = by
+    end
+    step = 1 if step.nil?
     raise ArgumentError, "step can't be 0" if step == 0
     return to_enum(:step, num, step) unless block
 
     i = self
     if num == self || step.infinite?
       yield(i) if step > 0 && i <= (num||i) || step < 0 && i >= (num||-i)
+    elsif (num.nil? || (step > 0 ? i <= num : i >= num)) && (n = __step_count(num, step))
+      step = step.to_f
+      num = num.to_f if num
+      beg = self
+      i = 0
+      while i <= n
+        v = i * step + beg
+        v = num if num && (step > 0 ? num < v : v < num)
+        yield(v)
+        i += 1
+        if i == 0x40000000
+          # start counting again before `i` overflows with MRB_INT32
+          beg += i * step
+          n -= i
+          i = 0
+        end
+      end
     elsif num == nil
       while true
         yield(i)

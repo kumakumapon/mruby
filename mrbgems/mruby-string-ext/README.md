@@ -334,10 +334,11 @@ Example:
 
 ### `String#swapcase`
 
-Returns a copy of `str` with uppercase alphabetic characters converted to lowercase and lowercase characters converted to uppercase. On a build defining `MRB_UTF8_STRING` every character Unicode gives a case is swapped, and a swap may spell a character as several (`"ß".swapcase` is `"SS"`); otherwise, and for a string read as bytes, only the ASCII region is affected.
+Returns a copy of `str` with uppercase alphabetic characters converted to lowercase and lowercase characters converted to uppercase. On a build defining `MRB_UTF8_STRING` every character Unicode gives a case is swapped, and a swap may spell a character as several (`"ß".swapcase` is `"SS"`); otherwise, and for a string read as bytes, only the ASCII region is affected. With `:ascii`, only the ASCII region is affected on every build.
 
 ```ruby
-str.swapcase   #=> new_str
+str.swapcase           #=> new_str
+str.swapcase(:ascii)   #=> new_str
 ```
 
 Example:
@@ -352,7 +353,8 @@ Example:
 Equivalent to `String#swapcase`, but modifies the receiver in place. Returns `str`, or `nil` if no changes were made.
 
 ```ruby
-str.swapcase!   #=> str or nil
+str.swapcase!           #=> str or nil
+str.swapcase!(:ascii)   #=> str or nil
 ```
 
 Example:
@@ -507,7 +509,7 @@ b.tr_s!('x', 'y')      #=> nil
 Builds a set of characters from the `other_str` parameter(s). Returns a new string where runs of the same character that occur in this set are replaced by a single character. If no arguments are given, all runs of identical characters are replaced.
 
 ```ruby
-str.squeeze([other_str])    #=> new_str
+str.squeeze([other_str]*)   #=> new_str
 ```
 
 Example:
@@ -523,7 +525,7 @@ Example:
 Squeezes `str` in place, returning either `str`, or `nil` if no changes were made.
 
 ```ruby
-str.squeeze!([other_str])   #=> str or nil
+str.squeeze!([other_str]*)  #=> str or nil
 ```
 
 Example:
@@ -549,7 +551,7 @@ Example:
 ```ruby
 "hello".delete "l"         #=> "heo"
 "hello".delete "aeiou"     #=> "hll"
-"hello".delete "aeiou", "^l" #=> "l" (deletes vowels, but not 'l')
+"hello".delete "a-z", "^l" #=> "ll" (deletes letters, but not 'l')
 ```
 
 ### `String#delete!`
@@ -582,10 +584,27 @@ Example:
 
 ```ruby
 "hello world".count("lo")            #=> 5
-"hello world".count("lo", "o")       #=> 2 (chars 'l' and 'o', but only 'o' is in both sets)
+"hello world".count("lo", "o")       #=> 2 (only 'o' is in both sets)
 "hello world".count("h")             #=> 1
-"hello world".count("a-e", "h-l")    #=> 3 (chars 'h', 'e', 'l')
+"hello world".count("a-e")           #=> 2 (chars 'e' and 'd')
 "hello world".count("^l")            #=> 8 (all chars except 'l')
+```
+
+### `String#sum`
+
+Returns a basic checksum of `str`: the sum of its bytes, modulo `2**bits`. With `bits` of zero or less, returns the sum as it is.
+
+```ruby
+str.sum(bits = 16)   #=> integer
+```
+
+Example:
+
+```ruby
+"abc".sum                #=> 294
+"abc".sum(8)             #=> 38
+("\xff" * 1000).sum      #=> 58392
+("\xff" * 1000).sum(0)   #=> 255000
 ```
 
 ### `String#hex`

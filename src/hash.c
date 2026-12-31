@@ -366,6 +366,18 @@ float_hash_code(mrb_float f)
 }
 #endif
 
+/* An Integer may hold two numbers, such as `y << 32 | x`, so the high half
+   counts too. It is multiplied, as the XOR of two small numbers is small. */
+static uint32_t
+int_hash_code(mrb_int n)
+{
+#ifdef MRB_INT64
+  return U32(n) ^ (U32((uint64_t)n >> 32) * 0x9e3779b1U);
+#else
+  return U32(n);
+#endif
+}
+
 /* What key hashes to in h, or by eql? when h is NULL.  Identity is decided here,
    in a function too big to inline, so that obj_hash_code() stays small enough
    for every lookup to inline it. */
@@ -375,6 +387,7 @@ key_hash_code(mrb_state *mrb, mrb_value key, const struct RHash *h)
   enum mrb_vtype tt = mrb_type(key);
   uint32_t hash_code;
   mrb_value hash_code_obj;
+  int ai;
 
   if (h && h_identity_p(h)) {
     /* the object, as mrb_obj_eq() tells objects apart; nothing is called */
@@ -397,18 +410,7 @@ key_hash_code(mrb_state *mrb, mrb_value key, const struct RHash *h)
     hash_code = U32(mrb_symbol(key));
     break;
   case MRB_TT_INTEGER:
-    if (mrb_fixnum_p(key)) {
-      hash_code = U32(mrb_fixnum(key));
-    }
-    else {
-#ifdef MRB_USE_BIGINT
-      hash_code = U32(mrb_integer(mrb_bint_hash(mrb, key)));
-#else
-      /* This path should not be reached if bignum is not configured.
-       * Hashing object_id is a fallback to avoid uninitialized value. */
-      hash_code = U32(mrb_obj_id(key));
-#endif
-    }
+    hash_code = int_hash_code(mrb_integer(key));
     break;
 #ifndef MRB_NO_FLOAT
   case MRB_TT_FLOAT:
@@ -416,8 +418,14 @@ key_hash_code(mrb_state *mrb, mrb_value key, const struct RHash *h)
     break;
 #endif
   default:
+    ai = mrb_gc_arena_save(mrb);
     hash_code_obj = mrb_funcall_argv(mrb, key, MRB_SYM(hash), 0, NULL);
-    hash_code = U32(tt) ^ U32(mrb_integer(hash_code_obj));
+#ifdef MRB_USE_BIGINT
+    if (mrb_bigint_p(hash_code_obj)) hash_code_obj = mrb_bint_hash(mrb, hash_code_obj);
+#endif
+    hash_code = U32(tt) ^ int_hash_code(mrb_integer(hash_code_obj));
+    /* a rehash comes here for each key, and the number may be an object */
+    mrb_gc_arena_restore(mrb, ai);
     break;
   }
   hash_code ^= hash_code >> 16;
@@ -526,10 +534,13 @@ entry_deleted_p(const hash_entry* entry)
   return mrb_undef_p(entry->key);
 }
 
+/* A deleted slot has no value.  In the first slot of an entry array, `val`
+   counts the slots `ht_shift` knows to be deleted from the start on. */
 static void
 entry_delete(hash_entry* entry)
 {
   entry->key = mrb_undef_value();
+  entry->val = mrb_fixnum_value(0);
 }
 
 /* Skip deleted slots without ever advancing past `end`, one past the last
@@ -1131,7 +1142,13 @@ static void
 ht_shift(mrb_state *mrb, struct RHash *h, mrb_value *keyp, mrb_value *valp)
 {
   hash_entry *ea = ht_ea(h);
-  EA_EACH(ea, ht_ea_capa(h), ht_size(h), entry) {
+  /* Entries are only added behind the used slots, so the slots that earlier
+     calls found deleted are still deleted.  Without skipping them, emptying a
+     Hash by shift takes quadratic time. */
+  uint32_t n_deleted = entry_deleted_p(ea) ? U32(mrb_fixnum(ea->val)) : 0;
+  EA_EACH(ea + n_deleted, ht_ea_capa(h) - n_deleted, ht_size(h), entry) {
+    /* before the cycle, whose #hash can call Ruby and change the entries */
+    if (entry != ea) ea->val = mrb_fixnum_value(entry - ea);
     IB_CYCLE_BY_KEY(mrb, h, entry->key, it) {
       if (ib_it_get(it) != U32(entry - ea)) continue;
       *keyp = entry->key;
@@ -2511,6 +2528,19 @@ mrb_hash_except_keys(mrb_state *mrb, mrb_value hash)
   return result;
 }
 
+/* whether `name: value` is a valid hash entry without quoting `name`; bytes
+   outside ASCII are taken for letters, as the compiler does */
+static mrb_bool
+sym_key_bare_p(const char *name, mrb_int len)
+{
+  mrb_int i = 0;
+
+  if (len == 0 || ISDIGIT(name[0])) return FALSE;
+  while (i < len && (ISALNUM(name[i]) || name[i] == '_' || !ISASCII(name[i]))) i++;
+  if (i > 0 && i == len-1 && (name[i] == '?' || name[i] == '!')) i++;
+  return i == len;
+}
+
 /*
  * call-seq:
  *    hash.to_s    -> string
@@ -2537,7 +2567,11 @@ mrb_hash_to_s(mrb_state *mrb, mrb_value self)
     mrb_value stored = entry->key;
     if (i++ > 0) mrb_str_cat_lit(mrb, ret, ", ");
     if (mrb_symbol_p(stored)) {
-      mrb_str_cat_str(mrb, ret, mrb_obj_as_string(mrb, stored));
+      mrb_value name = mrb_sym_str(mrb, mrb_symbol(stored));
+      if (!sym_key_bare_p(RSTRING_PTR(name), RSTRING_LEN(name))) {
+        name = mrb_str_inspect(mrb, name);
+      }
+      mrb_str_cat_str(mrb, ret, name);
       mrb_gc_arena_restore(mrb, ai);
       mrb_str_cat_lit(mrb, ret, ": ");
     }
@@ -2619,12 +2653,17 @@ mrb_hash_rassoc(mrb_state *mrb, mrb_value hash)
 {
   mrb_value value = mrb_get_arg1(mrb);
   struct RHash *h = mrb_hash_ptr(hash);
+  int ai = mrb_gc_arena_save(mrb);
   H_EACH(h, entry) {
     mrb_value stored = entry->key;
-    if (obj_eql(mrb, entry->val, value, h)) {
+    /* eql? may replace the entry's value; return the value it matched. */
+    mrb_value matched = entry->val;
+    mrb_gc_protect(mrb, matched);
+    if (obj_eql(mrb, matched, value, h)) {
       entry_check_vacated(mrb, entry, stored);
-      return mrb_assoc_new(mrb, stored, entry->val);
+      return mrb_assoc_new(mrb, stored, matched);
     }
+    mrb_gc_arena_restore(mrb, ai);
   }
   return mrb_nil_value();
 }
@@ -2639,7 +2678,16 @@ hash_equal(mrb_state *mrb, mrb_value hash, mrb_bool eql)
 
   if (mrb_obj_equal(mrb, hash, hash2)) return mrb_true_value();
   if (!mrb_hash_p(hash2)) {
-    return mrb_false_value();
+    /* an object that has `to_hash` is asked instead, as in CRuby;
+       `to_hash` itself is not called */
+    if (!mrb_convertible_p(mrb, hash2, MRB_SYM(to_hash))) return mrb_false_value();
+    /* when that method asks the hash back, the pair is not equal */
+    if (MRB_RECURSIVE_BINARY_FUNC_P(mrb, eql ? MRB_SYM_Q(eql) : MRB_OPSYM(eq), hash, hash2)) {
+      return mrb_false_value();
+    }
+    /* sent, as mrb_eql() answers for a String without calling its `eql?` */
+    if (eql) return mrb_bool_value(mrb_test(mrb_funcall_argv1(mrb, hash2, MRB_SYM_Q(eql), hash)));
+    return mrb_bool_value(mrb_equal(mrb, hash2, hash));
   }
   if (mrb_hash_size(mrb, hash) != mrb_hash_size(mrb, hash2)) {
     return mrb_false_value();
@@ -2687,6 +2735,31 @@ static mrb_value
 mrb_hash_equal(mrb_state *mrb, mrb_value hash)
 {
   return hash_equal(mrb, hash, FALSE);
+}
+
+static uint32_t
+elem_hash_code(mrb_state *mrb, mrb_value v)
+{
+  /* Symbol#hash can keep the symbol above the lower 32 bits */
+  if (mrb_symbol_p(v)) return mrb_obj_hash_code(mrb, v);
+  /* eql? compares strings by content, whatever a subclass answers to hash */
+  if (mrb_string_p(v)) return mrb_str_hash(mrb, v);
+  return U32(mrb_as_int(mrb, mrb_funcall_argv(mrb, v, MRB_SYM(hash), 0, NULL)));
+}
+
+/* internal method `__pair_hash(key, value)`: the two are mixed rather than
+   XORed, as Hash#hash XORs the pairs and could not tell {a: 1, b: 2} from
+   {a: 2, b: 1} otherwise */
+static mrb_value
+hash_pair_hash(mrb_state *mrb, mrb_value self)
+{
+  mrb_value key, val;
+  uint32_t codes[2];
+
+  mrb_get_args(mrb, "oo", &key, &val);
+  codes[0] = elem_hash_code(mrb, key);
+  codes[1] = elem_hash_code(mrb, val);
+  return mrb_int_value(mrb, (mrb_int)mrb_byte_hash((const uint8_t*)codes, sizeof(codes)));
 }
 
 /*
@@ -2741,7 +2814,9 @@ static const mrb_mt_entry hash_rom_entries[] = {
   MRB_MT_ENTRY(mrb_hash_merge_m,          MRB_SYM(__merge),         MRB_ARGS_ANY()),
   MRB_MT_ENTRY(mrb_hash_compact,          MRB_SYM(__compact),       MRB_ARGS_NONE()),                                    /* implementation of Hash#compact! */
   MRB_MT_ENTRY(mrb_hash_pat_values,       MRB_SYM(__pat_values),    MRB_ARGS_REQ(1)),                                    /* for pattern matching keys */
+  MRB_MT_ENTRY(hash_pair_hash,            MRB_SYM(__pair_hash),     MRB_ARGS_REQ(2)),                                    /* for Hash#hash */
   MRB_MT_ENTRY(mrb_hash_except_keys,      MRB_SYM(__except),        MRB_ARGS_REQ(1)),                                    /* for pattern matching **rest */
+  MRB_MT_ENTRY(mrb_hash_empty_m,          MRB_SYM_Q(__empty),       MRB_ARGS_NONE()),                                    /* for `[**h]` */
 };
 
 void

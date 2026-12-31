@@ -31,6 +31,40 @@ assert 'demo' do
   assert_equal "Hello there, Dave!\n", interpreter.ret
 end
 
+assert 'Method#arity and #parameters of an accessor' do
+  readers_and_writers = ->(o, *names) do
+    names.each do |name|
+      m = o.method(name)
+      assert_equal [0, []], [m.arity, m.parameters]
+      assert_equal 0, m.unbind.arity
+      next unless o.respond_to?("#{name}=")
+      m = o.method("#{name}=")
+      assert_equal [1, [[:req]]], [m.arity, m.parameters]
+      assert_equal 1, m.unbind.arity
+      assert_equal 5, m.call(5)
+      assert_equal 5, o.__send__(name)
+      assert_raise(ArgumentError) { m.call }
+      assert_raise(ArgumentError) { m.call(1, 2) }
+    end
+  end
+
+  # a method of its own in C
+  assert_equal [1, [[:req]]], [1.method(:+).arity, 1.method(:+).parameters]
+
+  c = Class.new do
+    attr_accessor :a
+    alias b a
+    alias b= a=
+  end
+  readers_and_writers.(c.new, :a, :b)
+  if Object.const_defined?(:Struct)
+    readers_and_writers.(Struct.new(:a, :b).new(1, 2), :a, :b)
+  end
+  if Object.const_defined?(:Data)
+    readers_and_writers.(Data.define(:a, :b, :c, :d, :e).new(1, 2, 3, 4, 5), :a, :e)
+  end
+end
+
 assert 'Method#arity' do
   Class.new {
     attr_accessor :done
@@ -90,6 +124,20 @@ end
 assert 'instance' do
   assert_kind_of Method, 1.method(:+)
   assert_kind_of UnboundMethod, Integer.instance_method(:+)
+end
+
+assert 'Method#hash and UnboundMethod#hash agree with eql?' do
+  m1 = 1.method(:+)
+  m2 = 1.method(:+)
+  assert_true m1.eql?(m2)
+  assert_equal m1.hash, m2.hash
+  assert_equal :found, {m1 => :found}[m2]
+
+  u1 = Integer.instance_method(:+)
+  u2 = Integer.instance_method(:+)
+  assert_true u1.eql?(u2)
+  assert_equal u1.hash, u2.hash
+  assert_equal :found, {u1 => :found}[u2]
 end
 
 assert 'Method#call' do
@@ -246,8 +294,7 @@ assert 'Method#to_proc' do
     [a, b, c]
   end
   assert_equal [:bar, nil, []], o.method(:foo).to_proc.call(:bar)
-#  We can fix this issue but leave until the problem
-#  assert_equal o.method(:foo).arity, o.method(:foo).to_proc.arity
+  assert_equal o.method(:foo).arity, o.method(:foo).to_proc.arity
 
   def o.bar
     yield 39
@@ -268,6 +315,68 @@ assert 'Method#to_proc' do
   assert_raise(ArgumentError) { nil.method(:__id__).to_proc.call nil, opts: 1 }
 end
 
+assert 'Method#to_proc answers arity and parameters as the method' do
+  o = Object.new
+  def o.none; end
+  def o.one(a) a end
+  def o.two(a, b) [a, b] end
+  def o.opt(a, b=1) end
+  def o.rest(*a) end
+  def o.keyreq(a, k:) end
+  def o.key(a, k: 1, &b) end
+  def o.take(&b) b end
+
+  [:none, :one, :two, :opt, :rest, :keyreq, :key].each do |name|
+    m = o.method(name)
+    assert_equal m.arity, m.to_proc.arity, name.to_s
+    assert_equal m.parameters, m.to_proc.parameters, name.to_s
+    assert_equal m.arity, o.take(&m).arity, name.to_s
+  end
+  assert_equal [0, 1, 2, -2, -1, 2, -2], [:none, :one, :two, :opt, :rest, :keyreq, :key].map {|name| o.method(name).to_proc.arity }
+  assert_equal 1, 3.method(:+).to_proc.arity
+
+  # a copy, and a method made from the proc
+  pr = o.method(:two).to_proc
+  assert_equal 2, pr.dup.arity
+  assert_equal 2, pr.clone.arity
+  c = Class.new { define_method(:two, &pr) }
+  assert_equal 2, c.new.method(:two).arity
+  assert_equal o.method(:two).parameters, c.new.method(:two).parameters
+  assert_equal 2, c.new.method(:two).to_proc.arity
+
+  assert_equal [1, 2], pr.curry[1][2]
+
+  # a method that respond_to_missing? answers for takes anything
+  def o.respond_to_missing?(name, priv) name == :nothing end
+  assert_equal(-1, o.method(:nothing).to_proc.arity)
+
+  # other procs answer for themselves
+  assert_equal 2, proc {|x, y| }.arity
+  assert_equal [[:req, :x]], lambda {|x| }.parameters
+end
+
+assert 'Method#to_proc replaced' do
+  m = 3.method(:+)
+  original = m.to_proc
+  Method.class_eval do
+    alias_method :__test_to_proc, :to_proc
+    def to_proc; lambda {|x, y, z| } end
+  end
+  begin
+    # the lambda of the replacement answers for itself, the one made before
+    # for the method
+    assert_equal 3, m.to_proc.arity
+    assert_equal [[:req, :x], [:req, :y], [:req, :z]], m.to_proc.parameters
+    assert_equal 1, original.arity
+  ensure
+    Method.class_eval do
+      alias_method :to_proc, :__test_to_proc
+      remove_method :__test_to_proc
+    end
+  end
+  assert_equal 1, m.to_proc.arity
+end
+
 assert 'to_s' do
   o = Object.new
   def o.foo; end
@@ -280,6 +389,10 @@ assert 'to_s' do
   assert_match("#<Method: #{ c.inspect }#foo*>", m.inspect)
   m = c.instance_method(:foo)
   assert_match("#<UnboundMethod: #{ c.inspect }#foo*>", m.inspect)
+
+  # one made private in a subclass is no alias
+  m = Class.new(c) { private :foo }.instance_method(:foo)
+  assert_not_include(m.inspect, "foo(foo)")
 end
 
 assert 'owner' do
@@ -378,6 +491,15 @@ assert 'Kernel#singleton_method' do
   assert_raise(TypeError) { o.singleton_method(nil) }
   m = assert_nothing_raised(NameError) { break o.singleton_method(:bar) }
   assert_equal(:bar, m.call)
+
+  # a module of the class makes no singleton method, one of the object does
+  c1.include(Module.new { def inc; :inc; end })
+  assert_equal :inc, o.inc
+  assert_raise(NameError) { o.singleton_method(:inc) }
+  assert_raise(NameError) { c1.new.singleton_method(:inc) }
+  assert_raise(NameError) { o.singleton_method(:then) }
+  o.extend(Module.new { def ext; :ext; end })
+  assert_equal :ext, o.singleton_method(:ext).call
 end
 
 assert 'Method#super_method' do
@@ -427,6 +549,54 @@ assert "Method#initialize_copy" do
   m1 = c.method(:foo)
   m2 = m1.clone
   assert_equal(m1, m2)
+end
+
+assert 'Method#===' do
+  c = Class.new do
+    def even(x) = x % 2 == 0
+    def two(a, b) = [a, b]
+  end
+  even = c.new.method(:even)
+  assert_true even === 2
+  assert_false even === 3
+  assert_equal :even, (case 4 when even then :even else :odd end)
+  assert_equal [2, 4], [1, 2, 3, 4].grep(even)
+  assert_raise(ArgumentError) { c.new.method(:two) === 1 }
+end
+
+assert 'Method#curry' do
+  c = Class.new do
+    def two(a, b) = [a, b]
+    def opt(a, b = :b, *c) = [a, b, c]
+    def none() = :none
+  end
+  two = c.new.method(:two)
+  assert_equal [1, 2], two.curry[1][2]
+  assert_equal [1, 2], two.curry[1, 2]
+  assert_equal [1, 2], two.curry(2)[1][2]
+  assert_true two.curry[1].lambda?
+  assert_raise(ArgumentError) { two.curry(1) }
+  assert_raise(ArgumentError) { two.curry(3) }
+  assert_raise(ArgumentError) { two.curry[1, 2, 3] }
+
+  opt = c.new.method(:opt)
+  assert_equal [1, :b, []], opt.curry[1]
+  assert_equal [1, 2, [3]], opt.curry(3)[1][2][3]
+  assert_equal :none, c.new.method(:none).curry[]
+
+  c.class_eval do
+    def key(k: 1) = k
+    def blk(a, b) = yield(a, b)
+  end
+  key = c.new.method(:key)
+  assert_equal 1, key.curry[]
+  assert_kind_of Proc, key.curry(1)
+  assert_raise(ArgumentError) { key.curry(2) }
+  # as in CRuby, keywords arrive as a Hash
+  assert_raise(ArgumentError) { key.curry(1)[k: 2] }
+  assert_equal [1, 2], two.curry(nil)[1][2]
+  assert_raise(ArgumentError) { two.curry(-3) }
+  assert_equal 12, c.new.method(:blk).curry[3][4] {|x, y| x * y }
 end
 
 assert "Method#<< and Method#>>" do
@@ -479,6 +649,100 @@ assert 'UnboundMethod#super_method' do
   assert_nil(m.super_method)
 end
 
+assert 'Method of a class or module that has been prepended to' do
+  base = Class.new { def foo; [:base]; end }
+  empty = Module.new
+  c = Class.new(base) {
+    prepend empty
+    def foo; [:c] + super; end
+    def bar; end
+  }
+  o = c.new
+  assert_equal [:c, :base], o.method(:foo).call
+  assert_equal [:c, :base], o.method(:foo).unbind.bind(o).call
+  assert_equal [:c, :base], c.instance_method(:foo).bind_call(o)
+  assert_equal base, o.method(:foo).super_method.owner
+  assert_nil o.method(:bar).super_method
+  assert_nil c.instance_method(:bar).super_method
+
+  m = Module.new {
+    prepend empty
+    def foo; [:m] + super; end
+  }
+  o = Class.new(base) { include m }.new
+  assert_equal [:m, :base], o.method(:foo).call
+  assert_equal base, o.method(:foo).super_method.owner
+end
+
+assert 'Method#super_method that is in a module' do
+  m = Module.new { def foo; [:m] + super; end }
+  base = Class.new { def foo; [:base]; end }
+  c1 = Class.new(base) {
+    include m
+    def foo; [:c1] + super; end
+  }
+  # the module is among the ancestors twice
+  c2 = Class.new(c1) {
+    prepend m
+    def foo; [:c2] + super; end
+  }
+  o = c2.new
+  meth = o.method(:foo)
+  owners, results = [], []
+  while meth
+    owners << meth.owner
+    results << meth.call
+    meth = meth.super_method
+  end
+  assert_equal [m, c2, c1, m, base], owners
+  assert_equal [[:m, :c2, :c1, :m, :base], [:c2, :c1, :m, :base], [:c1, :m, :base], [:m, :base], [:base]], results
+end
+
+assert 'Method#super_method with a module that one class has twice' do
+  b = Class.new { def foo; [:b]; end }
+  a = Module.new { def foo; [:a] + super; end }
+  m = Module.new { prepend a }
+  d = Class.new(b) {
+    include a
+    prepend m
+    def foo; [:d] + super; end
+  }
+  o = d.new
+  owners = [a, d, a, b]
+  results = [[:a, :d, :a, :b], [:d, :a, :b], [:a, :b], [:b]]
+
+  meth, umeth = o.method(:foo), d.instance_method(:foo)
+  4.times do |i|
+    assert_equal [owners[i], results[i]], [meth.owner, meth.call]
+    assert_equal [owners[i], results[i]], [umeth.owner, umeth.bind_call(o)]
+    assert_equal results[i], umeth.bind(o).call
+    assert_equal results[i], meth.unbind.bind(o).call
+    assert_equal results[i], meth.dup.call
+    meth, umeth = meth.super_method, umeth.super_method
+  end
+  assert_nil meth
+  assert_nil umeth
+end
+
+assert 'Method of a module bound to an object of an unrelated class' do
+  root = Class.new { def foo; [:root]; end }
+  left = Class.new(root) { def foo; [:left] + super; end }
+  right = Class.new(root) { def foo; [:right] + super; end }
+  m = Module.new { def foo; [:m] + super; end }
+  source = Class.new(left) {
+    include m
+    def foo; [:source] + super; end
+  }
+  o = Class.new(right) { include m }.new
+
+  meth = source.new.method(:foo).super_method
+  assert_equal [:m, :left, :root], meth.call
+  assert_equal [:m, :right, :root], meth.unbind.bind(o).call
+  assert_equal right, meth.unbind.bind(o).super_method.owner
+  assert_equal [:m, :right, :root], source.instance_method(:foo).super_method.bind_call(o)
+  assert_equal [:m, :right, :root], Class.new(left) { include m }.instance_method(:foo).bind_call(o)
+end
+
 assert 'UnboundMethod#bind' do
   m = Module.new{ def meth() :meth end }.instance_method(:meth)
   assert_raise(ArgumentError) { m.bind }
@@ -523,6 +787,36 @@ assert 'UnboundMethod#bind_call' do
 
   assert_raise(ArgumentError) { BasicObject.instance_method(:__id__).bind_call nil, 1 }
   assert_raise(ArgumentError) { BasicObject.instance_method(:__id__).bind_call nil, opts: 1 }
+end
+
+assert 'Method#original_name and UnboundMethod#original_name' do
+  a = Class.new {
+    def orig; end
+    alias_method :once, :orig
+    alias_method :twice, :once
+  }
+  b = Class.new(a) {
+    alias_method :inherited, :twice
+    define_method(:copied, a.instance_method(:once))
+    define_method(:defined) {}
+  }
+
+  assert_equal :orig, a.instance_method(:orig).original_name
+  assert_equal :orig, a.instance_method(:once).original_name
+  assert_equal :once, a.instance_method(:once).name
+  assert_equal :orig, a.instance_method(:twice).original_name
+  assert_equal :orig, b.instance_method(:inherited).original_name
+  assert_equal :orig, b.instance_method(:copied).original_name
+  assert_equal :defined, b.instance_method(:defined).original_name
+
+  assert_equal :orig, b.new.method(:inherited).original_name
+  assert_equal :orig, b.new.method(:inherited).unbind.original_name
+  assert_equal :orig, a.instance_method(:once).bind(a.new).original_name
+
+  # a method written in C, and one only respond_to_missing? knows
+  assert_equal :upcase, 'a'.method(:upcase).original_name
+  c = Class.new { def respond_to_missing?(*) = true }
+  assert_equal :nothing, c.new.method(:nothing).original_name
 end
 
 assert 'Method#parameters and #arity on aliased methods' do
@@ -604,7 +898,7 @@ assert 'Method/UnboundMethod on C-defined (native) methods' do
   assert_nil String.instance_method(:upcase).source_location
 
   # arity: documented values for these core C methods.
-  assert_equal 0,  "x".method(:upcase).arity   # no args
+  assert_equal 0,  "x".method(:length).arity   # no args
   assert_equal 1,  1.method(:+).arity          # one required
   assert_equal(-1, [].method(:push).arity)     # variadic (rest)
   assert_equal(-1, [].method(:first).arity)    # optional
@@ -614,7 +908,7 @@ assert 'Method/UnboundMethod on C-defined (native) methods' do
   # and required args surface as :opt for non-strict procs), so we assert the
   # stable shape rather than pinning exact kind labels -- except :rest, which is
   # meaningful: a variadic C method must expose a rest parameter.
-  assert_equal [], "x".method(:upcase).parameters
+  assert_equal [], "x".method(:length).parameters
   [1.method(:+), [].method(:push), {}.method(:[]), [].method(:first)].each do |m|
     ps = m.parameters
     assert_true ps.is_a?(Array)
@@ -681,6 +975,64 @@ assert('Module#public_instance_method') do
   assert_raise(NameError) { c.public_instance_method(:priv) }
   assert_raise(NameError) { c.public_instance_method(:prot) }
   assert_raise(NameError) { c.public_instance_method(:missing) }
+end
+
+assert('Kernel#public_method') do
+  c = Class.new do
+    def pub; :pub; end
+    def priv; :priv; end
+    private :priv
+    def prot; :prot; end
+    protected :prot
+  end
+  o = c.new
+  def o.sing; :sing; end
+  assert_equal :pub, o.public_method(:pub).call
+  assert_equal :sing, o.public_method(:sing).call
+  assert_equal "1", 1.public_method(:to_s).call
+  e = assert_raise(NameError) { o.public_method(:priv) }
+  assert_equal :priv, e.name
+  assert_raise(NameError) { o.public_method(:prot) }
+  e = assert_raise(NameError) { o.public_method(:missing) }
+  assert_equal :missing, e.name
+  e = assert_raise(NameError) { o.method(:missing) }
+  assert_equal :missing, e.name
+  assert_raise(NameError) { public_method(:puts) }
+end
+
+assert('Kernel#public_method with respond_to_missing?') do
+  c = Class.new do
+    def respond_to_missing?(name, include_private)
+      name == :shown || (name == :hidden && include_private)
+    end
+    def method_missing(name, *args)
+      name
+    end
+  end
+  o = c.new
+  assert_equal :shown, o.public_method(:shown).call
+  # a method respond_to_missing? answers for only with include_private
+  e = assert_raise(NameError) { o.public_method(:hidden) }
+  assert_equal :hidden, e.name
+  assert_equal :hidden, o.method(:hidden).call
+
+  # the hook is asked once: false for public_method, true for method
+  c = Class.new do
+    attr_reader :calls
+    def respond_to_missing?(name, include_private)
+      (@calls ||= []) << include_private
+      name == :shown
+    end
+    def method_missing(name, *args)
+      name
+    end
+  end
+  o = c.new
+  o.public_method(:shown)
+  assert_equal [false], o.calls
+  o = c.new
+  o.method(:shown)
+  assert_equal [true], o.calls
 end
 
 assert('Module#define_method with a Method or UnboundMethod') do
@@ -821,4 +1173,12 @@ assert('UnboundMethod#bind_call of a module method goes on from where it was tak
   e = Class.new(d) { include n }
   assert_equal [:n, :d], e.instance_method(:n).bind_call(e.new)
   assert_equal [:n, :d], n.instance_method(:n).bind_call(e.new)
+end
+
+assert('Kernel#clone with freeze: and an initialize_clone defined from a method in C') do
+  c = Class.new do
+    define_method(:initialize_clone, instance_method(:initialize_copy))
+  end
+  assert_kind_of c, c.new.clone
+  assert_raise(ArgumentError) { c.new.clone(freeze: true) }
 end

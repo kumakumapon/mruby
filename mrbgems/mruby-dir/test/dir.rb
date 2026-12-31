@@ -102,6 +102,8 @@ end
 assert('Dir#close') do
   d = Dir.new(".")
   assert_nothing_raised{d.close}
+  assert_nil d.close            # closing it again does nothing
+  assert_raise(IOError) { d.read }
 end
 
 assert('Dir#each_child') do
@@ -179,6 +181,32 @@ assert('Dir#seek') do
     assert_equal d1, d2
   rescue NotImplementedError => e
     skip e.message
+  end
+end
+
+assert('Dir position methods on a frozen directory') do
+  # neither tell nor seek is implemented on Windows
+  tell = Dir.method_defined?(:tell)
+  methods = [:read, :rewind]
+  methods << :tell if tell
+  methods.each do |method|
+    d = Dir.open(DirTest.sandbox)
+    begin
+      d.freeze
+      assert_raise(FrozenError) { d.__send__(method) }
+    ensure
+      d.close
+    end
+  end
+
+  skip "Dir#seek is not implemented" unless tell && Dir.method_defined?(:seek)
+  d = Dir.open(DirTest.sandbox)
+  begin
+    pos = d.tell
+    d.freeze
+    assert_raise(FrozenError) { d.seek(pos) }
+  ensure
+    d.close
   end
 end
 

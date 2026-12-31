@@ -24,6 +24,26 @@ class Method
       m.call(*args, **opts, &b)
     }
   end
+  # Proc#arity and Proc#parameters know the lambda above by this name
+  alias __to_proc to_proc
+
+  #
+  # call-seq:
+  #   meth.curry        -> proc
+  #   meth.curry(arity) -> proc
+  #
+  # Returns a curried proc based on this method, as Proc#curry does for a
+  # lambda.
+  #
+  #   def add(x, y, z)
+  #     x + y + z
+  #   end
+  #
+  #   method(:add).curry[1][2][3]   #=> 6
+  #
+  def curry(arity=nil)
+    to_proc.__curry(self, arity)
+  end
 
   #
   # call-seq:

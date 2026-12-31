@@ -156,15 +156,18 @@ position between steps.
 The gray stack is a fixed-size array of object pointers:
 
 ```c
-struct RBasic *gray_stack[MRB_GRAY_STACK_SIZE];  /* default 1024 */
+struct RBasic *gray_stack[MRB_GRAY_STACK_SIZE];  /* default 256 */
 size_t gray_stack_top;
 mrb_bool gray_overflow;
+struct mrb_heap_page *gray_rescan;
 ```
 
 When the stack overflows, `gray_overflow` is set to `TRUE`. During
-marking, `gc_gray_rescan()` scans the entire heap to find any gray
-objects that could not be pushed. This guarantees correctness at the
-cost of a full heap scan.
+marking, `gc_gray_rescan()` walks the heap to find the gray objects
+that could not be pushed. When the stack fills up again, the walk stops
+and `gray_rescan` keeps the page it stopped at, so the next call goes on
+from there: a pass visits each page once, whatever the stack size. This
+guarantees correctness at the cost of a heap scan.
 
 ## Write Barriers
 
@@ -338,15 +341,40 @@ When `gc->malloc_threshold` is non-zero (it is `MRB_GC_MALLOC_THRESHOLD`
 by default), the GC also tracks bytes allocated through
 `mrb_realloc_simple()` in `gc->malloc_increase`. When
 `malloc_increase` reaches `malloc_threshold`, the counter resets
-and an incremental GC step runs. This captures memory pressure
+and the collector runs. This captures memory pressure
 from large buffers (e.g., long strings) that would otherwise be
 invisible to the object-count-based debt model.
+
+The buffers that died since a cycle began wait for its end. In a
+cycle that runs in steps, each threshold crossed therefore doubles
+the steps to take, so that the end depends little on the number of
+live objects. With `step_limit` set, it is always a single step.
+
+A minor GC makes the buffers in use at the moment old. So a major GC
+also starts when the strings and arrays that became old since the last
+one hold `malloc_threshold` bytes and 64 bytes per live object.
 
 Only a fresh allocation may step the collector here; a `realloc`
 has already freed the caller's old block and the caller has not
 yet stored the new pointer, so marking in that window would walk
 freed memory. Byte pressure from reallocs is not lost, it fires
 at the next fresh allocation.
+
+C extensions that wrap memory allocated outside `mrb_realloc()`
+(such as `mmap`, `posix_memalign`, GPU/DMA buffers, or third-party
+C libraries) report external byte lifetimes through
+`mrb_gc_adjust_memory_usage(mrb, diff)` (`mruby/gc.h`). A positive
+`diff` (called before the external allocation) adds to `gc->ext_bytes`
+and, when `GC.malloc_threshold` is non-zero and `auto_step` is on,
+runs a minor GC first in generational mode at `malloc_threshold`
+before checking whether surviving plus pending `ext_bytes` still
+reaches the full-GC ceiling (`max(floor, 2 * gc->ext_survived)`, where
+`floor` is `4 * malloc_threshold` up to 48 heap pages and scales up to
+`16 * malloc_threshold` on larger heaps). With `auto_step` off, it
+arms `mrb_gc_scheduler_pending()` via `gc->malloc_increase` instead.
+A negative `diff` (including from `dfree`) lowers `gc->ext_bytes` (and
+`gc->ext_survived` with it) without touching `malloc_increase` or
+invoking GC.
 
 ### Manual
 
@@ -364,7 +392,7 @@ From Ruby: `GC.start`.
 | Macro                          | Default | Description                             |
 | ------------------------------ | ------- | --------------------------------------- |
 | `MRB_HEAP_PAGE_SIZE`           | 1024    | Objects per heap page                   |
-| `MRB_GRAY_STACK_SIZE`          | 1024    | Gray stack capacity                     |
+| `MRB_GRAY_STACK_SIZE`          | 256     | Gray stack capacity                     |
 | `MRB_GC_ARENA_SIZE`            | 100     | Arena size (fixed mode) or initial size |
 | `MRB_GC_FIXED_ARENA`           | off     | Use fixed-size arena                    |
 | `MRB_GC_TURN_OFF_GENERATIONAL` | off     | Disable generational mode               |

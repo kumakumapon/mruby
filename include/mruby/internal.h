@@ -56,6 +56,7 @@ void mrb_class_name_class(mrb_state*, struct RClass*, struct RClass*, mrb_sym);
 mrb_bool mrb_const_name_p(mrb_state*, const char*, mrb_int);
 mrb_value mrb_class_find_path(mrb_state*, struct RClass*);
 mrb_value mrb_mod_to_s(mrb_state *, mrb_value);
+mrb_value mrb_mod_eqq(mrb_state *, mrb_value);
 mrb_value mrb_nil_to_s(mrb_state *, mrb_value);
 mrb_value mrb_true_to_s(mrb_state *, mrb_value);
 mrb_value mrb_false_to_s(mrb_state *, mrb_value);
@@ -63,6 +64,7 @@ mrb_value mrb_false_to_s(mrb_state *, mrb_value);
 mrb_value mrb_flo_to_s(mrb_state *, mrb_value);
 #endif
 void mrb_method_added(mrb_state *mrb, struct RClass *c, mrb_sym mid);
+void mrb_define_method_def(mrb_state *mrb, struct RClass *c, mrb_sym mid, mrb_method_t m);
 mrb_value mrb_mod_define_method_m(mrb_state *mrb, struct RClass *c);
 void mrb_mod_define_method_scoped(mrb_state *mrb, struct RClass *c, mrb_sym mid, mrb_method_t m);
 mrb_noreturn void mrb_method_missing(mrb_state *mrb, mrb_sym name, mrb_value self, mrb_value args);
@@ -84,6 +86,10 @@ struct RArray *mrb_refscope_at(mrb_state *mrb, uint32_t idx);
 struct RProc *mrb_scope_proc_new(mrb_state *mrb, const mrb_irep *irep);
 void mrb_gc_clear_dead_refscopes(mrb_state *mrb);
 #endif
+#ifdef MRB_USE_TO_ARY
+/* kernel.c */
+mrb_value mrb_masgn_ary(mrb_state *mrb, mrb_value v);
+#endif
 mrb_value mrb_mod_const_missing(mrb_state *mrb, mrb_value mod);
 int mrb_mod_method_visibility(mrb_state *mrb, mrb_value mod);
 mrb_value mrb_const_missing(mrb_state *mrb, mrb_value mod, mrb_sym sym);
@@ -95,6 +101,7 @@ mrb_value mrb_obj_extend(mrb_state*, mrb_value obj);
    `struct mrb_state` */
 void mrb_builtin_op_init(mrb_state *mrb);
 void mrb_builtin_op_update(mrb_state *mrb, mrb_sym mid);
+mrb_bool mrb_sym_writer_p(mrb_state *mrb, mrb_sym sym);
 void mrb_idx_op_rearm(mrb_state *mrb, enum mrb_idx_op_slot slot);
 
 mrb_value mrb_obj_equal_m(mrb_state *mrb, mrb_value);
@@ -121,6 +128,7 @@ mrb_noreturn void mrb_exc_raise_with_cause(mrb_state *mrb, mrb_value exc, mrb_va
 mrb_value mrb_get_backtrace(mrb_state *mrb);
 mrb_value mrb_get_packed_backtrace(mrb_state *mrb);
 mrb_value mrb_exc_packed_backtrace(mrb_state *mrb, mrb_value exc);
+void mrb_exc_set_backtrace(mrb_state *mrb, mrb_value exc, mrb_value backtrace);
 mrb_int mrb_backtrace_len(mrb_value bt);
 mrb_bool mrb_backtrace_location(mrb_state *mrb, mrb_value bt, mrb_int i, const char **file, int32_t *lineno, mrb_sym *mid, mrb_value *str);
 void mrb_exc_mesg_set(mrb_state *mrb, struct RException *exc, mrb_value mesg);
@@ -144,6 +152,11 @@ struct mrb_backtrace_location {
 /* gc */
 size_t mrb_gc_mark_mt(mrb_state*, struct RClass*);
 int mrb_equal_in_c(mrb_state*, mrb_value, mrb_value);
+mrb_bool mrb_convertible_p(mrb_state *mrb, mrb_value obj, mrb_sym conv);
+mrb_int mrb_cmpint(mrb_state *mrb, mrb_value c, mrb_value a, mrb_value b);
+mrb_value mrb_obj_clone_m(mrb_state *mrb, mrb_value self);
+void mrb_clone_freeze_check(mrb_state *mrb, mrb_value freeze);
+mrb_value mrb_funcall_kw(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc, const mrb_value *argv, mrb_value kdict);
 void mrb_gc_each_live_object(mrb_state*, int (*)(mrb_state*, struct RBasic*, void*), void*);
 void mrb_gc_free_mt(mrb_state*, struct RClass*);
 #ifdef MRB_USE_REDUCTION
@@ -234,7 +247,6 @@ mrb_value mrb_complex_add(mrb_state *mrb, mrb_value x, mrb_value y);
 mrb_value mrb_complex_sub(mrb_state *mrb, mrb_value x, mrb_value y);
 mrb_value mrb_complex_mul(mrb_state *mrb, mrb_value x, mrb_value y);
 mrb_value mrb_complex_div(mrb_state *mrb, mrb_value x, mrb_value y);
-void mrb_complex_copy(mrb_state *mrb, mrb_value x, mrb_value y);
 #ifndef MRB_COMPLEX_FLOAT_ONLY
 mrb_value mrb_complex_new_value(mrb_state *mrb, mrb_value real, mrb_value imaginary);
 int mrb_complex_mark(mrb_state *mrb, struct RBasic *comp);
@@ -246,11 +258,11 @@ mrb_value mrb_rational_add(mrb_state *mrb, mrb_value x, mrb_value y);
 mrb_value mrb_rational_sub(mrb_state *mrb, mrb_value x, mrb_value y);
 mrb_value mrb_rational_mul(mrb_state *mrb, mrb_value x, mrb_value y);
 mrb_value mrb_rational_div(mrb_state *mrb, mrb_value x, mrb_value y);
+mrb_value mrb_rational_pow(mrb_state *mrb, mrb_value x, mrb_value y);
 mrb_value mrb_as_rational(mrb_state *mrb, mrb_value x);
 mrb_value mrb_rational_canonicalize(mrb_state *mrb, mrb_value x);
 mrb_bool mrb_rational_eq(mrb_state *mrb, mrb_value x, mrb_value y);
 mrb_value mrb_rational_hash(mrb_state *mrb, mrb_value rat);
-void mrb_rational_copy(mrb_state *mrb, mrb_value x, mrb_value y);
 int mrb_rational_mark(mrb_state *mrb, struct RBasic *rat);
 #endif
 #ifdef MRB_USE_COERCE
@@ -315,6 +327,12 @@ mrb_value mrb_vm_svar_get(mrb_state *mrb, enum mrb_svar_index key);
  * nil write into a scope that has none is dropped, nil being what a missing
  * slot already reads as. */
 void mrb_vm_svar_set(mrb_state *mrb, enum mrb_svar_index key, mrb_value v);
+
+/*
+ * Gives the running context special variables of its own for the scope that
+ * `block`, which is about to be called in it, was written in.
+ */
+void mrb_vm_svar_root_set(mrb_state *mrb, const struct RProc *block);
 
 #ifdef MRUBY_PROC_H
 #define MRB_MAKE_STATIC_PROC_FROM_IREP(irep) { \
@@ -413,6 +431,8 @@ mrb_make_static_proc_from_func(mrb_func_t func)
 struct RProc *mrb_closure_new(mrb_state*, const mrb_irep*);
 void mrb_proc_copy(mrb_state *mrb, struct RProc *a, const struct RProc *b);
 mrb_int mrb_proc_arity(const struct RProc *p);
+mrb_bool mrb_proc_takes_values_p(const struct RProc *p);
+mrb_bool mrb_irep_keyreq_p(const mrb_irep *irep, mrb_aspec aspec, int idx);
 struct REnv *mrb_env_new(mrb_state *mrb, struct mrb_context *c, mrb_callinfo *ci, int nstacks, mrb_value *stack, struct RClass *tc);
 mrb_bool mrb_env_detach(mrb_state *mrb, struct REnv *e, struct RBasic *sv, mrb_bool noraise);
 void mrb_env_detach_all(mrb_state *mrb, struct mrb_context *c, mrb_bool resolve);
@@ -820,6 +840,13 @@ int mrb_str_case_convert_unicode(mrb_state *mrb, mrb_value str, enum mrb_case_mo
 #define mrb_str_case_convert_unicode(mrb, str, mode) (-1)
 #endif
 
+/* Read the one optional argument a case method takes: TRUE for `:ascii`, which
+   leaves the walk above out and the caller's ASCII loop as the whole answer,
+   FALSE for none, and `ArgumentError` for anything else. The arguments are
+   those of the method being called, so a method that converts through its bang
+   form reads its own there. */
+mrb_bool mrb_str_case_ascii_opt_p(mrb_state *mrb);
+
 #if defined(MRB_UTF8_STRING) && !defined(MRB_USE_ASCII_CTYPE)
 /* What case a character has, from the tables in unicase.c. A string is
    converted through mrb_str_case_convert_unicode() above; these are for a
@@ -892,6 +919,8 @@ mrb_value mrb_attr_writer(mrb_state *mrb, mrb_value obj);
 mrb_sym mrb_presym_max(void);
 /* keeps a dynamic symbol from the symbol GC for good */
 void mrb_sym_pin(mrb_state *mrb, mrb_sym sym);
+/* interns a name in loaded code, which MRB_SYMBOL_MAX does not limit */
+mrb_sym mrb_intern_code(mrb_state *mrb, const char *name, size_t len);
 
 /* variable */
 mrb_value mrb_vm_special_get(mrb_state*, mrb_sym);
@@ -917,9 +946,12 @@ mrb_bool mrb_vm_cv_defined_p(mrb_state *mrb, const struct RProc *proc, mrb_sym s
 struct RClass *mrb_vm_cref_class(mrb_state *mrb, mrb_callinfo *ci);
 struct RClass *mrb_vm_definee_class(mrb_state *mrb, mrb_callinfo *ci);
 #ifndef MRB_NO_CONST_CACHE
+struct RClass *mrb_const_cache_scope(mrb_state *mrb, mrb_callinfo *ci);
 void mrb_const_cache_forget_irep(mrb_state *mrb, const struct mrb_irep *irep);
+void mrb_const_cache_forget_class(mrb_state *mrb, const struct RClass *c);
 #else
 #define mrb_const_cache_forget_irep(mrb, irep) ((void)0)
+#define mrb_const_cache_forget_class(mrb, c) ((void)0)
 #endif
 struct RProc *mrb_method_proc_new(mrb_state *mrb, const mrb_irep *irep);
 mrb_bool mrb_gv_defined(mrb_state *mrb, mrb_sym sym);
@@ -1085,6 +1117,7 @@ mrb_shape_lookup(mrb_state *mrb, mrb_iv_shape *shape, mrb_sym sym)
 #define MRB_CI_GIVEN_CLASS_P(ci) MRB_FLAG_CHECK((ci)->vis, 4)
 #define MRB_CI_SET_GIVEN_CLASS(ci) MRB_FLAG_ON((ci)->vis, 4)
 void mrb_vm_ci_inherit_visibility(mrb_state *mrb, const struct RProc *p);
+struct RClass *mrb_vm_super_scope(const mrb_callinfo *ci, mrb_sym *mid);
 mrb_int mrb_ci_bidx(mrb_callinfo *ci);
 mrb_int mrb_ci_nregs(mrb_callinfo *ci);
 mrb_value mrb_exec_irep(mrb_state *mrb, mrb_value self, const struct RProc *p);
@@ -1141,11 +1174,11 @@ int64_t mrb_bint_as_int64(mrb_state *mrb, mrb_value x);
 uint64_t mrb_bint_as_uint64(mrb_state *mrb, mrb_value x);
 mrb_int mrb_bint_cmp(mrb_state *mrb, mrb_value x, mrb_value y);
 void mrb_gc_free_bint(mrb_state *mrb, struct RBasic *x);
-void mrb_bint_copy(mrb_state *mrb, mrb_value x, mrb_value y);
 size_t mrb_bint_memsize(mrb_value x);
 size_t mrb_bint_abs_bytes(mrb_value x);
 size_t mrb_bint_abs_bit_length(mrb_value x);
 size_t mrb_bint_bit_length(mrb_value x);
+int mrb_bint_bit_at(mrb_value x, uint64_t pos);
 mrb_value mrb_bint_hash(mrb_state *mrb, mrb_value x);
 mrb_value mrb_bint_sqrt(mrb_state *mrb, mrb_value x);
 /* The bytes mrb_bint_new_bytes() takes to build a Bignum the size of this
@@ -1174,6 +1207,137 @@ void mrb_task_foreach(mrb_state *mrb, void (*ctx)(mrb_state*, struct mrb_context
 /* vm.c: whether the running task can be switched away from here */
 mrb_bool mrb_task_across_c_boundary(mrb_state *mrb);
 #endif
+
+#if defined(MRB_WORD_BOXING) && !defined(MRB_NO_FLOAT)
+#if !defined(MRB_WORDBOX_NO_INLINE_FLOAT) && \
+    (!defined(MRB_USE_FLOAT32) || !defined(MRB_64BIT))
+/*
+ * Rotation-based float encoding (shared between 64-bit float64 and
+ * 32-bit float32 paths).
+ *
+ * Encode: rotl(bits - ADDEND, 3) produces a tagged value with bottom
+ *         2 bits == 10 (WORDBOX_FLOAT_FLAG).
+ * Decode: rotl(tagged_value, N-3) + ADDEND recovers the original bits.
+ *
+ * Special values (0.0, -0.0, +Inf, -Inf) are encoded as small
+ * sentinel constants that also have bottom 2 bits == 10.  This avoids
+ * heap allocation for these common values.
+ */
+#define WORDBOX_FLOAT_ROTATE      3
+
+/* sentinel values for special floats (all have & 3 == 2) */
+#define WORDBOX_FLOAT_PZERO       0x02  /* +0.0 */
+#define WORDBOX_FLOAT_NZERO       0x06  /* -0.0 */
+#define WORDBOX_FLOAT_PINF        0x0a  /* +Infinity */
+#define WORDBOX_FLOAT_NINF        0x0e  /* -Infinity */
+/* A NaN gets no sentinel of its own. It is equal to nothing at all, its own
+   operand included, so `==` can never find one and a container searching for
+   the NaN it holds has only the object to go by. A NaN therefore takes the
+   heap, where the object it is answers for it and two of them are never one.
+   Every float a sentinel does stand for is equal to itself, so one word does
+   for all the copies of it there will ever be. */
+#define WORDBOX_FLOAT_SENTINEL_MAX WORDBOX_FLOAT_NINF
+
+#if defined(MRB_USE_FLOAT32) && !defined(MRB_64BIT)
+/*
+ * 32-bit + float32 rotation.
+ *
+ * Biased exponents [95, 158] (actual [-32, +31]) produce the correct
+ * tag pattern after rotation, covering values ~2.3e-10 to ~4.3e9.
+ * Out-of-range floats are heap-allocated as RFloat.
+ */
+#define WORDBOX_FLOAT32_EXP_MIN   95   /* biased, actual -32 */
+#define WORDBOX_FLOAT32_EXP_MAX   158  /* biased, actual +31 */
+#define WORDBOX_FLOAT32_ADDEND    ((uint32_t)(WORDBOX_FLOAT32_EXP_MIN - (WORDBOX_FLOAT_FLAG << 6)) << 23)
+
+static inline uint32_t
+wordbox_rotl32(uint32_t a, int n)
+{
+  return (a << n) | (a >> (32 - n));
+}
+
+static inline uint32_t
+wordbox_float32_to_u32(float f)
+{
+  union { float f; uint32_t u; } u;
+  u.f = f;
+  return u.u;
+}
+
+static inline float
+wordbox_u32_to_float32(uint32_t v)
+{
+  union { float f; uint32_t u; } u;
+  u.u = v;
+  return u.f;
+}
+
+#else /* 64-bit + float64 */
+/*
+ * 64-bit + float64 rotation.
+ *
+ * Biased exponents [768, 1279] (actual [-255, +256]) produce the
+ * correct tag pattern.  Obscure floats whose rotation would collide
+ * with a sentinel are heap-allocated instead.
+ */
+#define WORDBOX_FLOAT_EXP_MIN     (1023 - 255)  /* 768 */
+#define WORDBOX_FLOAT_EXP_MAX     (1023 + 256)  /* 1279 */
+#define WORDBOX_FLOAT_ADDEND      ((uint64_t)(WORDBOX_FLOAT_EXP_MIN - (WORDBOX_FLOAT_FLAG << 9)) << 52)
+
+static inline uint64_t
+wordbox_rotl64(uint64_t a, int n)
+{
+  return (a << n) | (a >> (64 - n));
+}
+
+static inline uint64_t
+wordbox_float64_to_u64(double d)
+{
+  union { double d; uint64_t u; } u;
+  u.d = d;
+  return u.u;
+}
+
+static inline double
+wordbox_u64_to_float64(uint64_t v)
+{
+  union { double d; uint64_t u; } u;
+  u.u = v;
+  return u.d;
+}
+#endif /* MRB_USE_FLOAT32 && !MRB_64BIT */
+#endif
+
+#if defined(MRB_64BIT) && !defined(MRB_USE_FLOAT32)
+/* mrb_float() and mrb_float_value() for the arithmetic of the VM: the
+   rotation is done in place, and a sentinel or a heap float is left to the
+   functions. */
+#define MRB_WORDBOX_FLOAT_FAST
+static inline mrb_float
+mrb_wordbox_float(mrb_value v)
+{
+  if ((v.w & WORDBOX_FLOAT_MASK) == WORDBOX_FLOAT_FLAG && v.w > WORDBOX_FLOAT_SENTINEL_MAX) {
+    return wordbox_u64_to_float64(
+      wordbox_rotl64((uint64_t)v.w, 64 - WORDBOX_FLOAT_ROTATE) + WORDBOX_FLOAT_ADDEND);
+  }
+  return mrb_word_boxing_value_float(v);
+}
+
+static inline mrb_value
+mrb_wordbox_float_value(mrb_state *mrb, mrb_float f)
+{
+  uint64_t bits = wordbox_float64_to_u64(f);
+  uint64_t exp = (bits >> 52) & 0x7FF;
+
+  if (exp >= WORDBOX_FLOAT_EXP_MIN && exp <= WORDBOX_FLOAT_EXP_MAX) {
+    mrb_value v;
+    v.w = (uintptr_t)wordbox_rotl64(bits - WORDBOX_FLOAT_ADDEND, WORDBOX_FLOAT_ROTATE);
+    if (v.w > WORDBOX_FLOAT_SENTINEL_MAX) return v;
+  }
+  return mrb_word_boxing_float_value(mrb, f);
+}
+#endif
+#endif  /* MRB_WORD_BOXING && !MRB_NO_FLOAT */
 
 /* Internal object allocation without type validation (gc.c) */
 struct RBasic* mrb_obj_alloc_core(mrb_state*, enum mrb_vtype, struct RClass*);

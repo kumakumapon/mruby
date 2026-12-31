@@ -187,6 +187,8 @@ md.offset(0)                      # => [begin, end] of the same group
 md.pre_match                      # => string before match
 md.post_match                     # => string after match
 md.named_captures                 # => {"name" => "value", ...}
+md.deconstruct                    # captures, for `in [a, b]`
+md.deconstruct_keys([:name])      # named captures under Symbols, for `in {name:}`
 md.names                          # => ["name", ...]
 md.string                         # => the subject the match ran against
 md.regexp                         # => the Regexp that matched
@@ -341,6 +343,14 @@ Every entry is a place this engine answers a pattern differently from CRuby.
   repeat here. Onigmo's capture-tracking empty check answers a few
   differently, among them `/((?<g1>|){2}b){2}\g<g1>{0}/` and
   `/(?<g1>)b\g<g1>{1,3}?/`.
+- **A counted repeat is its copies**: `X{2}` is `XX` and `X{1,2}` is
+  `X(?:X)?`, whatever `X` is. Onigmo lays a larger body out as a counted loop
+  that an empty iteration leaves at once, so where `X` can match empty CRuby's
+  answer follows the size of `X`: `/(|a){2}b/` leaves `"a"` in the group
+  against `"ab"` in both, and with an unused sixty character alternative added
+  to the group CRuby leaves `""`. `/(?:(?:|a)*?b*){1,2}b/` matches `"ab"` of
+  `"abab"` here, as CRuby's `/(?:(?:|a)*?b*)(?:(?:|a)*?b*)?b/` does, where
+  CRuby matches all four.
 - **An absent repeater's body captures nothing**: a group inside `(?~...)` is
   left as the match found it. CRuby keeps what the body wrote where Onigmo has
   no restore for the group, so `(a)` in `/(?~(a)(b))/` holds `"a"` there
@@ -399,12 +409,40 @@ Every entry is a place this engine answers a pattern differently from CRuby.
 #ifndef MRB_REGEXP_PARSE_DEPTH_LIMIT
 #define MRB_REGEXP_PARSE_DEPTH_LIMIT 4096
 #endif
+
+/* Compiled patterns kept for the next Regexp of the same source (0: none) */
+#ifndef MRB_REGEXP_CACHE_SIZE
+#define MRB_REGEXP_CACHE_SIZE 0
+#endif
 ```
 
 A limit outside its range fails the build, and so does
 `MRB_REGEXP_RECURSION_LIMIT`, the stack limit's old name. The values are
 `Regexp::STEP_LIMIT`, `Regexp::STACK_LIMIT` and `Regexp::PARSE_DEPTH_LIMIT`;
 CRuby's counterpart to the first two is `Regexp.timeout`.
+
+### The pattern cache
+
+A regexp literal makes a new `Regexp` and compiles its pattern each time it is
+run. With `MRB_REGEXP_CACHE_SIZE` set, the patterns compiled last are kept, and
+a `Regexp` of the same source and flags takes one over. A literal in a loop is
+about twice as fast then:
+
+```ruby
+conf.defines << 'MRB_REGEXP_CACHE_SIZE=32'
+```
+
+It is off by default because of its memory use. A pattern stays until that many
+others were compiled after it, whatever its size, and a GC does not free it. On
+a 64-bit machine, 32 of them take about
+
+| 32 patterns                 | kept   |
+| --------------------------- | ------ |
+| simple                      | 10 KB  |
+| with `\p{L}` classes        | 260 KB |
+| alternations of 2,000 words | 7 MB   |
+
+A constant such as `RE = /\d+/` is compiled once and does not need the cache.
 
 ### The two search limits
 

@@ -27,8 +27,9 @@
 
 /* Time unit constants */
 #define USECS_PER_SEC             1000000L
-#define USECS_PER_SEC_F           1.0e6
+#define NSECS_PER_SEC_F           1.0e9
 #define NSECS_PER_USEC            1000L
+#define NSECS_PER_SEC             1000000000L
 #define SECS_PER_MIN              60
 #define MINS_PER_HOUR             60
 #define HOURS_PER_DAY             24
@@ -304,7 +305,7 @@ time_uninitialized(mrb_state *mrb)
 
 #ifndef MRB_NO_FLOAT
 static time_t
-mrb_time_t_from_float(mrb_state *mrb, mrb_value obj, time_t *usec)
+mrb_time_t_from_float(mrb_state *mrb, mrb_value obj, time_t *nsec)
 {
   time_t t;
   mrb_float f = mrb_float(obj);
@@ -314,11 +315,11 @@ mrb_time_t_from_float(mrb_state *mrb, mrb_value obj, time_t *usec)
     time_out_of_range(mrb, obj);
   }
 
-  if (usec) {
+  if (nsec) {
     double tt = floor(f);
     if (!isfinite(tt)) time_out_of_range(mrb, obj);
     t = (time_t)tt;
-    *usec = (time_t)trunc((f - tt) * USECS_PER_SEC_F);
+    *nsec = (time_t)((f - tt) * NSECS_PER_SEC_F);
   }
   else {
     double tt = round(f);
@@ -330,7 +331,7 @@ mrb_time_t_from_float(mrb_state *mrb, mrb_value obj, time_t *usec)
 #endif /* MRB_NO_FLOAT */
 
 static time_t
-mrb_time_t_from_integer(mrb_state *mrb, mrb_value obj, time_t *usec)
+mrb_time_t_from_integer(mrb_state *mrb, mrb_value obj, time_t *nsec)
 {
   time_t t;
   mrb_int i = mrb_integer(obj);
@@ -341,13 +342,13 @@ mrb_time_t_from_integer(mrb_state *mrb, mrb_value obj, time_t *usec)
   }
 
   t = (time_t)i;
-  if (usec) { *usec = 0; }
+  if (nsec) { *nsec = 0; }
   return t;
 }
 
 #ifdef MRB_USE_BIGINT
 static time_t
-mrb_time_t_from_bigint(mrb_state *mrb, mrb_value obj, time_t *usec)
+mrb_time_t_from_bigint(mrb_state *mrb, mrb_value obj, time_t *nsec)
 {
   time_t t;
   if (sizeof(time_t) > sizeof(mrb_int)) {
@@ -357,34 +358,36 @@ mrb_time_t_from_bigint(mrb_state *mrb, mrb_value obj, time_t *usec)
     else {
       t = (time_t)mrb_bint_as_int64(mrb, obj);
     }
-    if (usec) { *usec = 0; }
+    if (nsec) { *nsec = 0; }
   }
   else {
     mrb_int i = mrb_bint_as_int(mrb, obj);
     obj = mrb_int_value(mrb, i);
     /* Call the integer handler for the converted value */
-    t = mrb_time_t_from_integer(mrb, obj, usec);
+    t = mrb_time_t_from_integer(mrb, obj, nsec);
   }
   return t;
 }
 #endif  /* MRB_USE_BIGINT */
 
+/* Returns the seconds, and sets `nsec`, unless it is NULL, to the nanoseconds
+   of the fraction. */
 static time_t
-mrb_to_time_t(mrb_state *mrb, mrb_value obj, time_t *usec)
+mrb_to_time_t(mrb_state *mrb, mrb_value obj, time_t *nsec)
 {
   switch (mrb_type(obj)) {
 #ifndef MRB_NO_FLOAT
     case MRB_TT_FLOAT:
-      return mrb_time_t_from_float(mrb, obj, usec);
+      return mrb_time_t_from_float(mrb, obj, nsec);
 #endif /* MRB_NO_FLOAT */
 
 #ifdef MRB_USE_BIGINT
     case MRB_TT_BIGINT:
-      return mrb_time_t_from_bigint(mrb, obj, usec);
+      return mrb_time_t_from_bigint(mrb, obj, nsec);
 #endif  /* MRB_USE_BIGINT */
 
     case MRB_TT_INTEGER:
-      return mrb_time_t_from_integer(mrb, obj, usec);
+      return mrb_time_t_from_integer(mrb, obj, nsec);
 
     default:
       mrb_raisef(mrb, E_TYPE_ERROR, "cannot convert %Y to time", obj);
@@ -503,19 +506,19 @@ time_alloc(mrb_state *mrb, mrb_value sec, mrb_value usec, enum mrb_timezone time
   time_t tsec, tusec; /* Variables to hold converted seconds and microseconds */
   time_t nsec, frac_nsec = 0;
 
-  tsec = mrb_to_time_t(mrb, sec, &tusec);
+  tsec = mrb_to_time_t(mrb, sec, &nsec);
 #ifndef MRB_NO_FLOAT
   if (mrb_float_p(usec)) {
     /* Keep the fraction of a microsecond as nanoseconds, as CRuby does;
        rounding it carried 999999.9 into the next second */
     mrb_float f = mrb_float(usec);
     mrb_float whole = floor(f);
-    tusec += mrb_to_time_t(mrb, mrb_float_value(mrb, whole), NULL);
+    tusec = mrb_to_time_t(mrb, mrb_float_value(mrb, whole), NULL);
     frac_nsec = (time_t)trunc((f - whole) * 1000.0);
   }
   else
 #endif
-  tusec += mrb_to_time_t(mrb, usec, NULL);
+  tusec = mrb_to_time_t(mrb, usec, NULL);
 
   /* Normalize microseconds to avoid overflow when converting to nanoseconds */
   if (tusec >= USECS_PER_SEC || tusec <= -USECS_PER_SEC) {
@@ -524,7 +527,7 @@ time_alloc(mrb_state *mrb, mrb_value sec, mrb_value usec, enum mrb_timezone time
     tsec += sec_adjustment;
   }
 
-  nsec = tusec * NSECS_PER_USEC + frac_nsec;
+  nsec += tusec * NSECS_PER_USEC + frac_nsec;
   return time_alloc_time(mrb, tsec, nsec, timezone);
 }
 
@@ -647,12 +650,14 @@ mrb_time_at(mrb_state *mrb, time_t sec, time_t usec, enum mrb_timezone zone)
 
 /*
  * call-seq:
+ *   Time.at(time)                   -> time
  *   Time.at(seconds)                -> time
  *   Time.at(seconds, microseconds)  -> time
  *
  * Creates a new Time object representing the specified number of seconds
  * since the Unix epoch (1970-01-01 00:00:00 UTC). The optional second
- * argument specifies additional microseconds.
+ * argument specifies additional microseconds. For a Time object, returns
+ * a new one of the same time and timezone.
  *
  *   Time.at(0)           #=> 1970-01-01 09:00:00 +0900
  *   Time.at(1000000000)  #=> 2001-09-09 10:46:40 +0900
@@ -665,17 +670,68 @@ time_at_m(mrb_state *mrb, mrb_value self)
   mrb_value sec;
   mrb_value usec = mrb_fixnum_value(0);
 
-  mrb_get_args(mrb, "o|o", &sec, &usec);
+  if (mrb_get_args(mrb, "o|o", &sec, &usec) == 1) {
+    struct mrb_time *tm = (struct mrb_time*)mrb_data_check_get_ptr(mrb, sec, &time_type);
+    if (tm) return time_make_time(mrb, mrb_class_ptr(self), tm->sec, tm->nsec, tm->timezone);
+  }
 
   return time_make(mrb, mrb_class_ptr(self), sec, usec, MRB_TIMEZONE_LOCAL);
 }
 
+/*
+ * Splits a number of seconds or microseconds. Returns the integer part, and
+ * sets `nsec` to the rest in nanoseconds, `unit` being how many of them make
+ * one, a power of 10. Digits below a nanosecond are cut off, as in CRuby.
+ */
+static mrb_int
+time_split_fraction(mrb_state *mrb, mrb_value num, mrb_int unit, mrb_int *nsec)
+{
+  *nsec = 0;
+#ifndef MRB_NO_FLOAT
+  if (mrb_float_p(num)) {
+    double f = (double)mrb_float(num);
+    double whole = floor(f);
+    mrb_int n = mrb_as_int(mrb, mrb_float_value(mrb, (mrb_float)whole));
+    *nsec = (mrb_int)((f - whole) * (double)unit);
+    return n;
+  }
+#endif
+  mrb_int n = mrb_as_int(mrb, num);
+#ifdef MRB_USE_RATIONAL
+  if (mrb_type(num) == MRB_TT_RATIONAL) {
+    /* A digit at a time: the numerator times `unit` may not fit mrb_int
+       where the nanoseconds do. */
+    mrb_value rest = mrb_num_sub(mrb, num, mrb_int_value(mrb, n));
+    for (; unit > 1; unit /= 10) {
+      rest = mrb_num_mul(mrb, rest, mrb_fixnum_value(10));
+      mrb_int digit = mrb_as_int(mrb, rest);
+      rest = mrb_num_sub(mrb, rest, mrb_fixnum_value(digit));
+      *nsec = *nsec * 10 + digit;
+    }
+  }
+#endif
+  return n;
+}
+
 static struct mrb_time*
 time_mktime(mrb_state *mrb, mrb_int ayear, mrb_int amonth, mrb_int aday,
-  mrb_int ahour, mrb_int amin, mrb_int asec, mrb_int ausec,
+  mrb_int ahour, mrb_int amin, mrb_value sec, mrb_value usec,
   enum mrb_timezone timezone)
 {
   struct tm nowtime = { 0 };
+  mrb_int sec_nsec, usec_nsec;
+  mrb_int asec = time_split_fraction(mrb, sec, NSECS_PER_SEC, &sec_nsec);
+  mrb_int ausec = 0;
+
+  /* Microseconds stand for the fraction of the second when both are given,
+     as in CRuby. */
+  if (!mrb_undef_p(usec)) {
+    ausec = time_split_fraction(mrb, usec, NSECS_PER_USEC, &usec_nsec);
+    if (sec_nsec > 0) sec_nsec = 0;
+  }
+  else {
+    usec_nsec = 0;
+  }
 
 #if MRB_INT_MAX > INT_MAX
 #define OUTINT(x) (((MRB_TIME_T_UINT ? 0 : INT_MIN) > (x)) || (x) > INT_MAX - TM_YEAR_BASE)
@@ -705,7 +761,8 @@ time_mktime(mrb_state *mrb, mrb_int ayear, mrb_int amonth, mrb_int aday,
       (ahour == HOURS_PER_DAY && (amin > 0 || asec > 0)) || /* Allow 24:00:00 */
       amin    < 0 || amin    > (MINS_PER_HOUR -1) ||
       asec    < 0 || asec    > SECS_PER_MIN || /* tm_sec can be 60 for leap seconds */
-      ausec   < 0 || ausec   >= USECS_PER_SEC)
+      ausec   < 0 || ausec   >= USECS_PER_SEC ||
+      sec_nsec < 0 || usec_nsec < 0) /* a Rational above -1 */
     mrb_raise(mrb, E_ARGUMENT_ERROR, "argument out of range");
 
   nowtime.tm_year  = (int)ayear;
@@ -744,7 +801,7 @@ time_mktime(mrb_state *mrb, mrb_int ayear, mrb_int amonth, mrb_int aday,
     /* Original time was valid epoch-1, keep nowsecs = -1 */
   }
 
-  return time_alloc_time(mrb, nowsecs, ausec * NSECS_PER_USEC, timezone);
+  return time_alloc_time(mrb, nowsecs, ausec * NSECS_PER_USEC + sec_nsec + usec_nsec, timezone);
 }
 
 /*
@@ -759,13 +816,15 @@ time_mktime(mrb_state *mrb, mrb_int ayear, mrb_int amonth, mrb_int aday,
  *   Time.gm(2023, 12, 25)            #=> 2023-12-25 00:00:00 UTC
  *   Time.gm(2023, 12, 25, 10, 30)    #=> 2023-12-25 10:30:00 UTC
  *   Time.utc(2023, 12, 25, 10, 30, 45) #=> 2023-12-25 10:30:45 UTC
+ *   Time.utc(2023, 12, 25, 10, 30, 45.5) #=> 2023-12-25 10:30:45.5 UTC
  */
 static mrb_value
 time_gm(mrb_state *mrb, mrb_value self)
 {
-  mrb_int ayear = 0, amonth = 1, aday = 1, ahour = 0, amin = 0, asec = 0, ausec = 0;
+  mrb_int ayear = 0, amonth = 1, aday = 1, ahour = 0, amin = 0;
+  mrb_value asec = mrb_fixnum_value(0), ausec = mrb_undef_value();
 
-  mrb_get_args(mrb, "i|iiiiii",
+  mrb_get_args(mrb, "i|iiiioo",
                 &ayear, &amonth, &aday, &ahour, &amin, &asec, &ausec);
   return time_wrap(mrb, mrb_class_ptr(self),
           time_mktime(mrb, ayear, amonth, aday, ahour, amin, asec, ausec, MRB_TIMEZONE_UTC));
@@ -789,9 +848,10 @@ time_gm(mrb_state *mrb, mrb_value self)
 static mrb_value
 time_local(mrb_state *mrb, mrb_value self)
 {
-  mrb_int ayear = 0, amonth = 1, aday = 1, ahour = 0, amin = 0, asec = 0, ausec = 0;
+  mrb_int ayear = 0, amonth = 1, aday = 1, ahour = 0, amin = 0;
+  mrb_value asec = mrb_fixnum_value(0), ausec = mrb_undef_value();
 
-  mrb_get_args(mrb, "i|iiiiii",
+  mrb_get_args(mrb, "i|iiiioo",
                 &ayear, &amonth, &aday, &ahour, &amin, &asec, &ausec);
   return time_wrap(mrb, mrb_class_ptr(self),
           time_mktime(mrb, ayear, amonth, aday, ahour, amin, asec, ausec, MRB_TIMEZONE_LOCAL));
@@ -899,10 +959,10 @@ static mrb_value
 time_plus(mrb_state *mrb, mrb_value self)
 {
   mrb_value o = mrb_get_arg1(mrb);
-  time_t sec, usec;
+  time_t sec, nsec;
 
   struct mrb_time *tm = time_get_ptr(mrb, self);
-  sec = mrb_to_time_t(mrb, o, &usec);
+  sec = mrb_to_time_t(mrb, o, &nsec);
 #ifdef MRB_HAVE_TYPE_GENERIC_CHECKED_ARITHMETIC_BUILTINS
   /*
    * Add seconds and handle potential overflow.
@@ -925,7 +985,7 @@ time_plus(mrb_state *mrb, mrb_value self)
   }
   sec = tm->sec + sec; /* Perform the addition */
 #endif
-  return time_make_time(mrb, mrb_obj_class(mrb, self), sec, tm->nsec + usec * NSECS_PER_USEC, tm->timezone);
+  return time_make_time(mrb, mrb_obj_class(mrb, self), sec, tm->nsec + nsec, tm->timezone);
 }
 
 /*
@@ -951,10 +1011,20 @@ time_minus(mrb_state *mrb, mrb_value self)
 
   if (tm2) {
 #ifndef MRB_NO_FLOAT
-    mrb_float f;
-    f = (mrb_float)(tm->sec - tm2->sec)
-      + (mrb_float)(tm->nsec - tm2->nsec) / 1.0e9;
-    return mrb_float_value(mrb, f);
+    /* Subtract the earlier from the later as Integers: a Float may not hold
+       the seconds, and is precise only near zero. The unsigned difference
+       fits whatever the two are. */
+    mrb_bool neg = tm->sec < tm2->sec || (tm->sec == tm2->sec && tm->nsec < tm2->nsec);
+    struct mrb_time *later = neg ? tm2 : tm;
+    struct mrb_time *earlier = neg ? tm : tm2;
+    uint64_t sec = (uint64_t)later->sec - (uint64_t)earlier->sec;
+    time_t nsec = later->nsec;
+    if (nsec < earlier->nsec) {
+      sec--;
+      nsec += NSECS_PER_SEC;
+    }
+    double f = (double)sec + (double)(nsec - earlier->nsec) / 1.0e9;
+    return mrb_float_value(mrb, (mrb_float)(neg ? -f : f));
 #else
     mrb_int f = tm->sec - tm2->sec;
     if (tm->nsec < tm2->nsec) f--;
@@ -962,8 +1032,8 @@ time_minus(mrb_state *mrb, mrb_value self)
 #endif
   }
   else {
-    time_t sec, usec;
-    sec = mrb_to_time_t(mrb, other, &usec);
+    time_t sec, nsec;
+    sec = mrb_to_time_t(mrb, other, &nsec);
 #ifdef MRB_HAVE_TYPE_GENERIC_CHECKED_ARITHMETIC_BUILTINS
   /*
    * Subtract seconds and handle potential overflow.
@@ -986,7 +1056,7 @@ time_minus(mrb_state *mrb, mrb_value self)
       }
     sec = tm->sec - sec; /* Perform the subtraction */
 #endif
-    return time_make_time(mrb, mrb_obj_class(mrb, self), sec, tm->nsec - usec * NSECS_PER_USEC, tm->timezone);
+    return time_make_time(mrb, mrb_obj_class(mrb, self), sec, tm->nsec - nsec, tm->timezone);
   }
 }
 
@@ -1247,17 +1317,13 @@ time_hour(mrb_state *mrb, mrb_value self)
 static mrb_value
 time_init(mrb_state *mrb, mrb_value self)
 {
-  mrb_int ayear = 0, amonth = 1, aday = 1, ahour = 0,
-  amin = 0, asec = 0, ausec = 0;
+  mrb_int ayear = 0, amonth = 1, aday = 1, ahour = 0, amin = 0;
+  mrb_value asec = mrb_fixnum_value(0), ausec = mrb_undef_value();
 
-  mrb_int n = mrb_get_args(mrb, "|iiiiiii", /* year, month, day, hour, minute, second, microsecond (all optional) */
+  mrb_int n = mrb_get_args(mrb, "|iiiiioo", /* year, month, day, hour, minute, second, microsecond (all optional) */
                            &ayear, &amonth, &aday, &ahour, &amin, &asec, &ausec);
-  struct mrb_time *tm = (struct mrb_time*)DATA_PTR(self);
-
-  if (tm) { /* If Time object is being re-initialized (e.g. time_obj.send(:initialize, ...)) */
-    mrb_free(mrb, tm); /* Free existing data */
-  }
-  mrb_data_init(self, NULL, &time_type); /* Prepare for new data */
+  mrb_check_frozen(mrb, mrb_obj_ptr(self));
+  struct mrb_time *tm;
 
   if (n == 0) { /* Time.new (no arguments) */
     tm = current_mrb_time(mrb); /* Get current time */
@@ -1266,6 +1332,9 @@ time_init(mrb_state *mrb, mrb_value self)
     /* Create time from specified components in local timezone */
     tm = time_mktime(mrb, ayear, amonth, aday, ahour, amin, asec, ausec, MRB_TIMEZONE_LOCAL);
   }
+  /* If Time object is being re-initialized (e.g. time_obj.send(:initialize, ...)),
+     free the existing data; it stays when an argument above is refused. */
+  mrb_free(mrb, DATA_PTR(self));
   mrb_data_init(self, tm, &time_type); /* Attach the new mrb_time struct to the mruby object */
   return self;
 }
@@ -1289,6 +1358,7 @@ time_init_copy(mrb_state *mrb, mrb_value copy)
   if (!mrb_obj_is_instance_of(mrb, src, mrb_obj_class(mrb, copy))) {
     mrb_raise(mrb, E_TYPE_ERROR, "wrong argument class");
   }
+  mrb_check_frozen(mrb, mrb_obj_ptr(copy));
   struct mrb_time *t1 = (struct mrb_time*)DATA_PTR(copy);
   struct mrb_time *t2 = (struct mrb_time*)DATA_PTR(src);
 
@@ -1318,6 +1388,8 @@ static mrb_value
 time_localtime(mrb_state *mrb, mrb_value self)
 {
   struct mrb_time *tm = time_get_ptr(mrb, self);
+  if (tm->timezone == MRB_TIMEZONE_LOCAL) return self;
+  mrb_check_frozen(mrb, mrb_obj_ptr(self));
   tm->timezone = MRB_TIMEZONE_LOCAL;
   time_update_datetime(mrb, tm, FALSE);
   return self;
@@ -1393,6 +1465,9 @@ static mrb_value
 time_to_f(mrb_state *mrb, mrb_value self)
 {
   struct mrb_time *tm = time_get_ptr(mrb, self);
+  if (tm->sec < 0 && tm->nsec > 0) {
+    return mrb_float_value(mrb, (mrb_float)(tm->sec + 1) - (mrb_float)(NSECS_PER_SEC - tm->nsec)/1.0e9);
+  }
   return mrb_float_value(mrb, (mrb_float)tm->sec + (mrb_float)tm->nsec/1.0e9);
 }
 #endif
@@ -1466,6 +1541,8 @@ static mrb_value
 time_utc(mrb_state *mrb, mrb_value self)
 {
   struct mrb_time *tm = time_get_ptr(mrb, self);
+  if (tm->timezone == MRB_TIMEZONE_UTC) return self;
+  mrb_check_frozen(mrb, mrb_obj_ptr(self));
   tm->timezone = MRB_TIMEZONE_UTC;
   time_update_datetime(mrb, tm, FALSE);
   return self;
@@ -1492,7 +1569,6 @@ time_utc_p(mrb_state *mrb, mrb_value self)
 /*
  * call-seq:
  *   time.to_s    -> string
- *   time.inspect -> string
  *
  * Returns a string representation of the time in the format
  * "YYYY-MM-DD HH:MM:SS ZONE".
@@ -1527,6 +1603,36 @@ time_to_s(mrb_state *mrb, mrb_value self)
 
 /*
  * call-seq:
+ *   time.inspect -> string
+ *
+ * Returns the same string as `to_s`, with the fraction of the second
+ * if there is one.
+ *
+ *   Time.utc(2023, 12, 25, 10, 30, 45).inspect          #=> "2023-12-25 10:30:45 UTC"
+ *   Time.utc(2023, 12, 25, 10, 30, 45, 500000).inspect  #=> "2023-12-25 10:30:45.5 UTC"
+ */
+static mrb_value
+time_inspect(mrb_state *mrb, mrb_value self)
+{
+  time_t nsec = time_get_ptr(mrb, self)->nsec;
+  mrb_value str = time_to_s(mrb, self);
+  if (nsec == 0) return str;
+
+  char frac[10] = ".";
+  mrb_int n = 9;
+  while (nsec % 10 == 0) { nsec /= 10; n--; }
+  for (mrb_int i = n; i > 0; i--) { frac[i] = (char)('0' + nsec % 10); nsec /= 10; }
+
+  /* the fraction goes before the space in front of the zone */
+  mrb_int pos = RSTRING_LEN(str);
+  while (pos > 0 && RSTRING_PTR(str)[--pos] != ' ') ;
+  mrb_value result = mrb_str_new(mrb, RSTRING_PTR(str), pos);
+  mrb_str_cat(mrb, result, frac, n + 1);
+  return mrb_str_cat(mrb, result, RSTRING_PTR(str) + pos, RSTRING_LEN(str) - pos);
+}
+
+/*
+ * call-seq:
  *   time.hash -> integer
  *
  * Returns a hash value for the time object. Two time objects with
@@ -1542,7 +1648,6 @@ time_hash(mrb_state *mrb, mrb_value self)
   struct mrb_time *tm = time_get_ptr(mrb, self);
   uint32_t hash = mrb_byte_hash((uint8_t*)&tm->sec, sizeof(time_t));
   hash = mrb_byte_hash_step((uint8_t*)&tm->nsec, sizeof(time_t), hash);
-  hash = mrb_byte_hash_step((uint8_t*)&tm->timezone, sizeof(tm->timezone), hash);
   return mrb_int_value(mrb, hash);
 }
 
@@ -1703,7 +1808,7 @@ static const mrb_mt_entry time_rom_entries[] = {
   MRB_MT_ENTRY(time_plus,       MRB_OPSYM(add),           MRB_ARGS_REQ(1)),                   /* 15.2.19.7.2 */
   MRB_MT_ENTRY(time_minus,      MRB_OPSYM(sub),           MRB_ARGS_REQ(1)),                   /* 15.2.19.7.3 */
   MRB_MT_ENTRY(time_to_s,       MRB_SYM(to_s),            MRB_ARGS_NONE()),
-  MRB_MT_ENTRY(time_to_s,       MRB_SYM(inspect),         MRB_ARGS_NONE()),
+  MRB_MT_ENTRY(time_inspect,    MRB_SYM(inspect),         MRB_ARGS_NONE()),
   MRB_MT_ENTRY(time_asctime,    MRB_SYM(asctime),         MRB_ARGS_NONE()),                   /* 15.2.19.7.4 */
   MRB_MT_ENTRY(time_asctime,    MRB_SYM(ctime),           MRB_ARGS_NONE()),                   /* 15.2.19.7.5 */
   MRB_MT_ENTRY(time_day,        MRB_SYM(day),             MRB_ARGS_NONE()),                   /* 15.2.19.7.6 */

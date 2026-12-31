@@ -86,6 +86,34 @@ assert("Array#uniq") do
   assert_equal [["student", "sam"], ["teacher", "matz"]], b.uniq { |s| s.first }
 end
 
+assert('Array#uniq with a block walks the receiver') do
+  a = [1, 2, 3]
+  assert_equal([1, 2, 3, 4], a.uniq {|x| a.push(4) if x == 1; x })
+
+  c = Class.new(Array)
+  assert_equal(Array, c.new([1, 1]).uniq {|x| x }.class)
+end
+
+assert('Array#uniq and Array#uniq! defined through each other in a subclass') do
+  c = Class.new(Array) do
+    def uniq(&block)
+      a = dup
+      a.uniq!(&block)
+      a
+    end
+  end
+  assert_equal([1, 2], c.new([1, 1, 2]).uniq! {|x| x })
+  assert_equal([1, 2], c.new([1, 1, 2]).uniq {|x| x })
+
+  c = Class.new(Array) do
+    def uniq!(&block)
+      replace(uniq(&block))
+    end
+  end
+  assert_equal([1, 2], c.new([1, 1, 2]).uniq! {|x| x })
+  assert_equal([1, 2], c.new([1, 1, 2]).uniq {|x| x })
+end
+
 assert("Array#uniq, Array#- and Array#include? with a NaN") do
   # A NaN is equal to no value, its own included, so none of these can find one
   # by what it is equal to; they search for the object instead, and every NaN
@@ -503,6 +531,29 @@ assert("Array#fill") do
   assert_raise(RangeError) { [1, 2, 3].fill(0, -5..1) }
   assert_raise(RangeError) { [1, 2, 3].fill(-5..1) { |i| i } }
 
+  # A nil that is passed is not an argument that is missing
+  assert_equal [nil, nil, nil], [1, 2, 3].fill(nil)
+  assert_equal [1, nil, nil], [1, 2, 3].fill(nil, 1)
+  assert_equal [1, nil, nil], [1, 2, 3].fill(nil, -2)
+  assert_equal [0, 0, 3], [1, 2, 3].fill(0, nil, 2)
+  assert_equal [0, 0, 0], [1, 2, 3].fill(0, nil, nil)
+  assert_equal [1, 0, 0], [1, 2, 3].fill(0, 1, nil)
+  assert_equal [nil, nil, 3], [1, 2, 3].fill(nil, nil, 2)
+  assert_equal [0, 10, 3], [1, 2, 3].fill(nil, 2) { |i| i * 10 }
+  assert_equal [1, 9, 9], [1, 2, 3].fill(1, nil) { 9 }
+  assert_raise(ArgumentError) { [1, 2, 3].fill(1, 2, 3, 4) }
+  assert_raise(FrozenError) { [1, 2].freeze.fill(nil) }
+  assert_raise(FrozenError) { [1, 2].freeze.fill(nil, nil, 0) }
+
+  # A negative length, or a start past the end with no length, fills nothing
+  assert_equal [1, 2, 3], [1, 2, 3].fill(0, 5)
+  assert_equal [1, 2, 3], [1, 2, 3].fill(nil, 5)
+  assert_equal [1, 2, 3], [1, 2, 3].fill(0, 5, -1)
+  assert_equal [1, 2, 3], [1, 2, 3].fill(nil, 5, -1)
+  assert_equal [1, 2, 3, nil, nil], [1, 2, 3].fill(0, 5, 0)
+  assert_equal [1, 2, 3], [1, 2, 3].fill(5) { |i| i }
+  assert_raise(FrozenError) { [1, 2].freeze.fill(0, 5) }
+
   # start + length must not overflow mrb_int
   # (shift width via a variable; the folded literal is unrepresentable on MRB_INT32)
   bits = 63
@@ -580,6 +631,10 @@ assert("Array#insert") do
   a = [1, 2, 3]
   a.insert(2, 'a', 'b')
   assert_equal [1, 2, 'a', 'b', 3], a
+
+  a = [1, 2]
+  a.insert(1, *Array.new(40, 0))
+  assert_equal [1] + [0] * 40 + [2], a
 
   # Negative index
   a = [1, 2, 3, 4]
@@ -710,6 +765,89 @@ assert("Array#select!") do
   assert_equal [4, 5], a
 end
 
+assert('Array#delete_if and its kin keep what the block does to the receiver') do
+  {delete_if: false, reject!: false, keep_if: true, select!: true, filter!: true}.each do |meth, keep|
+    a = [1, 2, 3]
+    a.__send__(meth) {|x| a.push(9) if x == 1; (x != 2) == keep }
+    assert_equal([1, 3, 9], a, meth.to_s)
+
+    a = [1, 2, 3, 4]
+    seen = []
+    a.__send__(meth) {|x| seen << x; a.clear if x == 2; keep }
+    assert_equal([1, 2], seen, meth.to_s)
+    assert_equal([], a, meth.to_s)
+
+    # The element is kept at its new index, which is past the end by then.
+    a = [1, 2, 3, 4]
+    seen = []
+    a.__send__(meth) {|x| seen << x; a.clear if x == 3; (x != 1) == keep }
+    assert_equal([1, 2, 3], seen, meth.to_s)
+    assert_equal([nil, 3], a, meth.to_s)
+  end
+end
+
+assert('Array#delete_if and its kin, left midway') do
+  {delete_if: false, reject!: false, keep_if: true, select!: true}.each do |meth, keep|
+    a = [1, 2, 3, 4, 5]
+    assert_equal(:out, a.__send__(meth) {|x| break :out if x == 4; (x != 2) == keep }, meth.to_s)
+    assert_equal([1, 3, 4, 5], a, meth.to_s)
+
+    a = [1, 2, 3, 4, 5]
+    assert_raise(RuntimeError) { a.__send__(meth) {|x| raise "out" if x == 4; (x != 2) == keep } }
+    assert_equal([1, 3, 4, 5], a, meth.to_s)
+  end
+end
+
+assert('Array#delete_if and its kin, results') do
+  a = [1, 2]
+  assert_same(a, a.delete_if { false })
+  assert_same(a, a.keep_if { true })
+  assert_nil(a.reject! { nil })
+  assert_nil(a.select! { 1 })
+  assert_same(a, a.reject! {|x| x == 1 })
+  assert_equal([2], a)
+  assert_same(a, a.select! { nil })
+  assert_equal([], a)
+
+  called = false
+  [:delete_if, :reject!, :keep_if, :select!].each do |meth|
+    assert_raise(FrozenError) { [1].freeze.__send__(meth) { called = true } }
+    assert_raise(FrozenError) { [].freeze.__send__(meth) { called = true } }
+  end
+  assert_false(called)
+end
+
+assert('Array#delete_if and its kin on a subclass with its own []') do
+  # What `[]` answers past the end must not keep the walk going.
+  default = Class.new(Array) { def [](i); super || 0; end }
+  strict = Class.new(Array) { def [](i); fetch(i); end }
+  {delete_if: false, reject!: false, keep_if: true, select!: true}.each do |meth, keep|
+    [default, strict].each do |c|
+      [[], [2]].each do |removed|
+        a = c.new([1, 2, 3])
+        seen = []
+        a.__send__(meth) do |x|
+          raise "called past the end" if seen.size == 3
+          seen << x
+          removed.include?(x) != keep
+        end
+        assert_equal([1, 2, 3], seen, meth.to_s)
+        assert_equal([1, 2, 3] - removed, a.to_a, meth.to_s)
+      end
+    end
+  end
+end
+
+assert('Array#delete_if and its kin on a subclass with its own []=') do
+  # The elements kept are moved without going through `[]=`.
+  c = Class.new(Array) { def []=(i, v); super(i, v * 10); end }
+  {delete_if: false, reject!: false, keep_if: true, select!: true}.each do |meth, keep|
+    a = c.new([1, 2, 3])
+    a.__send__(meth) {|x| (x != 2) == keep }
+    assert_equal([1, 3], a.to_a, meth.to_s)
+  end
+end
+
 assert('Array#values_at') do
   a = %w{red green purple white none}
 
@@ -733,6 +871,16 @@ assert("Array#dig") do
   assert_equal(1, h.dig(0, 0, 0))
   assert_nil(h.dig(2, 0))
   assert_raise(TypeError) {h.dig(:a)}
+  assert_raise(TypeError) {h.dig(1, 0)}
+
+  basic = Class.new(BasicObject) { def dig(*args) = args }
+  assert_equal([0], [basic.new].dig(0, 0))
+
+  proxy = Class.new do
+    undef_method :respond_to?
+    def method_missing(name, *args) = name == :dig ? args : super
+  end
+  assert_equal([0], [proxy.new].dig(0, 0))
 end
 
 assert("Array#slice!") do
@@ -1340,4 +1488,34 @@ assert('Array.try_convert') do
   obj = Object.new
   def obj.to_ary; raise "not to be called"; end
   assert_nil Array.try_convert(obj)
+end
+
+assert('Array#max and #min with <=> that answers other than -1, 0 and 1') do
+  c = Class.new do
+    attr_reader :v
+    def initialize(v); @v = v; end
+    def <=>(o); (v - o.v) * 2; end
+  end
+  a = [3, 1, 4, 2].map { |v| c.new(v) }
+  assert_equal 4, a.max.v
+  assert_equal 1, a.min.v
+  assert_equal [1, 2, 3, 4], a.sort.map(&:v)
+end
+
+assert('Array#max and #min with a number') do
+  a = [3, 5, 2, 9]
+  assert_equal [9, 5], a.max(2)
+  assert_equal [2, 3], a.min(2)
+  assert_equal [2, 3], a.max(2) { |x, y| y <=> x }
+  assert_equal [9, 5], a.min(2) { |x, y| y <=> x }
+  assert_equal [], a.max(0)
+  assert_equal [2, 3, 5, 9], a.min(10)
+  assert_equal [], [].max(1)
+  assert_equal 9, a.max(nil)
+  assert_equal [3, 5, 2, 9], a
+  assert_raise(ArgumentError) { a.max(-1) }
+  assert_raise(ArgumentError) { a.min(-1) }
+  assert_raise(ArgumentError) { [1, "a"].max(1) }
+  assert_equal [], [1, "a"].max(0)
+  assert_equal [], [1, "a"].min(0)
 end

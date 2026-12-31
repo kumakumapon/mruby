@@ -126,6 +126,62 @@ assert('Time#strftime preserves timezone') do
   assert_equal '12', t_local.strftime('%H')
 end
 
+assert('Time#strftime with %s and %z') do
+  # the zone the test runs in must not show in a UTC time
+  utc = Time.gm(2023, 6, 15, 14, 23, 7)
+  assert_equal utc.to_i.to_s, utc.strftime('%s')
+  assert_equal '+0000', utc.strftime('%z')
+  assert_equal '14:23 +0000', utc.strftime('%H:%M %z')
+  assert_equal '%s %z %+0000', utc.strftime('%%s %%z %%%z')
+  assert_equal "+0000\0+0000", utc.strftime("%z\0%z")
+
+  [[1970, 1, 2], [2000, 2, 29], [2000, 3, 1], [2024, 2, 29, 12],
+   [2024, 12, 31], [2025, 1, 1], [2038, 1, 19, 3, 14, 7]].each do |a|
+    t = Time.gm(*a)
+    assert_equal t.to_i.to_s, t.strftime('%s')
+  end
+
+  # an epoch that Integer may not hold
+  far = begin
+    Time.gm(2100)
+  rescue ArgumentError, RangeError
+    nil                         # nor may time_t
+  end
+  assert_equal '4102444800 2100', far.strftime('%s %Y') if far
+end
+
+assert('Time#strftime with %Z') do
+  utc = Time.gm(2023, 6, 15, 14, 23, 7)
+  assert_equal 'UTC', utc.strftime('%Z')
+  assert_equal utc.zone, utc.strftime('%Z')
+  assert_equal '14:23 UTC +0000', utc.strftime('%H:%M %Z %z')
+  assert_equal '%Z UTC', utc.strftime('%%Z %Z')
+  assert_equal "UTC\0UTC", utc.strftime("%Z\0%Z")
+  assert_equal 'UTC', Time.local(2023, 6, 15).utc.strftime('%Z')
+end
+
+assert('Time#strftime with %L and %N') do
+  t = Time.gm(2023, 6, 15, 14, 23, 7, 45678)
+  assert_equal '045', t.strftime('%L')
+  assert_equal '045678000', t.strftime('%N')
+  assert_equal '0 045 045678 045678000 045678000000', t.strftime('%1N %3N %6N %9N %12N')
+  assert_equal '04567', t.strftime('%5L')
+  assert_equal '07.045', t.strftime('%S.%L')
+  assert_equal '%L %N L N', t.strftime('%%L %%N L N')
+  assert_equal "045\0" + "045", t.strftime("%L\0%L")
+  assert_equal '000', Time.gm(2023).strftime('%L')
+  assert_equal '14:23:07.045', Time.local(2023, 6, 15, 14, 23, 7, 45678).strftime('%H:%M:%S.%L')
+  assert_raise(ArgumentError) { t.strftime('%99999999999N') }
+
+  # longer than the buffer for strftime(3)
+  assert_equal '045678000' * 500, t.strftime('%N' * 500)
+  assert_equal 4096, t.strftime('%4095N!').size
+
+  # nsec is not asked for text
+  def t.nsec; raise 'nsec'; end
+  assert_equal '%L L N 2023', t.strftime('%%L L N %Y')
+end
+
 assert('Time#strftime with various time components') do
   t = Time.gm(2023, 6, 15, 14, 23, 7)
 

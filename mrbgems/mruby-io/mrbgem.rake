@@ -1,4 +1,5 @@
 MRuby::Gem::Specification.new('mruby-io') do |spec|
+  spec.cc.limit_optimization(2)
   spec.license = 'MIT'
   spec.authors = ['Internet Initiative Japan Inc.', 'mruby developers']
   spec.summary = 'IO and File class'
@@ -8,6 +9,7 @@ MRuby::Gem::Specification.new('mruby-io') do |spec|
   spec.add_test_dependency 'mruby-errno', core: 'mruby-errno'
   spec.add_test_dependency 'mruby-kernel-ext', core: 'mruby-kernel-ext'
   spec.add_test_dependency 'mruby-objectspace', core: 'mruby-objectspace'
+  spec.add_test_dependency 'mruby-metaprog', core: 'mruby-metaprog'
 
   if spec.for_windows?
     spec.linker.libraries << "ws2_32"

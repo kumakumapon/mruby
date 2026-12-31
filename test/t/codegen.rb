@@ -221,6 +221,19 @@ assert('bare `nil?` in if/unless uses self as receiver (#6874)') do
   assert_equal :yes, result
 end
 
+assert('`nil?` as a condition behind a safe navigation') do
+  # nil&.nil? is nil, not true
+  x = nil
+  assert_equal :no, (if x&.nil? then :yes else :no end)
+  assert_equal :yes, (unless x&.nil? then :yes else :no end)
+  assert_equal :no, (x&.nil? ? :yes : :no)
+  x = 1
+  assert_equal :no, (if x&.nil? then :yes else :no end)
+  # on any other receiver it is a call
+  def (x = Object.new).nil?; true; end
+  assert_equal :yes, (if x&.nil? then :yes else :no end)
+end
+
 assert('op-assign on empty index does not crash the compiler') do
   # Empty index `recv[] op= val` must compile; it used to segfault codegen
   # because the index argument list was NULL.
@@ -375,6 +388,87 @@ assert('a multiple assignment target assigning through a send keeps its value') 
   h = {}
   h[:a], *h[:b], h[:c] = *[1, 2, 3, 4]
   assert_equal({:a => 1, :b => [2, 3], :c => 4}, h)
+end
+
+assert('multiple assignment evaluates its targets before its values') do
+  log = []
+  cls = Class.new do
+    define_method(:initialize) { |name| @name = name }
+    define_method(:v=) { |v| log << [@name, v] }
+    define_method(:[]=) { |*a| log << [@name, *a] }
+  end
+  at = ->(name) { log << name; cls.new(name) }
+  val = ->(v) { log << v; v }
+
+  at[:a].v, at[:b][val[1], 2] = val[3], val[4]
+  assert_equal [:a, :b, 1, 3, 4, [:a, 3], [:b, 1, 2, 4]], log
+
+  # with a splat, behind it, and where the value is used
+  log.clear
+  r = (at[:a].v, *at[:b].v, at[:c][val[0]] = val[1], val[2], val[3], val[4])
+  assert_equal [:a, :b, :c, 0, 1, 2, 3, 4, [:a, 1], [:b, [2, 3]], [:c, 0, 4]], log
+  assert_equal [1, 2, 3, 4], r
+
+  # nested, and with a value that is no array literal
+  log.clear
+  (at[:a].v, (at[:b].v, *at[:c][])), at[:d].v = *[val[[1, [2, 3]]], 4]
+  assert_equal [:a, :b, :c, :d, [1, [2, 3]], [:a, 1], [:b, 2], [:c, [3]], [:d, 4]], log
+
+  # indices that are gathered in an array
+  log.clear
+  at[:a][*val[[1, 2]]], at[:b][1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, val[14]] = val[3], val[4]
+  assert_equal [:a, [1, 2], :b, 14, 3, 4, [:a, 1, 2, 3],
+                [:b, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 4]], log
+
+  # the module a constant is assigned in
+  log.clear
+  mod = Module.new
+  scope = -> { log << :mod; mod }
+  scope.call::A, at[:a].v = val[1], val[2]
+  assert_equal [:mod, :a, 1, 2, [:a, 2]], log
+  assert_equal 1, mod::A
+
+  # nothing is assigned when a value raises
+  log.clear
+  assert_raise(RuntimeError) { at[:a].v, at[:b].v = 1, raise("x") }
+  assert_equal [:a, :b], log
+end
+
+assert('multiple assignment to a variable that a later target uses') do
+  # the node is moved on in the same assignment that links it back
+  node = Class.new do
+    attr_accessor :value, :succ
+    def initialize(value, succ) = (@value, @succ = value, succ)
+  end
+  cur = node.new(1, node.new(2, node.new(3, nil)))
+  prev = nil
+  while cur
+    cur, cur.succ, prev = cur.succ, prev, cur
+  end
+  assert_equal [3, 2, 1, nil], [prev.value, prev.succ.value, prev.succ.succ.value, prev.succ.succ.succ]
+
+  a = [0, 0, 0]
+  i = 0
+  i, a[i] = 1, 2
+  assert_equal [1, [2, 0, 0]], [i, a]
+  a[i], i, a[i + 1] = 7, 0, 9
+  assert_equal [0, [2, 7, 9]], [i, a]
+
+  b = a
+  a, a[0] = [5], 6
+  assert_equal [[5], [6, 7, 9]], [a, b]
+
+  # an index changed while the values are evaluated
+  j = 0
+  b[j], k = (j = 2), 4
+  assert_equal [[2, 7, 9], 2, 4], [b, j, k]
+
+  # the variables of a for loop
+  c = [0, 0, 0]
+  n = 2
+  for n, c[n] in [[0, 1], [1, 2]]
+  end
+  assert_equal [1, [2, 0, 1]], [n, c]
 end
 
 assert('a discarded interpolation leaves the register pointer where it was') do

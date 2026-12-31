@@ -217,6 +217,11 @@ assert('File.extname') do
   assert_equal '', File.extname('.foo')
   assert_equal '.rb', File.extname('.a.rb')
   assert_equal '.', File.extname('foo.')
+  assert_equal '', File.extname('..')
+  assert_equal '', File.extname('foo/..')
+  assert_equal '', File.extname('..foo')
+  assert_equal '.rb', File.extname('..foo.rb')
+  assert_equal '.', File.extname('..foo.')
 end
 
 assert('File#flock') do
@@ -321,6 +326,11 @@ assert('File#size and File#truncate') do
 end
 
 assert('File.join') do
+  assert_equal "a/b", File.join("a//", "/b")
+  assert_equal "a/", File.join("a//", "/")
+  assert_equal "/a/b/", File.join("/a//", "/b/")
+  assert_equal "a//b", File.join("a//", "b")
+
   assert_equal "", File.join()
   assert_equal "a", File.join("a")
   assert_equal "/a", File.join("/a")
@@ -462,6 +472,13 @@ else
   end
 end
 
+assert('File.expand_path, File.absolute_path and File.realpath take nil for no directory') do
+  assert_equal File.expand_path("x"), File.expand_path("x", nil)
+  assert_equal File.absolute_path("x"), File.absolute_path("x", nil)
+  assert_equal File.realpath("."), File.realpath(".", nil)
+  assert_raise(TypeError) { File.expand_path(nil, nil) }
+end
+
 assert('File.expand_path (with getenv(3))') do
   skip unless MRubyIOTestUtil.const_defined?(:ENV_HOME)
 
@@ -543,6 +560,101 @@ assert('File.chmod') do
   ensure
     # On Windows, must restore write permission before deletion
     File.chmod(0600, path) rescue nil
+    File.delete(path)
+  end
+end
+
+assert('File#chmod') do
+  skip 'no fchmod here' unless File.method_defined?(:chmod)
+
+  path = "#{$mrbtest_io_wfname}.fchmod-test"
+  file = File.open(path, 'w')
+  begin
+    assert_equal 0, file.chmod(0700)
+    # a file is executable by its extension on Windows
+    assert_true File.executable?(path) unless MRubyIOTestUtil.win?
+    assert_equal 0, file.chmod(0600)
+    assert_false File.executable?(path)
+    assert_true File.writable?(path)
+    assert_raise(TypeError) { file.chmod('0600') }
+    file.close
+    assert_raise(IOError) { file.chmod(0600) }
+  ensure
+    file.close unless file.closed?
+    File.chmod(0600, path) rescue nil
+    File.delete(path)
+  end
+end
+
+assert('File#chmod changes the open file, not one its path names later') do
+  skip 'no fchmod here' unless File.method_defined?(:chmod)
+  # both are in other gems
+  skip 'needs Dir and File.stat' unless Object.const_defined?(:Dir) && File.respond_to?(:stat)
+
+  dir = "#{$mrbtest_io_wfname}.fchmod-dir"
+  pwd = Dir.pwd
+  Dir.mkdir(dir)
+  begin
+    Dir.chdir(dir)
+    Dir.mkdir('sub')
+    File.open('item', 'w') {}
+    File.open('sub/item', 'w') {}
+    File.open('item') do |f|       # to read, which is enough
+      Dir.chdir('sub')
+      assert_equal 0, f.chmod(0400)
+    end
+    Dir.chdir('..')
+    assert_equal 0, File.stat('item').mode & 0200
+    assert_not_equal 0, File.stat('sub/item').mode & 0200
+    File.open('item') { |f| f.chmod(0600) }
+    assert_not_equal 0, File.stat('item').mode & 0200
+  ensure
+    ['item', 'sub/item'].each { |f| File.chmod(0600, f) rescue nil; File.delete(f) rescue nil }
+    Dir.rmdir('sub') rescue nil
+    Dir.chdir(pwd)
+    Dir.rmdir(dir)
+  end
+end
+
+assert('File.chown') do
+  skip 'no owners here' unless File.respond_to?(:chown)
+
+  path = "#{$mrbtest_io_wfname}.chown-test"
+  File.open(path, 'w') {}
+  begin
+    # nil and -1 leave the owner or the group as it is
+    assert_equal 1, File.chown(nil, nil, path)
+    assert_equal 2, File.chown(-1, nil, path, path)
+    assert_equal 0, File.chown(nil, nil)
+    assert_raise(TypeError) { File.chown('root', nil, path) }
+    # made out here, as they raise RangeError themselves in a build with
+    # neither the Integer nor the bigint for them
+    max, min = (2**32 - 1 rescue nil), (-2**31 - 1 rescue nil)
+    if max && min
+      assert_equal 0, File.chown(max, max)
+      assert_raise(RangeError) { File.chown(max + 1, nil, path) }
+      assert_raise(RangeError) { File.chown(nil, min, path) }
+    end
+    assert_raise(ArgumentError) { File.chown(nil) }
+  ensure
+    File.delete(path)
+  end
+  assert_raise(Errno::ENOENT) { File.chown(nil, nil, path) }
+end
+
+assert('File#chown') do
+  skip 'no owners here' unless File.method_defined?(:chown)
+
+  path = "#{$mrbtest_io_wfname}.fchown-test"
+  file = File.open(path, 'w')
+  begin
+    assert_equal 0, file.chown(nil, nil)
+    assert_equal 0, file.chown(-1, -1)
+    assert_raise(TypeError) { file.chown(nil, 'wheel') }
+    file.close
+    assert_raise(IOError) { file.chown(nil, nil) }
+  ensure
+    file.close unless file.closed?
     File.delete(path)
   end
 end
@@ -706,6 +818,32 @@ assert('File.atime, File.mtime and File.ctime') do
   assert_raise(Errno::ENOENT) { File.mtime(path) }
   assert_raise(Errno::ENOENT) { File.atime(path) }
   assert_raise(Errno::ENOENT) { File.ctime(path) }
+end
+
+assert('File times keep the fraction of the second') do
+  skip "whole seconds on Windows" if MRubyIOTestUtil.win?
+
+  path = "#{$mrbtest_io_wfname}.fraction"
+  File.open(path, "w") {}
+  begin
+    File.utime(Time.at(1000000000, 250000), Time.at(1100000000, 123456), path)
+    assert_equal 250000, File.atime(path).usec
+    assert_equal 123456, File.mtime(path).usec
+    assert_equal Time.at(1100000000, 123456), File.mtime(path)
+    File.open(path) do |f|
+      assert_equal 1100000000, f.mtime.to_i
+      assert_equal 123456, f.mtime.usec
+      assert_equal 250000, f.atime.usec
+      assert_equal f.ctime, File.ctime(path)
+    end
+    File.utime(0, Time.at(1100000000, 123457), path)
+    assert_true File.mtime(path) > Time.at(1100000000, 123456)
+    # before the Epoch
+    File.utime(0, Time.at(-2, 500000), path)
+    assert_equal Time.at(-2, 500000), File.mtime(path)
+  ensure
+    File.delete(path)
+  end
 end
 
 # an object that stands for a path, as a Pathname does

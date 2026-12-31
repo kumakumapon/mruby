@@ -16,7 +16,6 @@
 #include <mruby/data.h>
 #include <mruby/internal.h>
 
-#define MAX_IREP_REFCNT UINT16_MAX
 #define UNKNOWN_LINENO -1
 #define UNKNOWN_LOCATION "(unknown):0"
 
@@ -28,7 +27,7 @@ copy_backtrace(mrb_state *mrb,
 {
   ptr[n] = *loc;
   if (loc->irep) {
-    if (loc->irep->refcnt == MAX_IREP_REFCNT) {
+    if (loc->irep->refcnt == MRB_IREP_REFCNT_MAX) {
       ptr[n].irep = NULL;
     }
     else {
@@ -212,6 +211,30 @@ mrb_exc_backtrace(mrb_state *mrb, mrb_value exc)
   bt = mrb_obj_value(mrb_unpack_backtrace(mrb, backtrace));
   mrb_obj_iv_set_force(mrb, e, MRB_SYM(__backtrace__), bt);
   return bt;
+}
+
+/* Replaces the backtrace of an exception with an Array of Strings; nil leaves
+   it as if it was not raised yet. */
+void
+mrb_exc_set_backtrace(mrb_state *mrb, mrb_value exc, mrb_value backtrace)
+{
+  struct RBasic *bt = NULL;
+
+  mrb_check_frozen(mrb, mrb_obj_ptr(exc));
+  if (!mrb_nil_p(backtrace)) {
+    mrb_int i = 0;
+
+    if (mrb_array_p(backtrace)) {
+      while (i < RARRAY_LEN(backtrace) && mrb_string_p(RARRAY_PTR(backtrace)[i])) i++;
+    }
+    if (!mrb_array_p(backtrace) || i < RARRAY_LEN(backtrace)) {
+      mrb_raise(mrb, E_TYPE_ERROR, "backtrace must be Array of String");
+    }
+    bt = mrb_basic_ptr(backtrace);
+  }
+  /* the strings that Exception#backtrace unpacked from the old one */
+  mrb_iv_remove(mrb, exc, MRB_SYM(__backtrace__));
+  store_backtrace(mrb, exc, bt);
 }
 
 mrb_value

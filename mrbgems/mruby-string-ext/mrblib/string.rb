@@ -4,11 +4,12 @@ class String
   # Call the given block for each character of
   # `self`.
   def each_char(&block)
-    return to_enum(:each_char) unless block
+    return to_enum(:each_char) { size } unless block
+    str = byteslice(0, bytesize)  # the block may change self
     pos = 0
-    while pos < self.size
-      block.call(self[pos])
-      pos += 1
+    while char = str.__char_at(pos)
+      pos += char.bytesize
+      yield char
     end
     self
   end
@@ -48,17 +49,24 @@ class String
 
   ##
   #  call-seq:
-  #    string.lines                ->  array of string
-  #    string.lines {|s| block}    ->  array of string
+  #    string.lines(separator = "\n", chomp: false)                ->  array of string
+  #    string.lines(separator = "\n", chomp: false) {|s| block}    ->  array of string
   #
-  #  Returns strings per line;
+  #  Returns strings per line, split as `each_line` splits them;
   #
   #    a = "abc\ndef"
-  #    a.lines    #=> ["abc\n", "def"]
+  #    a.lines                 #=> ["abc\n", "def"]
+  #    a.lines(chomp: true)    #=> ["abc", "def"]
+  #    "a,b".lines(",")        #=> ["a,", "b"]
   #
   #  If a block is given, it works the same as `each_line`.
-  def lines(&blk)
-    lines = self.__lines
+  def lines(separator = "\n", chomp: false, &blk)
+    if separator == "\n" && !chomp
+      lines = self.__lines
+    else
+      lines = []
+      each_line(separator, chomp: chomp) { |line| lines << line }
+    end
     if blk
       lines.each do |line|
         blk.call(line)
@@ -116,20 +124,17 @@ class String
       end
       return self
     end
-    # both edges are all digits
-    bi = self.to_i(10)
-    ei = max.to_i(10)
-    # to_i also reads "1a" and "1.9": all digits only when the number
-    # spells the string back, leading zeros and all
-    if bi >= 0 and ei >= 0 and
-       bi.to_s.rjust(len, "0") == self and ei.to_s.rjust(maxlen, "0") == max
-      while bi <= ei
-        break if exclusive and bi == ei
-        s = bi.to_s
-        s = s.rjust(len, "0") if s.length < len
+    # both edges are all digits: succ counts them up, and no Integer is needed,
+    # which could be too small for them
+    if last = __upto_last_digits(max)
+      return self if last.length == len and self > last
+      s = self.dup
+      until s == last
+        succ = s.succ
         yield s
-        bi += 1
+        s = succ
       end
+      yield s unless exclusive
       return self
     end
     # step by succ up to max, which a shorter string reaches past others
@@ -151,6 +156,43 @@ class String
       break if bsiz > maxlen || bsiz == 0
     end
     self
+  end
+
+  # internal: ASCII digits and nothing else? Bytes are read, as the string may
+  # not be valid UTF-8.
+  def __digits?
+    i = size = self.bytesize
+    while i > 0
+      i -= 1
+      byte = self.getbyte(i)
+      return false if byte < 48 or byte > 57
+    end
+    size > 0
+  end
+
+  # internal: the number of `max` in the width of self, which is where #upto
+  # ends when both are all digits; nil when they are not
+  def __upto_last_digits(max)
+    return nil unless self.__digits? and max.__digits?
+    size = max.length
+    zeros = 0
+    zeros += 1 while zeros < size - 1 and max[zeros] == "0"
+    max[zeros..-1].rjust(self.length, "0")
+  end
+
+  # internal: is `str` one of the strings that #upto yields?
+  def __upto_include?(max, exclusive, str)
+    if last = __upto_last_digits(max)
+      # the longer one is the greater, as only the width of self has zeros
+      len = self.length
+      size = str.length
+      return false unless str.__digits? and size >= len
+      return false if size > len ? str[0] == "0" : str < self
+      return size < last.length if size != last.length
+      return exclusive ? str < last : str <= last
+    end
+    upto(max, exclusive) {|s| return true if s == str }
+    false
   end
 
   def __upto_endless(&block)

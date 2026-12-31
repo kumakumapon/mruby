@@ -32,6 +32,7 @@ end
 ## Method class
 
 - `Method#name`: Returns the name of the method.
+- `Method#original_name`: Returns the name the method was defined with, which for an alias is the name of the method it stands for. An alias of a method written in C answers its own name.
 - `Method#owner`: Returns the class or module that defines the method.
 - `Method#receiver`: Returns the object to which the method is bound.
 - `Method#arity`: Returns an integer indicating the number of arguments accepted by the method. A negative number indicates optional arguments.
@@ -39,6 +40,8 @@ end
 - `Method#source_location`: Returns a two-element array `[filename, line_number]` indicating where the method was defined in Ruby code, or `nil` if not available. (Requires debug mode).
 - `Method#call(*args, **opts, &block)`: Invokes the method with the given arguments and block, returning the result.
 - `Method#[](*args, **opts, &block)`: Alias for `call`. Invokes the method.
+- `Method#===(*args, **opts, &block)`: Alias for `call`, which lets a method be the target of a `when` clause.
+- `Method#curry(arity)`: Returns a curried Proc based on this method.
 - `Method#super_method`: Returns a Method object representing the superclass's version of this method. Returns `nil` if no superclass method exists.
 - `Method#unbind`: Returns an UnboundMethod object based on this method.
 - `Method#to_proc`: Converts the Method object into a Proc object that can be called.
@@ -50,6 +53,7 @@ end
 ## UnboundMethod class
 
 - `UnboundMethod#name`: Returns the name of the method.
+- `UnboundMethod#original_name`: Returns the name the method was defined with, which for an alias is the name of the method it stands for. An alias of a method written in C answers its own name.
 - `UnboundMethod#owner`: Returns the class or module that originally defined the method.
 - `UnboundMethod#arity`: Returns an integer indicating the number of arguments accepted by the method. A negative number indicates optional arguments.
 - `UnboundMethod#parameters`: Returns an array of arrays, each describing a parameter (e.g., `[[:req, :foo]]`).

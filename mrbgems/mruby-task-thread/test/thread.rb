@@ -55,6 +55,33 @@ assert("value, args, join returns the thread (task)") do
   end
 end
 
+def other_backref_scope
+  [-> { "other" =~ /other/ }, -> { $~ && $~[0] }]
+end
+
+assert("a thread has a `$~` of its own") do
+  skip unless Object.const_defined?(:Regexp)
+  "main" =~ /(ai)/
+  assert_nil Thread.new { $~ }.value
+  threads = [1, 2, 3].map do |i|
+    Thread.new do
+      "thread #{i}" =~ /(\d)/
+      Thread.pass
+      seen = [$1]
+      seen << Fiber.new { a = $~; "f#{i}" =~ /f\d/; Thread.pass; [a, $~[0]] }.resume
+      # a block written in the same scope is called in the thread
+      seen << [0].map { $1 }[0]
+    end
+  end
+  assert_equal [["1", [nil, "f1"], "1"], ["2", [nil, "f2"], "2"], ["3", [nil, "f3"], "3"]], threads.map(&:value)
+  assert_equal "ai", $1
+
+  # the `$~` of another scope stays there
+  match, last = other_backref_scope
+  assert_equal "x", Thread.new { "x" =~ /(x)/; match.call; $1 }.value
+  assert_equal "other", last.call
+end
+
 assert("join with a limit returns nil while the thread runs, then the thread (root)") do
   t = Thread.new { sleep_ms 20 }
   assert_nil t.join(0)
@@ -144,6 +171,144 @@ assert("main is re-adopted after a main task ends") do
   Thread.__set_main(prev)
   assert_not_same firsts[0], seconds[0]
   assert_same seconds[0], seconds[1]
+end
+
+# What the at_exit blocks see of a program that ran as a task: they run on
+# the root context, once its task has ended. The block here gets a main
+# program that is a task to be made, and the threads of mrbtest are put back.
+def with_no_main_thread
+  root = Thread.current
+  task = Task.current
+  prev = Thread.__set_main(nil)
+  begin
+    yield
+  ensure
+    Thread.__set_main(prev)
+    Thread.__by_task[task] = root
+  end
+  assert_same root, Thread.current
+end
+
+assert("the main thread goes on on the root context after its task ended") do
+  with_no_main_thread do
+    main = nil
+    Task.new do
+      main = Thread.current
+      main[:local] = 1
+      main.thread_variable_set(:var, 2)
+      Thread.new { Thread.pass }.join
+    end
+    Task.run
+    cur = Thread.current
+    assert_same main, cur
+    assert_same main, Thread.main
+    assert_equal [1, 2], [cur[:local], cur.thread_variable_get(:var)]
+    assert_equal ["run", true], [main.status, main.alive?]
+    assert_equal [main], Thread.list
+    assert_same main, Thread.new { Thread.main }.value
+    assert_true Thread.new { main.wakeup; true }.value
+  end
+end
+
+assert("the main thread on the root context keeps its locals when one is written first") do
+  with_no_main_thread do
+    main = nil
+    Task.new { main = Thread.current; main[:a] = 1 }
+    Task.run
+    main[:b] = 2
+    assert_equal [1, 2], [main[:a], main[:b]]
+  end
+end
+
+assert("the main thread on the root context keeps its locals when another fiber asks first") do
+  with_no_main_thread do
+    main = nil
+    Task.new { main = Thread.current; main[:a] = 1 }
+    Task.run
+    assert_equal [main, nil], Fiber.new { [Thread.current, Thread.current[:a]] }.resume
+    assert_equal 1, Thread.current[:a]
+  end
+end
+
+assert("the main thread on the root context keeps its locals when a fiber adopted it") do
+  with_no_main_thread do
+    main = nil
+    Task.new do
+      main = Fiber.new { Thread.current }.resume
+      main[:a] = 1
+    end
+    Task.run
+    assert_equal 1, Thread.current[:a]
+  end
+end
+
+assert("the main thread does not read as asleep on the root context") do
+  with_no_main_thread do
+    main = nil
+    task = Task.new { main = Thread.current; Thread.stop }
+    Thread.__step until main && main.stop?
+    task.terminate
+    assert_same main, Thread.current
+    assert_equal ["run", false], Thread.new { [main.status, main.stop?] }.value
+  end
+end
+
+# Thread.__fork calls __note_child_main in the child. With a program on the
+# root context the forking thread is noted, for that program to end with it
+# there; a main program that is a task leaves none to end.
+assert("a forked child of a main program that is a task has no program on the root context") do
+  with_no_main_thread do
+    noted = :none
+    Task.new do
+      Thread.main
+      Thread.new { Thread.__note_child_main; noted = Thread.instance_variable_get(:@child_main) }.join
+    end
+    Task.run
+    Thread.instance_variable_set(:@child_main, nil)
+    assert_nil noted
+  end
+end
+
+assert("the main thread is alive on the root context whatever is asked of it first") do
+  [[:alive?, true], [:status, "run"], [:stop?, false]].each do |m, expected|
+    with_no_main_thread do
+      main = nil
+      Task.new { main = Thread.current }
+      Task.run
+      assert_equal expected, main.__send__(m), m.to_s
+    end
+  end
+  with_no_main_thread do
+    main = nil
+    Task.new { main = Thread.current }
+    Task.run
+    assert_same main, main.wakeup
+    assert_raise(IndexError) { main.raise(IndexError, "x") }
+  end
+end
+
+assert("a thread made on the root context after the main task ended is not ended with it") do
+  with_no_main_thread do
+    old = nil
+    task = Task.new { old = Thread.new { sleep } }
+    # the watchdog of the main task has not run yet when it has ended
+    Thread.__step until task.status == :DORMANT
+    fresh = Thread.new { sleep_ms 5; :ran }
+    assert_equal :ran, fresh.value
+    old.join
+    assert_false old.alive?
+  end
+end
+
+assert("a watchdog that comes late passes over the threads made on the root context") do
+  with_no_main_thread do
+    main = nil
+    Task.new { main = Thread.current }
+    Task.run
+    fresh = Thread.new { sleep_ms 5; :ran }
+    Thread.__kill_all(main)            # as the watchdog does
+    assert_equal :ran, fresh.value
+  end
 end
 
 # Status, kill, locals, variables, name, priority, storage, the watchdog
@@ -282,7 +447,8 @@ end
 
 assert("a thread that ends itself with Thread.exit is swept") do
   t = Thread.new { Thread.exit; :no }
-  Thread.pass                           # runs it to its exit
+  # runs it to its exit; one turn may not be enough on a slow machine
+  Thread.pass until t.__task.status == :DORMANT
   Thread.new { }.join                   # the sweep
   assert_nil t.__task
   assert_equal false, t.status
@@ -376,4 +542,28 @@ assert("Thread#fetch takes one default and passes the key to its block") do
   assert_raise(ArgumentError) { Thread.current.fetch(:missing, :a, :b) }
   assert_equal "missing", Thread.current.fetch("missing") { |k| k }
   assert_equal :dflt, Thread.current.fetch(:missing, :dflt)
+  e = assert_raise(KeyError) { Thread.current.fetch(:missing) }
+  assert_same Thread.current, e.receiver
+  assert_equal :missing, e.key
+end
+
+assert("a bare raise in a rescue clause raises the exception of its own thread") do
+  threads = [2, 6, 4].map do |ms|
+    Thread.new do
+      Thread.current.report_on_exception = false
+      begin
+        raise "failed #{ms}"
+      rescue
+        sleep_ms ms
+        raise
+      end
+    end
+  end
+  assert_equal ["failed 2", "failed 6", "failed 4"], threads.map { |t|
+    begin
+      t.join
+    rescue => e
+      e.message
+    end
+  }
 end

@@ -11,31 +11,34 @@ class Symbol
   ##
   # call-seq:
   #   sym.capitalize  -> symbol
+  #   sym.capitalize(:ascii)  -> symbol
   #
   # Same as `sym.to_s.capitalize.intern`.
 
-  def capitalize
-    name.capitalize.to_sym
+  def capitalize(*opt)
+    name.capitalize(*opt).to_sym
   end
 
   ##
   # call-seq:
   #   sym.downcase  -> symbol
+  #   sym.downcase(:ascii)  -> symbol
   #
   # Same as `sym.to_s.downcase.intern`.
 
-  def downcase
-    name.downcase.to_sym
+  def downcase(*opt)
+    name.downcase(*opt).to_sym
   end
 
   ##
   # call-seq:
   #   sym.upcase    -> symbol
+  #   sym.upcase(:ascii)  -> symbol
   #
   # Same as `sym.to_s.upcase.intern`.
 
-  def upcase
-    name.upcase.to_sym
+  def upcase(*opt)
+    name.upcase(*opt).to_sym
   end
 
   ##
@@ -46,7 +49,7 @@ class Symbol
 
   def casecmp(other)
     return nil unless Symbol === other
-    name.upcase <=> other.name.upcase
+    name.casecmp(other.name)
   end
 
   ##
@@ -57,9 +60,8 @@ class Symbol
   # false if they are not equal, and nil if other_sym is not a string.
 
   def casecmp?(sym)
-    c = self.casecmp(sym)
-    return nil if c.nil?
-    return c == 0
+    return nil unless Symbol === sym
+    name.casecmp?(sym.name)
   end
 
   ##

@@ -115,7 +115,10 @@ class Enumerator
   # Use of this form is discouraged. Use Kernel#enum_for or Kernel#to_enum
   # instead.
   def initialize(obj=NONE, meth=:each, *args, **kwd, &block)
+    @size = NONE
+    @sized_by_args = false
     if block
+      @size = obj
       obj = Generator.new(&block)
     elsif NONE.equal?(obj)
       raise ArgumentError, "wrong number of arguments (given 0, expected 1+)"
@@ -129,26 +132,32 @@ class Enumerator
     @dst = nil
     @lookahead = nil
     @feedvalue = nil
+    @feedvalue_set = false
     @stop_exc = false
   end
 
   private def initialize_copy(obj)
     raise TypeError, "can't copy type #{obj.class}" unless Enumerator === obj
     raise TypeError, "can't copy execution context" if obj.instance_eval{@fib}
-    meth = args = kwd = fib = nil
+    meth = args = kwd = fib = size = by_args = nil
     obj.instance_eval {
       obj = @obj
       meth = @meth
       args = @args
       kwd = @kwd
+      size = @size
+      by_args = @sized_by_args
     }
     @obj = obj
+    @size = size
+    @sized_by_args = by_args
     @meth = meth
     @args = args
     @kwd = kwd
     @fib = nil
     @lookahead = nil
     @feedvalue = nil
+    @feedvalue_set = false
     self
   end
 
@@ -223,8 +232,8 @@ class Enumerator
   def with_object(object, &block)
     return to_enum(:with_object, object) unless block
 
-    __enumerator_block_call do |i|
-      block.call([i,object])
+    __enumerator_block_call do |*i|
+      block.call([i.__svalue,object])
     end
     object
   end
@@ -252,16 +261,23 @@ class Enumerator
   #   enum.size -> int, float, or nil
   #
   # Returns the size of the enumerator, or nil if it cannot be calculated lazily.
+  # It is what the block given to Kernel#to_enum returns, or the size given to
+  # Enumerator.new. Without either it is the size of the Enumerable object the
+  # enumerator was made from.
   #
   #   [1, 2, 3].each.size    #=> 3
   #   (1..100).each.size     #=> 100
   #   loop.size              #=> nil
   #
   def size
-    if @size
+    if NONE.equal?(@size)
+      @obj.size if Enumerable === @obj && @obj.respond_to?(:size)
+    elsif @sized_by_args
+      @size.call(*@args, **@kwd)
+    elsif @size.respond_to?(:call)
+      @size.call
+    else
       @size
-    elsif @obj.respond_to?(:size)
-      @obj.size
     end
   end
 
@@ -312,7 +328,12 @@ class Enumerator
       else
         args = argv.dup
       end
-      obj.instance_eval{@args = args}
+      obj.instance_eval {
+        @args = args
+        # the size was for the arguments without `argv`
+        @size = nil
+        @sized_by_args = false
+      }
     end
     return obj unless block
     __enumerator_block_call(&block)
@@ -407,9 +428,10 @@ class Enumerator
         result = each do |*args|
           feedvalue = nil
           Fiber.yield args
-          if @feedvalue
+          if @feedvalue_set
             feedvalue = @feedvalue
             @feedvalue = nil
+            @feedvalue_set = false
           end
           feedvalue
         end
@@ -426,6 +448,7 @@ class Enumerator
       @dst = nil
       @lookahead = nil
       @feedvalue = nil
+      @feedvalue_set = false
       raise @stop_exc
     end
     vs
@@ -502,6 +525,7 @@ class Enumerator
     @dst = nil
     @lookahead = nil
     @feedvalue = nil
+    @feedvalue_set = false
     @stop_exc = false
     self
   end
@@ -552,8 +576,9 @@ class Enumerator
   #                       # (10)
   #
   def feed(value)
-    raise TypeError, "feed value already set" if @feedvalue
+    raise TypeError, "feed value already set" if @feedvalue_set
     @feedvalue = value
+    @feedvalue_set = true
     nil
   end
 
@@ -629,6 +654,9 @@ class Enumerator
       end
     end
   end
+
+  # `$~` is the caller's in these, as in `s.to_enum(:scan, /\d/).map { $~ }`
+  __share_svar
 end
 
 module Kernel
@@ -636,9 +664,12 @@ module Kernel
   # call-seq:
   #   obj.to_enum(method = :each, *args)                 -> enum
   #   obj.enum_for(method = :each, *args)                -> enum
+  #   obj.to_enum(method = :each, *args) { |*args| size }  -> enum
+  #   obj.enum_for(method = :each, *args) { |*args| size } -> enum
   #
   # Creates a new Enumerator which will enumerate by calling `method` on
-  # `obj`, passing `args` if any.
+  # `obj`, passing `args` if any. A block is called with `args` by
+  # Enumerator#size, to calculate the size without iterating.
   #
   # === Examples
   #
@@ -665,6 +696,8 @@ module Kernel
   #         raise ArgumentError, "#{n} is negative!" if n < 0
   #         unless block_given?
   #           return to_enum(__callee__, n) do # __callee__ is :repeat here
+  #             size * n if respond_to?(:size)
+  #           end
   #         end
   #         each do |*val|
   #           n.times { yield *val }
@@ -678,8 +711,15 @@ module Kernel
   #       # => returns an Enumerator when called without a block
   #     enum.first(4) # => [1, 1, 1, 2]
   #
-  def to_enum(meth=:each, *args, **kwd)
-    Enumerator.new self, meth, *args, **kwd
+  def to_enum(meth=:each, *args, **kwd, &size)
+    enum = Enumerator.new self, meth, *args, **kwd
+    if size
+      enum.instance_eval {
+        @size = size
+        @sized_by_args = true
+      }
+    end
+    enum
   end
   alias enum_for to_enum
 end
@@ -687,30 +727,40 @@ end
 module Enumerable
   # use Enumerator to use infinite sequence
   def zip(*args, &block)
+    # an Array has no use for more elements than it has now
+    max = size if Array === self
     args = args.map do |a|
-      if a.respond_to?(:each)
-        a.to_enum(:each)
-      else
+      next a if Array === a
+      unless a.respond_to?(:each)
         raise TypeError, "wrong argument type #{a.class} (must respond to :each)"
       end
+      next a.to_enum(:each) unless max
+      items = []
+      a.each { |*v| items.push(v.__svalue); break if items.size >= max } if max > 0
+      items
     end
 
     result = block ? nil : []
 
+    i = 0
     each do |*val|
       tmp = [val.__svalue]
-      args.each do |arg|
-        v = if arg.nil?
-          nil
+      n = 0
+      while n < args.size
+        arg = args[n]
+        if Array === arg
+          v = arg[i]
         else
           begin
-            arg.next
+            v = arg&.next
           rescue StopIteration
-            nil
+            v = args[n] = nil
           end
         end
         tmp.push(v)
+        n += 1
       end
+      i += 1
       if result.nil?
         block.call(tmp)
       else
@@ -767,7 +817,8 @@ module Enumerable
     enum = self
     Enumerator.new do |y|
       last_value, arr = nil, []
-      enum.each do |element|
+      enum.each do |*element|
+        element = element.__svalue
         value = block.call(element)
         case value
         when :_alone
@@ -777,12 +828,14 @@ module Enumerable
         when :_separator, nil
           y.yield [last_value, arr] if arr.size > 0
           last_value, arr = nil, []
-        when last_value
-          arr << element
         else
-          raise 'symbols beginning with an underscore are reserved' if Symbol === value && value.to_s[0] == '_'
-          y.yield [last_value, arr] if arr.size > 0
-          last_value, arr = value, [element]
+          if last_value.equal?(value) || last_value == value
+            arr << element
+          else
+            raise 'symbols beginning with an underscore are reserved' if Symbol === value && value.to_s[0] == '_'
+            y.yield [last_value, arr] if arr.size > 0
+            last_value, arr = value, [element]
+          end
         end
       end
       y.yield [last_value, arr] if arr.size > 0
@@ -844,7 +897,8 @@ module Enumerable
     Enumerator.new do |y|
       n = 0
       last_value, arr = nil, []
-      enum.each do |element|
+      enum.each do |*element|
+        element = element.__svalue
         if n > 0
           unless block.call(last_value, element)
             y.yield arr
@@ -858,4 +912,94 @@ module Enumerable
       y.yield arr if arr.size > 0
     end
   end
+
+  ##
+  #  call-seq:
+  #     enum.slice_when {|elt_before, elt_after| bool } -> an_enumerator
+  #
+  # Creates an enumerator for each chunked elements, like #chunk_while, but
+  # splits between _elt_before_ and _elt_after_ where the block returns
+  # `true`.
+  #
+  #   a = [1,2,4,9,10,11,12,15,16,19,20,21]
+  #   p a.slice_when {|i, j| i+1 != j }.to_a
+  #   #=> [[1, 2], [4], [9, 10, 11, 12], [15, 16], [19, 20, 21]]
+  #
+  def slice_when(&block)
+    raise ArgumentError, "tried to create Proc object without a block" unless block
+    chunk_while {|before, after| !block.call(before, after) }
+  end
+
+  ##
+  #  call-seq:
+  #     enum.slice_before(pattern)       -> an_enumerator
+  #     enum.slice_before {|elt| bool }  -> an_enumerator
+  #
+  # Creates an enumerator for each chunked elements. A chunk begins with each
+  # element that `pattern === elt` or the block returns true for.
+  #
+  #   p (1..7).slice_before {|i| i % 3 == 0 }.to_a
+  #   #=> [[1, 2], [3, 4, 5], [6, 7]]
+  #
+  def slice_before(*args, &block)
+    test = __slice_test(args, block)
+    enum = self
+    Enumerator.new do |y|
+      arr = nil
+      enum.each do |*element|
+        element = element.__svalue
+        if test.call(element) && arr
+          y.yield arr
+          arr = nil
+        end
+        arr ||= []
+        arr << element
+      end
+      y.yield arr if arr
+    end
+  end
+
+  ##
+  #  call-seq:
+  #     enum.slice_after(pattern)       -> an_enumerator
+  #     enum.slice_after {|elt| bool }  -> an_enumerator
+  #
+  # Creates an enumerator for each chunked elements. A chunk ends with each
+  # element that `pattern === elt` or the block returns true for.
+  #
+  #   p (1..7).slice_after {|i| i % 3 == 0 }.to_a
+  #   #=> [[1, 2, 3], [4, 5, 6], [7]]
+  #
+  def slice_after(*args, &block)
+    test = __slice_test(args, block)
+    enum = self
+    Enumerator.new do |y|
+      arr = nil
+      enum.each do |*element|
+        element = element.__svalue
+        arr ||= []
+        arr << element
+        if test.call(element)
+          y.yield arr
+          arr = nil
+        end
+      end
+      y.yield arr if arr
+    end
+  end
+
+  # internal method: what #slice_before and #slice_after test an element with
+  def __slice_test(args, block)
+    if block
+      raise ArgumentError, "both pattern and block are given" unless args.empty?
+      return block
+    end
+    if args.size != 1
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1)"
+    end
+    pattern = args[0]
+    ->(element) { pattern === element }
+  end
+
+  __share_svar
 end

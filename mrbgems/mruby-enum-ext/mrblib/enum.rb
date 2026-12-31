@@ -36,11 +36,11 @@ module Enumerable
   #    a.drop_while {|i| i < 3 }   #=> [3, 4, 5, 0]
 
   def drop_while(&block)
-    return to_enum(:drop_while) unless block
+    return to_enum(:drop_while) { nil } unless block
 
     ary, state = [], false
     self.each do |*val|
-      state = true if !state and !block.call(*val)
+      state = true if !state and !block.call(*val.__svalue_args(block))
       ary << val.__svalue if state
     end
     ary
@@ -82,7 +82,7 @@ module Enumerable
   #     a.take_while {|i| i < 3 }   #=> [1, 2]
   #
   def take_while(&block)
-    return to_enum(:take_while) unless block
+    return to_enum(:take_while) { nil } unless block
 
     ary = []
     self.each do |*val|
@@ -96,7 +96,7 @@ module Enumerable
   # Iterates the given block for each array of consecutive <n>
   # elements.
   #
-  # @return [nil]
+  # @return [self]
   #
   # @example
   #     (1..10).each_cons(3) {|a| p a}
@@ -114,7 +114,12 @@ module Enumerable
     n = Integer.__ensure(n)
     raise ArgumentError, "invalid size" if n <= 0
 
-    return to_enum(:each_cons,n) unless block
+    unless block
+      return to_enum(:each_cons, n) {
+        len = size if respond_to?(:size)
+        Integer === len ? (len < n ? 0 : len - n + 1) : len
+      }
+    end
     ary = []
     n = n.to_i
     self.each do |*val|
@@ -122,13 +127,13 @@ module Enumerable
       ary << val.__svalue
       block.call(ary.dup) if ary.size == n
     end
-    nil
+    self
   end
 
   ##
   # Iterates the given block for each slice of <n> elements.
   #
-  # @return [nil]
+  # @return [self]
   #
   # @example
   #     (1..10).each_slice(3) {|a| p a}
@@ -142,7 +147,12 @@ module Enumerable
     n = Integer.__ensure(n)
     raise ArgumentError, "invalid slice size" if n <= 0
 
-    return to_enum(:each_slice,n) unless block
+    unless block
+      return to_enum(:each_slice, n) {
+        len = size if respond_to?(:size)
+        Integer === len ? (len - 1).div(n) + 1 : len
+      }
+    end
     ary = []
     n = n.to_i
     self.each do |*val|
@@ -153,7 +163,7 @@ module Enumerable
       end
     end
     block.call(ary) unless ary.empty?
-    nil
+    self
   end
 
   ##
@@ -172,7 +182,7 @@ module Enumerable
 
     h = {}
     self.each do |*val|
-      key = block.call(*val)
+      key = block.call(*val.__svalue_args(block))
       sv = val.__svalue
       h.key?(key) ? (h[key] << sv) : (h[key] = [sv])
     end
@@ -291,19 +301,86 @@ module Enumerable
   end
   alias collect_concat flat_map
 
+  alias __enum_max max
+  private :__enum_max
+
+  ##
+  # call-seq:
+  #    enum.max                      -> obj
+  #    enum.max {|a, b| block }      -> obj
+  #    enum.max(n)                   -> array
+  #    enum.max(n) {|a, b| block }   -> array
+  #
+  # Returns the greatest element, or an array of the `n` greatest elements, the
+  # greatest first. The elements are compared by the block where one is given.
+  #
+  #    {b: 1, a: 2, c: 3}.max(2)   #=> [[:c, 3], [:b, 1]]
+  #
+  def max(n = nil, &block)
+    return __enum_max(&block) if n.nil?
+    n = Integer.__ensure(n)
+    raise ArgumentError, "negative size (#{n})" if n < 0
+    return [] if n == 0
+    self.to_a.sort(&block).reverse.first(n)
+  end
+
+  alias __enum_min min
+  private :__enum_min
+
+  ##
+  # call-seq:
+  #    enum.min                      -> obj
+  #    enum.min {|a, b| block }      -> obj
+  #    enum.min(n)                   -> array
+  #    enum.min(n) {|a, b| block }   -> array
+  #
+  # Returns the least element, or an array of the `n` least elements, the
+  # least first. The elements are compared by the block where one is given.
+  #
+  #    {b: 1, a: 2, c: 3}.min(2)   #=> [[:a, 2], [:b, 1]]
+  #
+  def min(n = nil, &block)
+    return __enum_min(&block) if n.nil?
+    n = Integer.__ensure(n)
+    raise ArgumentError, "negative size (#{n})" if n < 0
+    return [] if n == 0
+    self.to_a.sort(&block).first(n)
+  end
+
+  # The elements in the order of what the block gives for them, each as
+  # [key, element]. #sort_by would not do, as it gives a lambda the values
+  # yielded together as one array.
+  private def __sort_pairs(block)
+    pairs = []
+    self.each do |*val|
+      pairs << [block.call(*val.__svalue_args(block)), val.__svalue]
+    end
+    pairs.sort_by { |pair| pair[0] }
+  end
+
   ##
   # call-seq:
   #    enum.max_by {|obj| block }      -> obj
+  #    enum.max_by(n) {|obj| block }   -> array
   #    enum.max_by                     -> an_enumerator
   #
   # Returns the object in *enum* that gives the maximum
-  # value from the given block.
+  # value from the given block, or an array of the `n` objects
+  # that do, the maximum first.
   #
   # If no block is given, an enumerator is returned instead.
   #
   #    %w[albatross dog horse].max_by {|x| x.length }   #=> "albatross"
+  #    %w[albatross dog horse].max_by(2) {|x| x.length }   #=> ["albatross", "horse"]
 
-  def max_by(&block)
+  def max_by(n = nil, &block)
+    unless n.nil?
+      return to_enum(:max_by, n) unless block
+      n = Integer.__ensure(n)
+      raise ArgumentError, "negative size (#{n})" if n < 0
+      return [] if n == 0
+      return __sort_pairs(block).reverse.first(n).map { |pair| pair[1] }
+    end
     return to_enum(:max_by) unless block
 
     first = true
@@ -313,10 +390,10 @@ module Enumerable
     self.each do |*val|
       if first
         max = val.__svalue
-        max_cmp = block.call(*val)
+        max_cmp = block.call(*val.__svalue_args(block))
         first = false
       else
-        value = block.call(*val)
+        value = block.call(*val.__svalue_args(block))
         # A comparison with no answer is not an ordering, the same as in
         # Enumerable#max: without this the operator below would place a pair
         # that stands in none.
@@ -334,16 +411,26 @@ module Enumerable
   ##
   # call-seq:
   #    enum.min_by {|obj| block }      -> obj
+  #    enum.min_by(n) {|obj| block }   -> array
   #    enum.min_by                     -> an_enumerator
   #
   # Returns the object in *enum* that gives the minimum
-  # value from the given block.
+  # value from the given block, or an array of the `n` objects
+  # that do, the minimum first.
   #
   # If no block is given, an enumerator is returned instead.
   #
   #    %w[albatross dog horse].min_by {|x| x.length }   #=> "dog"
+  #    %w[albatross dog horse].min_by(2) {|x| x.length }   #=> ["dog", "horse"]
 
-  def min_by(&block)
+  def min_by(n = nil, &block)
+    unless n.nil?
+      return to_enum(:min_by, n) unless block
+      n = Integer.__ensure(n)
+      raise ArgumentError, "negative size (#{n})" if n < 0
+      return [] if n == 0
+      return __sort_pairs(block).first(n).map { |pair| pair[1] }
+    end
     return to_enum(:min_by) unless block
 
     first = true
@@ -353,10 +440,10 @@ module Enumerable
     self.each do |*val|
       if first
         min = val.__svalue
-        min_cmp = block.call(*val)
+        min_cmp = block.call(*val.__svalue_args(block))
         first = false
       else
-        value = block.call(*val)
+        value = block.call(*val.__svalue_args(block))
         # A comparison with no answer is not an ordering, the same as in
         # Enumerable#min.
         cmp = (value <=> min_cmp)
@@ -456,14 +543,14 @@ module Enumerable
     self.each do |*val|
       if first
         max = min = val.__svalue
-        max_cmp = min_cmp = block.call(*val)
+        max_cmp = min_cmp = block.call(*val.__svalue_args(block))
         first = false
       else
         # The block is asked once an element and its value held, as it is in
         # Enumerable#max_by and #min_by: the two bounds are both placed against
         # the one value, where asking again would let a block that answers
         # differently each time place the element in two orders.
-        value = block.call(*val)
+        value = block.call(*val.__svalue_args(block))
         # A comparison with no answer is not an ordering, the same as in
         # Enumerable#minmax, which this walks by the block's values.
         cmp = (value <=> max_cmp)
@@ -703,7 +790,19 @@ module Enumerable
   #
 
   def cycle(nv = nil, &block)
-    return to_enum(:cycle, nv) unless block
+    unless block
+      return to_enum(:cycle, nv) {
+        len = size if respond_to?(:size)
+        if len.nil? || len == 0
+          len
+        elsif nv
+          n = Integer.__ensure(nv)
+          n <= 0 ? 0 : len * n
+        elsif Object.const_defined?(:Float)
+          Float::INFINITY
+        end
+      }
+    end
 
     n = nil
 
@@ -716,6 +815,7 @@ module Enumerable
 
     ary = []
     each do |*i|
+      i = i.__svalue_args(block)
       ary.push(i)
       yield(*i)
     end
@@ -749,10 +849,11 @@ module Enumerable
   #
 
   def find_index(val=NONE, &block)
-    return to_enum(:find_index, val) if !block && NONE.equal?(val)
+    return to_enum(:find_index, val) { nil } if !block && NONE.equal?(val)
 
     idx = 0
-    if block
+    # a block given along with an argument is not used
+    if NONE.equal?(val)
       self.each do |*e|
         return idx if block.call(*e)
         idx += 1
@@ -796,6 +897,8 @@ module Enumerable
   #     c                               #=> [11, 13, 15]
   #
 
+  # The one of mruby-enumerator takes an infinite sequence too, so it is left
+  # in place when that gem comes first.
   def zip(*arg, &block)
     result = block ? nil : []
     arg = arg.map do |a|
@@ -822,7 +925,7 @@ module Enumerable
       end
     end
     result
-  end
+  end unless method_defined?(:zip)
 
   ##
   #  call-seq:
@@ -859,8 +962,8 @@ module Enumerable
     hash = {}
     if block
       self.each do|*v|
-        v = v.__svalue
-        hash[block.call(v)] ||= v
+        key = block.call(*v)
+        hash[key] = v.__svalue unless hash.key?(key)
       end
     else
       self.each do|*v|
@@ -882,15 +985,30 @@ module Enumerable
     ary
   end
 
+  ##
+  #  call-seq:
+  #     enum.compact -> array
+  #
+  #  Returns an array of the elements other than `nil`.
+  #
+  #     {a: 1, b: nil}.each_value.compact   #=> [1]
+  #
+  def compact
+    ary = []
+    self.each do |*val|
+      val = val.__svalue
+      ary << val unless nil.equal?(val)
+    end
+    ary
+  end
+
   alias filter select
 
   def grep_v(pattern, &block)
+    return Enumerable.__grep(self, pattern, false) unless block
     ary = []
     self.each {|*val|
-      sv = val.__svalue
-      unless pattern === sv
-        ary.push((block)? block.call(*val): sv)
-      end
+      ary.push(block.call(*val.__svalue_args(block))) unless pattern === val.__svalue
     }
     ary
   end
@@ -923,18 +1041,35 @@ module Enumerable
   # processed by the block, e.g [e1, e2, e3].sum{_1.m} gives
   # e1.m + e2.m + e3.m.
   #
+  # The rounding errors of Floats are added up on the side and taken into
+  # the result, so [0.1, 0.2, 0.3].sum is 0.6.
+  #
   def sum(init=0,&block)
-    result=init
+    # the sum so far, and what the additions of Floats have lost of it
+    state = [init, nil]
+    add = ->(x) {
+      state[0] = state.__sum_value + x
+      state[1] = nil
+    }
     if block
       self.each do |*e|
-        result += block.call(*e)
+        x = block.call(*e.__svalue_args(block))
+        state.__sum_add(x) || add.(x)
+      end
+    elsif Array === self
+      i = 0
+      while i < self.length
+        x = self[i]
+        state.__sum_add(x) || add.(x)
+        i += 1
       end
     else
       self.each do |*e|
-        result += e.__svalue
+        x = e.__svalue
+        state.__sum_add(x) || add.(x)
       end
     end
-    result
+    state.__sum_value
   end
 
   ##
@@ -971,24 +1106,32 @@ module Enumerable
     end
     return self
   end
+
+  # `$~` is the caller's in these, as in core
+  __share_svar
 end
 
 class Array
   def sort_by(&block)
     return to_enum(:sort_by) unless block
 
+    # The index keeps the sort stable, and keeps the elements themselves from
+    # being compared. The element is held as well, since the block may have
+    # changed what the receiver holds at that index.
     ary = []
     self.each_with_index {|e, i|
-      ary.push([block.call(e), i])
+      ary.push([block.call(e), i, e])
     }
     if ary.size > 1
       ary.sort!
     end
-    ary.collect! {|e,i| self[i]}
+    ary.collect! {|t| t[2]}
   end
 
   def sort_by!(&block)
     return to_enum(:sort_by!) unless block
+    # Asked before the block runs, as CRuby does.
+    __check_frozen
     self.replace(self.sort_by(&block))
   end
 end

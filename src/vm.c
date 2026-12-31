@@ -21,6 +21,14 @@
 #include <mruby/dump.h>
 #include <mruby/internal.h>
 
+#ifdef MRB_WORDBOX_FLOAT_FAST
+/* the arithmetic below boxes and unboxes an inline float in place */
+#undef mrb_float
+#define mrb_float(o) mrb_wordbox_float(o)
+#undef SET_FLOAT_VALUE
+#define SET_FLOAT_VALUE(mrb,r,v) ((r) = mrb_wordbox_float_value(mrb, v))
+#endif
+
 #ifdef MRB_NO_STDIO
 #if defined(__cplusplus)
 extern "C" {
@@ -334,6 +342,27 @@ mrb_vm_ci_target_class(const mrb_callinfo *ci)
   return CI_TARGET_CLASS(ci);
 }
 
+/* The class and the name a `super` written in the frame goes up from.  They
+   are those of the method around it, and the frame of a block has them too,
+   unless the block was given others to run under: `instance_eval` gives a
+   singleton class, and `instance_exec` its own name as well.  So they are
+   read off the envs the blocks close over, up to the method. */
+struct RClass*
+mrb_vm_super_scope(const mrb_callinfo *ci, mrb_sym *mid)
+{
+  const struct RProc *p = ci->proc;
+  struct RClass *c = CI_TARGET_CLASS(ci);
+
+  *mid = ci->mid;
+  while (p && !MRB_PROC_SCOPE_P(p) && MRB_PROC_ENV_P(p)) {
+    const struct REnv *e = MRB_PROC_ENV(p);
+    c = e->c;
+    *mid = e->mid;
+    p = p->upper;
+  }
+  return c;
+}
+
 void
 mrb_vm_ci_target_class_set(mrb_callinfo *ci, struct RClass *tc)
 {
@@ -434,11 +463,12 @@ mrb_vm_ci_env_clear(mrb_state *mrb, mrb_callinfo *ci)
  * written in, the way its locals do (MRB_PROC_LVAR_BOUNDARY_P() in
  * mruby/proc.h, the same condition read for the other walk). CRuby resolves
  * the same way: the block's ep is unchanged by the install, so its svar is
- * still its lep's. */
+ * still its lep's. A body that a bare `private` gave its own frame's env
+ * is still a scope of its own, which that condition also answers. */
 static mrb_bool
 svar_own_scope_p(const struct RProc *p)
 {
-  return MRB_PROC_SCOPE_P(p) && !MRB_PROC_ENV_P(p);
+  return MRB_PROC_LVAR_BOUNDARY_P(p);
 }
 
 /* The local scope of a block or lambda: following p->upper toward the
@@ -542,7 +572,9 @@ svar_slot_ensure(mrb_state *mrb, struct REnv *e)
 
 /* The owner of the frame-scoped special variables, resolved the way CRuby
  * resolves its svar: walking down from the top, a C frame has no slot of
- * its own, a scope frame owns its own slot (see `svar_own_scope_p()`), a
+ * its own, nor has that of a method standing in for a C function
+ * (MRB_PROC_SHARE_SVAR), a scope frame owns its own slot (see
+ * `svar_own_scope_p()`), a
  * frame with no scope of its own is as transparent as a C frame (see
  * `svar_scopeless_frame_p()`), and a block or lambda frame resolves to the
  * scope it was defined in, wherever that scope now is: a live frame on
@@ -552,7 +584,8 @@ svar_slot_ensure(mrb_state *mrb, struct REnv *e)
  * One exception, CRuby's root-lep redirect: a resolution landing on the
  * very scope the running context's own root block was defined in is handed
  * the context's root slot instead (`cibase`), which is how a fiber keeps
- * its special variables to itself. Resolution ends in a live frame (*cip,
+ * its special variables to itself, and a thread too, whose block is not at
+ * `cibase` (see `svar_root`). Resolution ends in a live frame (*cip,
  * its context in *ocp), in the env of a scope that escaped the stack
  * (*envp, holding the container mrb_env_detach() moved off it, or the
  * owner's a scopeless frame adopted), or in neither, when the scope left
@@ -591,6 +624,10 @@ svar_owner_from(struct mrb_context *c, mrb_callinfo *top, mrb_callinfo **cip, st
 
     if (p && !MRB_PROC_CFUNC_P(p)) {
       if (svar_own_scope_p(p)) {
+        if (MRB_PROC_SHARE_SVAR_P(p)) {
+          ci--;
+          continue;
+        }
         *cip = ci;
         *ocp = wc;
         return;
@@ -605,8 +642,9 @@ svar_owner_from(struct mrb_context *c, mrb_callinfo *top, mrb_callinfo **cip, st
       }
       for (;;) {
         const struct RProc *rp = c->cibase->proc;
-        if (rp && !MRB_PROC_CFUNC_P(rp) && !MRB_PROC_SCOPE_P(rp) &&
-            svar_scope_env(rp) == e) {
+        if (e == c->svar_root ||
+            (rp && !MRB_PROC_CFUNC_P(rp) && !MRB_PROC_SCOPE_P(rp) &&
+             svar_scope_env(rp) == e)) {
           *cip = c->cibase;
           *ocp = c;
           return;
@@ -639,11 +677,13 @@ svar_owner_from(struct mrb_context *c, mrb_callinfo *top, mrb_callinfo **cip, st
         if (s == oc->cibase) return;
         s--;
       }
-      if (s > oc->cibase && svar_scopeless_frame_p(s)) {
+      if (s > oc->cibase && (svar_scopeless_frame_p(s) ||
+                               (s->proc && MRB_PROC_SHARE_SVAR_P(s->proc)))) {
         /* The scope the block was defined in is itself scopeless: the block
            was written inside a nested load, so its special variables belong
            to the scope that load runs against, further down, on whichever
-           context that load's frame still stands. */
+           context that load's frame still stands. Or it is a method that
+           shares those of its caller. */
         wc = oc;
         ci = s - 1;
         continue;
@@ -792,6 +832,12 @@ mrb_svar_frame_container(struct mrb_context *c, mrb_callinfo *ci)
      env would close the walk into a loop rather than a hop. */
   if (fwd == NULL || fwd == CI_ENV(ci)) return NULL;
   return (struct RBasic*)fwd;
+}
+
+void
+mrb_vm_svar_root_set(mrb_state *mrb, const struct RProc *block)
+{
+  mrb->c->svar_root = MRB_PROC_CFUNC_P(block) ? NULL : svar_scope_env(block);
 }
 
 /*
@@ -957,15 +1003,17 @@ cipush(mrb_state *mrb, mrb_int push_stacks, uint8_t cci, struct RClass *target_c
     if (size + c->base_level >= MRB_CALL_LEVEL_MAX) {
       mrb_exc_raise(mrb, mrb_obj_value(mrb->stack_err));
     }
-    c->cibase = (mrb_callinfo*)mrb_realloc_with_gc_disabled(mrb, c->cibase, sizeof(mrb_callinfo)*size*2);
-    c->ci = ci = c->cibase + size;
-    c->ciend = c->cibase + size * 2;
     if (c->svars) {
-      /* The frames moved and there are twice as many; the entries follow,
-         with the half that is new zeroed. */
+      /* There will be twice as many frames; the entries follow, with the
+         half that is new zeroed. They come first, since the frame pushed
+         below is not filled in yet: were memory to run out after it, the
+         exception would unwind through it. */
       c->svars = (struct RBasic**)mrb_realloc_with_gc_disabled(mrb, c->svars, sizeof(struct RBasic*)*size*2);
       memset(c->svars + size, 0, sizeof(struct RBasic*)*size);
     }
+    c->cibase = (mrb_callinfo*)mrb_realloc_with_gc_disabled(mrb, c->cibase, sizeof(mrb_callinfo)*size*2);
+    c->ci = ci = c->cibase + size;
+    c->ciend = c->cibase + size * 2;
   }
   ci->mid = mid;
   CI_PROC_SET(ci, proc);
@@ -1013,25 +1061,23 @@ fiber_terminate(mrb_state *mrb, struct mrb_context *c, mrb_callinfo *ci)
       mrb_assert(stack == env->stack);
       mrb_write_barrier(mrb, (struct RBasic*)env);
 
-      // don't call MRB_ENV_CLOSE() before mrb_realloc().
-      // the reason is that env->stack may be freed by mrb_realloc() if MRB_DEBUG + MRB_GC_STRESS are enabled.
-      // realloc() on a freed heap will cause double-free.
-
       // shrinking is a saving, not a need: the fiber has no frame left to
       // raise in, so a refused shrink keeps the larger block it already has.
+      // The GC must not run in it: a terminated fiber marks nothing, and there
+      // may be no other reference to the env, to the fiber itself or to the
+      // one it goes back to.
+      mrb_bool gc_disabled = mrb->gc.disabled;
+      mrb->gc.disabled = TRUE;
       mrb_value *p = (mrb_value*)mrb_realloc_simple(mrb, stack, sizeof(mrb_value)*len);
+      mrb->gc.disabled = gc_disabled;
       if (p) stack = p;
-      if (mrb_object_dead_p(mrb, (struct RBasic*)env)) {
-        mrb_free(mrb, stack);
-      }
-      else {
-        /* No slot: the fiber's root container (CRuby's ec->root_svar) dies
-           here rather than being carried, and a later write from a
-           surviving closure grows one fresh (svar_slot_ensure()). */
-        env->stack = stack;
-        MRB_ENV_CLOSE(env);
-        MRB_ENV_CLEAR_SVAR(env);
-      }
+
+      /* No slot: the fiber's root container (CRuby's ec->root_svar) dies
+         here rather than being carried, and a later write from a
+         surviving closure grows one fresh (svar_slot_ensure()). */
+      env->stack = stack;
+      MRB_ENV_CLOSE(env);
+      MRB_ENV_CLEAR_SVAR(env);
     }
   }
 
@@ -1316,6 +1362,15 @@ cipop(mrb_state *mrb)
   return c->ci;
 }
 
+/* pops the frames above `level` */
+static mrb_noinline void
+cipop_to(mrb_state *mrb, ptrdiff_t level)
+{
+  while (mrb->c->ci - mrb->c->cibase > level) {
+    cipop(mrb);
+  }
+}
+
 /**
  * @brief Protects a C function call from mruby exceptions.
  *
@@ -1371,9 +1426,7 @@ mrb_protect_error(mrb_state *mrb, mrb_protect_error_func *body, void *userdata, 
     mrb->exc = NULL;
     if (error) { *error = TRUE; }
     if (mrb->c == c) {
-      while (c->ci - c->cibase > ci_index) {
-        cipop(mrb);
-      }
+      cipop_to(mrb, ci_index);
     }
     else {
       // It was probably switched by mrb_fiber_resume().
@@ -1586,15 +1639,16 @@ mrb_args_pack_positional(mrb_state *mrb)
 }
 
 static void
-funcall_args_capture(mrb_state *mrb, int stoff, mrb_value self, mrb_int argc, const mrb_value *argv, mrb_value block, mrb_callinfo *ci)
+funcall_args_capture(mrb_state *mrb, int stoff, mrb_value self, mrb_int argc, const mrb_value *argv, mrb_value kdict, mrb_value block, mrb_callinfo *ci)
 {
   if (argc < 0 || argc > INT32_MAX) {
     mrb_raisef(mrb, E_ARGUMENT_ERROR, "negative or too big argc for funcall (%i)", argc);
   }
 
-  ci->kw = FALSE;               /* funcall does not support keyword arguments */
+  int kw = !mrb_nil_p(kdict);   /* keyword arguments go before the block */
+  ci->kw = kw;
   if (argc < CALL_MAXARGS) {
-    mrb_int extends = stoff + argc + 2 /* self + block */;
+    mrb_int extends = stoff + argc + kw + 2 /* self + block */;
     stack_extend_adjust(mrb, extends, &argv);
     /* The receiver goes on the stack first, where the GC sees it: the caller
        may hold it nowhere else, and what comes next allocates (the splat
@@ -1603,17 +1657,19 @@ funcall_args_capture(mrb_state *mrb, int stoff, mrb_value self, mrb_int argc, co
 
     mrb_value *args = mrb->c->ci->stack + stoff + 1 /* self */;
     stack_copy(args, argv, argc);
-    args[argc] = block;
+    if (kw) args[argc] = kdict;
+    args[argc+kw] = block;
     ci->n = (uint8_t)argc;
   }
   else {
-    int extends = stoff + 3 /* self + splat + block */;
+    int extends = stoff + kw + 3 /* self + splat + block */;
     stack_extend_adjust(mrb, extends, &argv);
     mrb->c->ci->stack[stoff] = self;
 
     mrb_value *args = mrb->c->ci->stack + stoff + 1 /* self */;
     args[0] = mrb_ary_new_from_values(mrb, argc, argv);
-    args[1] = block;
+    if (kw) args[1] = kdict;
+    args[1+kw] = block;
     ci->n = CALL_MAXARGS;
   }
 }
@@ -1628,26 +1684,11 @@ ensure_block(mrb_state *mrb, mrb_value blk)
   return blk;
 }
 
-/**
- * @brief Calls a method on an object with a block.
- *
- * This function invokes a method identified by its symbol ID (`mid`) on
- * the `self` object, passing the given arguments (`argv`) and a block (`blk`).
- *
- * @param mrb The mruby state.
- * @param self The receiver object of the method call.
- * @param mid The symbol ID of the method to call.
- * @param argc The number of arguments in `argv`.
- * @param argv A pointer to an array of `mrb_value` arguments.
- * @param blk The block to pass to the method. If no block is to be passed,
- *            use `mrb_nil_value()`. If `blk` is not nil and not a proc,
- *            it will be converted to a proc using `to_proc`.
- * @return The result of the method call.
- * @raise E_ARGUMENT_ERROR if `argc` is negative or too large.
- * @raise E_STACK_ERROR if the call level exceeds `MRB_CALL_LEVEL_MAX`.
- */
-MRB_API mrb_value
-mrb_funcall_with_block(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc, const mrb_value *argv, mrb_value blk)
+static void check_argument_count(mrb_state *mrb, const mrb_callinfo *ci, mrb_aspec aspec);
+static void cfunc_proc_check_args(mrb_state *mrb, const mrb_callinfo *ci, const struct RProc *p);
+
+static mrb_value
+funcall_kw_with_block(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc, const mrb_value *argv, mrb_value kdict, mrb_value blk)
 {
   mrb_value val;
   int ai = mrb_gc_arena_save(mrb);
@@ -1659,7 +1700,7 @@ mrb_funcall_with_block(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc
     MRB_TRY(&c_jmp) {
       mrb->jmp = &c_jmp;
       /* recursive call */
-      val = mrb_funcall_with_block(mrb, self, mid, argc, argv, blk);
+      val = funcall_kw_with_block(mrb, self, mid, argc, argv, kdict, blk);
       mrb->jmp = NULL;
     }
     MRB_CATCH(&c_jmp) { /* error */
@@ -1686,7 +1727,7 @@ mrb_funcall_with_block(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc
     c_stack_check(mrb);
     blk = ensure_block(mrb, blk);
     ci = cipush(mrb, n, CINFO_DIRECT, NULL, NULL, BLK_PTR(blk), 0, 0);
-    funcall_args_capture(mrb, 0, self, argc, argv, blk, ci);
+    funcall_args_capture(mrb, 0, self, argc, argv, kdict, blk, ci);
     ci->u.target_class = mrb_class(mrb, self);
     m = mrb_vm_find_method(mrb, ci->u.target_class, &ci->u.target_class, mid);
     if (MRB_METHOD_UNDEF_P(m)) {
@@ -1700,6 +1741,15 @@ mrb_funcall_with_block(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc
     if (MRB_METHOD_CFUNC_P(m)) {
       mrb->exc = NULL;
       ci->stack[0] = self;
+      if (ci->kw) {
+        /* one that takes no keywords would not notice them */
+        if (MRB_METHOD_FUNC_P(m)) {
+          check_argument_count(mrb, ci, MRB_MT_ASPEC(m.flags));
+        }
+        else {
+          cfunc_proc_check_args(mrb, ci, MRB_METHOD_PROC(m));
+        }
+      }
       val = MRB_METHOD_CFUNC(m)(mrb, self);
       cipop(mrb);
       if (mrb->exc != NULL) {
@@ -1716,6 +1766,39 @@ mrb_funcall_with_block(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc
   mrb_gc_arena_restore(mrb, ai);
   mrb_gc_protect(mrb, val);
   return val;
+}
+
+/**
+ * @brief Calls a method on an object with a block.
+ *
+ * This function invokes a method identified by its symbol ID (`mid`) on
+ * the `self` object, passing the given arguments (`argv`) and a block (`blk`).
+ *
+ * @param mrb The mruby state.
+ * @param self The receiver object of the method call.
+ * @param mid The symbol ID of the method to call.
+ * @param argc The number of arguments in `argv`.
+ * @param argv A pointer to an array of `mrb_value` arguments.
+ * @param blk The block to pass to the method. If no block is to be passed,
+ *            use `mrb_nil_value()`. If `blk` is not nil and not a proc,
+ *            it will be converted to a proc using `to_proc`.
+ * @return The result of the method call.
+ * @raise E_ARGUMENT_ERROR if `argc` is negative or too large.
+ * @raise E_STACK_ERROR if the call level exceeds `MRB_CALL_LEVEL_MAX`.
+ */
+MRB_API mrb_value
+mrb_funcall_with_block(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc, const mrb_value *argv, mrb_value blk)
+{
+  return funcall_kw_with_block(mrb, self, mid, argc, argv, mrb_nil_value(), blk);
+}
+
+/* Calls a method with the keyword arguments in the hash `kdict`. The method
+   may take keywords out of the hash, so it must not be used elsewhere. */
+mrb_value
+mrb_funcall_kw(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc, const mrb_value *argv, mrb_value kdict)
+{
+  mrb_assert(mrb_hash_p(kdict));
+  return funcall_kw_with_block(mrb, self, mid, argc, argv, kdict, mrb_nil_value());
 }
 
 /**
@@ -1874,9 +1957,24 @@ vis_error(mrb_state *mrb, mrb_sym mid, mrb_value args, mrb_value recv, mrb_bool 
   mrb_no_method_error_recv(mrb, mid, recv, args, "%s method '%n' called for %T", (priv ? "private" : "protected"), mid, recv);
 }
 
-/* is the method `send`, `__send__` or `public_send`? */
+/* Has `recv` a `method_missing` of its own?  It is given the calls that the
+   visibility of a method rejects, as well as those that find no method. */
 static mrb_bool
-send_method_p(mrb_method_t m)
+own_missing_p(mrb_state *mrb, mrb_value recv)
+{
+  mrb_sym missing = MRB_SYM(method_missing);
+  struct RClass *c = mrb_class(mrb, recv);
+
+  /* one that is undefined is not basic either */
+  return !mrb_func_basic_p(mrb, recv, missing, mrb_obj_missing) &&
+         !MRB_METHOD_UNDEF_P(mrb_vm_find_method(mrb, c, &c, missing));
+}
+
+/* Does the method, called as `method_missing`, look the name up again without
+   end?  `public_send` does, and so do `send` and `__send__` unless the name is
+   `found`, which they call whatever its visibility. */
+static mrb_bool
+endless_missing_p(mrb_method_t m, mrb_bool found)
 {
   mrb_func_t f;
 
@@ -1891,7 +1989,7 @@ send_method_p(mrb_method_t m)
     if (!MRB_PROC_CFUNC_P(p)) return FALSE;
     f = MRB_PROC_CFUNC(p);
   }
-  return f == mrb_f_send || f == mrb_f_public_send;
+  return (f == mrb_f_send && !found) || f == mrb_f_public_send;
 }
 
 static mrb_value
@@ -1932,11 +2030,13 @@ send_method(mrb_state *mrb, mrb_value self, mrb_bool pub)
 #else
   m = mrb_vm_find_method(mrb, c, &c, name);
 #endif
-  if (MRB_METHOD_UNDEF_P(m)) {
+  if (MRB_METHOD_UNDEF_P(m) ||
+      (pub && MRB_METHOD_VISIBILITY(m) != MRB_METHOD_PUBLIC_FL && own_missing_p(mrb, self))) {
     /* call `method_missing` in this frame: the arguments are laid out as
        it takes them, the name first, and keep their keyword hash, which a
        funcall would pass as a positional hash.  It is looked up in the
        caller's scope, as the name was. */
+    mrb_bool found = !MRB_METHOD_UNDEF_P(m);
     c = mrb_class(mrb, self);
 #ifdef MRB_USE_REFINEMENTS
     m = mrb_vm_find_method_in_scope(mrb, scope, c, &c, MRB_SYM(method_missing));
@@ -1944,7 +2044,7 @@ send_method(mrb_state *mrb, mrb_value self, mrb_bool pub)
     m = mrb_vm_find_method(mrb, c, &c, MRB_SYM(method_missing));
 #endif
     if (MRB_METHOD_UNDEF_P(m)) goto funcall;    /* just in case */
-    if (send_method_p(m)) {
+    if (endless_missing_p(m, found)) {
       /* `method_missing` is `send` itself: it would look the name up
          again in this frame, without end */
       mrb_exc_raise(mrb, mrb_obj_value(mrb->stack_err));
@@ -1965,11 +2065,17 @@ send_method(mrb_state *mrb, mrb_value self, mrb_bool pub)
     mrb_bool priv = TRUE;
     if (m.flags & MRB_METHOD_PRIVATE_FL) {
     vis_err:;
-      if (n == 15) {
-        n = (int)(RARRAY_LEN(regs[0]) - 1);
-        regs = RARRAY_PTR(regs[0]);
+      /* the arguments but for the name, and the keywords after them */
+      mrb_value args = (n == 15)
+        ? mrb_ary_new_from_values(mrb, RARRAY_LEN(regs[0]) - 1, RARRAY_PTR(regs[0]) + 1)
+        : mrb_ary_new_from_values(mrb, n - 1, regs + 1);
+      if (ci->kw) {
+        mrb_value kdict = regs[(n == 15) ? 1 : n];
+        if (mrb_hash_p(kdict) && !mrb_hash_empty_p(mrb, kdict)) {
+          mrb_ary_push(mrb, args, kdict);
+        }
       }
-      vis_error(mrb, name, mrb_ary_new_from_values(mrb, n, regs+1), self, priv);
+      vis_error(mrb, name, args, self, priv);
     }
     else if (m.flags & MRB_METHOD_PROTECTED_FL) {
       /* `public_send` rejects protected methods unconditionally */
@@ -2169,7 +2275,7 @@ yield_with_attr(mrb_state *mrb, mrb_value b, mrb_int argc, const mrb_value *argv
   }
   c_stack_check(mrb);
   ci = cipush(mrb, n, CINFO_DIRECT, NULL, NULL, NULL, mid, 0);
-  funcall_args_capture(mrb, 0, self, argc, argv, mrb_nil_value(), ci);
+  funcall_args_capture(mrb, 0, self, argc, argv, mrb_nil_value(), mrb_nil_value(), ci);
   ci->u.target_class = c;
   ci->proc = p;
   if (given_class) {
@@ -2485,8 +2591,10 @@ catch_handler_find(const mrb_irep *irep, const mrb_code *pc, uint32_t filter)
 #define MRB_FLATTEN
 #endif
 
+/* The count a method takes is `min` where max == min, `min`..`max` where it
+   has optional parameters, and `min`+ where max < 0 (a rest parameter). */
 static void
-argnum_error(mrb_state *mrb, mrb_int num)
+argnum_error(mrb_state *mrb, mrb_int min, mrb_int max)
 {
   mrb_int argc = mrb->c->ci->n;
 
@@ -2499,7 +2607,16 @@ argnum_error(mrb_state *mrb, mrb_int num)
   if (argc == 0 && mrb->c->ci->kw && !mrb_hash_empty_p(mrb, mrb->c->ci->stack[1])) {
     argc++;
   }
-  mrb_value str = mrb_format(mrb, "wrong number of arguments (given %i, expected %i)", argc, num);
+  mrb_value str = mrb_format(mrb, "wrong number of arguments (given %i, expected %i", argc, min);
+  if (max < 0) {
+    mrb_str_cat_lit(mrb, str, "+)");
+  }
+  else if (max > min) {
+    mrb_str_cat_str(mrb, str, mrb_format(mrb, "..%i)", max));
+  }
+  else {
+    mrb_str_cat_lit(mrb, str, ")");
+  }
   mrb_value exc = mrb_exc_new_str(mrb, E_ARGUMENT_ERROR, str);
   mrb_exc_set(mrb, exc);
 }
@@ -2678,7 +2795,7 @@ reduction_expire(mrb_state *mrb)
    footing, and the scheduler resumes the task in the fiber it stopped in.
    The walk answers TRUE for what it cannot vouch for: a fiber running under
    an mrb_vm_exec of its own (c->vmexec, from mrb_fiber_resume()), a fiber
-   with no resumer to follow (Fiber#transfer), and a fiber resumed outside
+   that was not resumed (Fiber#transfer), and a fiber resumed outside
    any task, whose chain ends on the root context. cibase is excluded: it is
    the entry frame of an mrb_vm_exec or of a fiber. */
 mrb_bool
@@ -2692,7 +2809,7 @@ mrb_task_across_c_boundary(mrb_state *mrb)
     if (!c->fib || MRB_FLAG_TEST(c->fib, MRB_FL_FIBER_BORROWED)) {
       return c == mrb->root_c && c != mrb->c;
     }
-    if (c->vmexec || !c->prev) return TRUE;
+    if (c->vmexec || !c->prev || c->prev->status == MRB_FIBER_TRANSFERRED) return TRUE;
   }
 }
 
@@ -2794,7 +2911,7 @@ mrb_vm_run(mrb_state *mrb, const struct RProc *proc, mrb_value self, mrb_int sta
 {
   const mrb_irep *irep = proc->body.irep;
   struct mrb_context *c = mrb->c;
-#ifdef MRB_DEBUG
+#if defined(MRB_DEBUG) || defined(MRB_USE_TASK_SCHEDULER)
   ptrdiff_t cioff = c->ci - c->cibase;
 #endif
   mrb_int nregs = irep->nregs;
@@ -2826,16 +2943,29 @@ mrb_vm_run(mrb_state *mrb, const struct RProc *proc, mrb_value self, mrb_int sta
   c->ci->cci = cci;
   mrb_value result = mrb_vm_exec(mrb, proc, irep->iseq);
   mrb_assert(mrb->c == c);      /* do not switch fibers via mrb_vm_run(), unlike mrb_vm_exec() */
+#ifdef MRB_USE_TASK_SCHEDULER
+  /* A task that ended itself returns from where it was, with its frames in
+     place. The C function that called gets its own frame back. */
+  if (c->status == MRB_TASK_STOPPED && cioff > 0) cipop_to(mrb, cioff - 1);
+#endif
   mrb_assert(c->ci == c->cibase || (c->ci - c->cibase) == cioff - 1);
   return result;
+}
+
+/* The class a `def` without a receiver adds its method to, or NULL */
+static struct RClass*
+current_target_class(mrb_state *mrb)
+{
+  mrb_callinfo *ci = mrb->c->ci;
+  struct RClass *target = mrb_vm_definee_class(mrb, ci);
+  if (!target) target = CI_TARGET_CLASS(ci);
+  return target;
 }
 
 static struct RClass*
 check_target_class(mrb_state *mrb)
 {
-  mrb_callinfo *ci = mrb->c->ci;
-  struct RClass *target = mrb_vm_definee_class(mrb, ci);
-  if (!target) target = CI_TARGET_CLASS(ci);
+  struct RClass *target = current_target_class(mrb);
   if (!target) {
     mrb_raise(mrb, E_TYPE_ERROR, "no class/module to add method");
   }
@@ -2913,7 +3043,9 @@ vm_op_argary(mrb_state *mrb, uint32_t a, uint16_t b)
   mrb_int lv = (b>>0)&0xf;
   mrb_value *stack;
 
-  if (ci->mid == 0 || CI_TARGET_CLASS(ci) == NULL) {
+  mrb_sym mid;
+  struct RClass *c = mrb_vm_super_scope(ci, &mid);
+  if (mid == 0 || c == NULL) {
   L_NOSUPER:
     mrb_exc_set(mrb, mrb_exc_new_lit(mrb, E_NOMETHOD_ERROR, "super called outside of method"));
     return VM_RAISE;
@@ -2930,20 +3062,29 @@ vm_op_argary(mrb_state *mrb, uint32_t a, uint16_t b)
     regs[a] = mrb_ary_new_from_values(mrb, m1+m2, stack);
   }
   else {
-    mrb_value *pp = NULL;
     struct RArray *rest;
-    mrb_int len = 0;
+    mrb_value v = stack[m1];
+    const mrb_value *req = stack;
 
-    if (mrb_array_p(stack[m1])) {
-      struct RArray *ary = mrb_ary_ptr(stack[m1]);
-
-      pp = ARY_PTR(ary);
-      len = ARY_LEN(ary);
+    if (!mrb_array_p(v)) {
+      /* the method has assigned another value to the parameter; `to_a` may
+         move the stack and the callinfo, and assign to the parameters, of
+         which those in front of this one are read already */
+      mrb_value front = mrb_ary_new_from_values(mrb, m1, stack);
+      mrb_gc_protect(mrb, v);
+      v = mrb_ary_splat(mrb, v);
+      ci = mrb->c->ci;
+      stack = (lv == 0 ? regs : uvenv(mrb, lv-1)->stack) + 1;
+      req = RARRAY_PTR(front);
     }
+
+    const mrb_value *pp = RARRAY_PTR(v);
+    mrb_int len = RARRAY_LEN(v);
+
     regs[a] = mrb_ary_new_capa(mrb, m1+len+m2);
     rest = mrb_ary_ptr(regs[a]);
     if (m1 > 0) {
-      stack_copy(ARY_PTR(rest), stack, m1);
+      stack_copy(ARY_PTR(rest), req, m1);
     }
     if (len > 0) {
       stack_copy(ARY_PTR(rest)+m1, pp, len);
@@ -2963,6 +3104,13 @@ vm_op_argary(mrb_state *mrb, uint32_t a, uint16_t b)
   return VM_NEXT;
 }
 
+/* whether a block that takes its one argument apart looks at `v` */
+#ifdef MRB_USE_TO_ARY
+#define MASGN_ARY_P(v) TRUE
+#else
+#define MASGN_ARY_P(v) mrb_array_p(v)
+#endif
+
 static int
 vm_op_enter(mrb_state *mrb, uint32_t a)
 {
@@ -2975,8 +3123,16 @@ vm_op_enter(mrb_state *mrb, uint32_t a)
 
   /* no other args */
   if ((a & ~0x7c0001) == 0 && argc < 15 && MRB_PROC_STRICT_P(ci->proc)) {
+    if (mrb_unlikely(ci->kw)) {
+      mrb_value kdict = regs[mrb_ci_kidx(ci)];
+      if (mrb_hash_p(kdict) && mrb_hash_empty_p(mrb, kdict)) {
+        /* an empty `**h` passes nothing; the block takes its place */
+        regs[mrb_ci_kidx(ci)] = regs[ci_bidx(ci)];
+        ci->kw = FALSE;
+      }
+    }
     if (mrb_unlikely(argc+ci->kw != m1)) { /* count kdict too */
-      argnum_error(mrb, m1);
+      argnum_error(mrb, m1, m1);
       return VM_RAISE;
     }
     /* clear local (but non-argument) variables */
@@ -2996,7 +3152,7 @@ vm_op_enter(mrb_state *mrb, uint32_t a)
   */
   mrb_int const len = m1 + o + r + m2;
 
-  mrb_value * const argv0 = argv;
+  mrb_value *argv0 = argv;
   mrb_value blk = regs[ci_bidx(ci)];
 
   /* &nil: reject block */
@@ -3047,15 +3203,34 @@ vm_op_enter(mrb_state *mrb, uint32_t a)
   /* strict argument check */
   if (ci->proc && MRB_PROC_STRICT_P(ci->proc)) {
     if (mrb_unlikely(argc < m1 + m2 || (r == 0 && argc > len))) {
-      argnum_error(mrb, m1+m2);
+      argnum_error(mrb, m1+m2, r ? -1 : m1+m2+o);
       return VM_RAISE;
     }
   }
-  /* extract first argument array to arguments */
-  else if (len > 1 && argc == 1 && mrb_array_p(argv[0])) {
-    mrb_gc_protect(mrb, argv[0]);
-    argc = (int)RARRAY_LEN(argv[0]);
-    argv = RARRAY_PTR(argv[0]);
+  /* extract first argument array to arguments, if it is the only argument.
+     Keywords passed along with it count as another one, and `|a=1, *b|`
+     takes the array as `a`: one optional parameter does not extract it. */
+  else if (len > 1 && (m1 + m2 > 0 || o > 1) && argc == 1 && MASGN_ARY_P(argv[0]) &&
+           (!mrb_hash_p(kdict) || mrb_hash_empty_p(mrb, kdict))) {
+    mrb_value ary = argv[0];
+#ifdef MRB_USE_TO_ARY
+    if (!mrb_array_p(ary)) {
+      mrb_bool packed = argv != argv0;
+
+      mrb_gc_protect(mrb, blk);
+      ary = mrb_masgn_ary(mrb, ary);
+      /* the call can move the stack and the frames */
+      ci = mrb->c->ci;
+      argv0 = regs+1;
+      argv = packed ? RARRAY_PTR(regs[1]) : argv0;
+    }
+    if (mrb_array_p(ary))
+#endif
+    {
+      mrb_gc_protect(mrb, ary);
+      argc = (int)RARRAY_LEN(ary);
+      argv = RARRAY_PTR(ary);
+    }
   }
 
   /* rest arguments */
@@ -3066,6 +3241,10 @@ vm_op_enter(mrb_state *mrb, uint32_t a)
       mlen = m1 < argc ? argc - m1 : 0;
     }
 
+    /* The register the block arrived in is its only reference from the stack,
+       and what follows may overwrite it. Protect the block before that: making
+       the rest array can run the GC, and so can growing the arena here. */
+    if (r) mrb_gc_protect(mrb, blk);
     /* copy mandatory and optional arguments */
     if (argv0 != argv && argv) {
       value_move(&regs[1], argv, argc-mlen); /* m1 + o */
@@ -3080,11 +3259,16 @@ vm_op_enter(mrb_state *mrb, uint32_t a)
     if (mlen < m2) {
       stack_clear(&regs[len-m2+mlen+1], m2-mlen);
     }
+    /* An optional parameter that was not passed reads as nil until its
+       default is evaluated (`def m(a = a)`). Its register may still hold
+       what the caller put there (a post argument, the keywords or the block)
+       or what an earlier call left. */
+    if (o > 0) {
+      mrb_int given = argc > m1+m2 ? argc-m1-m2 : 0;
+      stack_clear(&regs[m1+given+1], o-given);
+    }
     /* initialize rest arguments with empty Array */
     if (r) {
-      /* the post arguments may have been moved over the register the block
-         arrived in, which was its only reference from the stack */
-      mrb_gc_protect(mrb, blk);
       rest = mrb_ary_new_capa(mrb, 0);
       regs[m1+o+1] = rest;
     }
@@ -3406,8 +3590,7 @@ vm_define_method(mrb_state *mrb, struct RClass *tc, const mrb_irep *irep, uint16
   p->flags |= MRB_PROC_STRICT;
   MRB_METHOD_FROM_PROC(m, p);
   MRB_METHOD_SET_VISIBILITY(m, vis);
-  mrb_define_method_raw(mrb, tc, mid, m);
-  mrb_method_added(mrb, tc, mid);
+  mrb_define_method_def(mrb, tc, mid, m);
   return mid;
 }
 
@@ -3839,7 +4022,8 @@ RETRY_TRY_BLOCK:
       mrb_sym sym = irep->syms[b];
       uint32_t h = mrb_int_hash_func(mrb, ((intptr_t)irep) ^ sym) & (MRB_CONST_CACHE_SIZE-1);
       struct mrb_const_cache_entry *cc = &mrb->const_cache[h];
-      if (cc->irep == irep && cc->sym == sym) {
+      if (cc->irep == irep && cc->sym == sym &&
+          (!cc->scope || cc->scope == mrb_vm_cref_class(mrb, ci))) {
         regs[a] = cc->value;
         NEXT;
       }
@@ -3856,6 +4040,7 @@ RETRY_TRY_BLOCK:
           cc->irep = irep;
           cc->sym = sym;
           cc->value = v;
+          cc->scope = mrb_const_cache_scope(mrb, ci);
         }
 #endif
       }
@@ -4006,8 +4191,17 @@ RETRY_TRY_BLOCK:
         RAISE_LIT(mrb, E_TYPE_ERROR, "class or module required for rescue clause");
       }
       ec = mrb_class_ptr(e);
-      /* A break unwinding through an ensure has no class to ask. */
-      regs[b] = mrb_bool_value(!mrb_break_p(exc) && mrb_obj_is_kind_of(mrb, exc, ec));
+      if (mrb_likely(mrb_func_basic_p(mrb, e, MRB_OPSYM(eqq), mrb_mod_eqq))) {
+        regs[b] = mrb_bool_value(mrb_obj_is_kind_of(mrb, exc, ec));
+      }
+      else {
+        /* A class or module with a `===` of its own picks what it rescues. */
+        int ai_ = mrb_gc_arena_save(mrb);
+        mrb_value v_ = mrb_funcall_argv(mrb, e, MRB_OPSYM(eqq), 1, &exc);
+        ci = mrb->c->ci;   /* the call can move the stack */
+        regs[b] = mrb_bool_value(mrb_test(v_));
+        mrb_gc_arena_restore(mrb, ai_);
+      }
       NEXT;
     }
 
@@ -4164,7 +4358,7 @@ RETRY_TRY_BLOCK:
 
       ci = cipush(mrb, a, CINFO_DIRECT, NULL, NULL, BLK_PTR(blk), 0, c);
       recv = regs[0];
-      ci->u.target_class = (insn == OP_SUPER) ? CI_TARGET_CLASS(ci - 1)->super : mrb_class(mrb, recv);
+      ci->u.target_class = (insn == OP_SUPER) ? mrb_vm_super_scope(ci - 1, &mid)->super : mrb_class(mrb, recv);
 #ifdef MRB_USE_REFINEMENTS
       /* A refined name is looked up as the calling frame's scope sees it.
          `super` in a refined method passes over the refinement it is in. */
@@ -4173,7 +4367,7 @@ RETRY_TRY_BLOCK:
         if (scope) {
           struct RClass *exclude = NULL;
           if (insn == OP_SUPER) {
-            struct RClass *cur = CI_TARGET_CLASS(ci - 1);
+            struct RClass *cur = mrb_vm_super_scope(ci - 1, &mid);
             if (MRB_CLASS_REFINEMENT_P(cur)) exclude = cur;
           }
           m = mrb_vm_find_refined_method(mrb, scope, ci->u.target_class, &ci->u.target_class, mid, exclude);
@@ -4213,6 +4407,10 @@ RETRY_TRY_BLOCK:
             mrb_bool priv = TRUE;
             if (m.flags & MRB_METHOD_PRIVATE_FL) {
             vis_err:;
+              if (own_missing_p(mrb, recv)) {
+                m = prepare_missing(mrb, ci, recv, mid, FALSE);
+                goto vis_done;
+              }
               mrb_value args = (ci->n == 15) ? regs[1] : mrb_ary_new_from_values(mrb, ci->n, regs+1);
               vis_error(mrb, mid, args, recv, priv);
             }
@@ -4232,6 +4430,7 @@ RETRY_TRY_BLOCK:
           }
         }
       }
+    vis_done:
       ci->cci = CINFO_NONE;
 
       if (MRB_METHOD_PROC_P(m)) {
@@ -4368,9 +4567,8 @@ RETRY_TRY_BLOCK:
 
     CASE(OP_SUPER, BB) {
       mrb_value recv;
-      struct RClass* target_class = CI_TARGET_CLASS(ci);
+      struct RClass* target_class = mrb_vm_super_scope(ci, &mid);
 
-      mid = ci->mid;
       if (mid == 0 || !target_class) {
         RAISE_LIT(mrb, E_NOMETHOD_ERROR, "super called outside of method");
       }
@@ -4408,12 +4606,15 @@ RETRY_TRY_BLOCK:
 
     CASE(OP_ARGARY, BS) {
       if (vm_op_argary(mrb, a, b) == VM_RAISE) goto L_RAISE;
+      ci = mrb->c->ci;
       mrb_gc_arena_restore(mrb, ai);
       NEXT;
     }
 
     CASE(OP_ENTER, W) {
       if (vm_op_enter(mrb, a) == VM_RAISE) goto L_RAISE;
+      /* the arguments are all in registers now */
+      mrb_gc_arena_restore(mrb, ai);
       ci = mrb->c->ci;
       irep = ci->proc->body.irep;
       JUMP;
@@ -4466,9 +4667,11 @@ RETRY_TRY_BLOCK:
     CASE(OP_BREAK, B) {
       if (MRB_PROC_STRICT_P(ci->proc)) goto L_OP_RETURN_BODY;
       if (!MRB_PROC_ORPHAN_P(ci->proc) && MRB_PROC_ENV_P(ci->proc) && ci->proc->e.env->cxt == mrb->c) {
-        const struct RProc *dst = ci->proc->upper;
+        /* the frame the block was written in, found by its env: a recursive
+           method has more than one frame running the same proc */
+        const struct REnv *env = ci->proc->e.env;
         for (ptrdiff_t i = ci - mrb->c->cibase; i > 0; i--, ci--) {
-          if (ci[-1].proc == dst) {
+          if (ci[-1].u.env == env) {
             goto L_UNWINDING;
           }
         }
@@ -4483,7 +4686,12 @@ RETRY_TRY_BLOCK:
 
       const struct REnv *env = ci->u.env;
       const struct RProc *dst = top_proc(mrb, ci->proc, &env);
-      if (!MRB_PROC_ENV_P(dst) || dst->e.env->cxt == mrb->c) {
+      /* A lambda or a block installed by `define_method` is where the
+         return lands, and the frame it runs in is the one that holds `env`.
+         The env such a proc carries is the scope it was written in, which
+         may be long gone. */
+      if (!MRB_PROC_ENV_P(dst) || MRB_PROC_SCOPE_P(dst) || MRB_PROC_STRICT_P(dst) ||
+          dst->e.env->cxt == mrb->c) {
         /* check jump destination */
         for (ptrdiff_t i = ci - mrb->c->cibase; i >= 0; i--, ci--) {
           if (ci->u.env == env) {
@@ -5161,9 +5369,11 @@ RETRY_TRY_BLOCK:
       mrb_value hash = regs[a];
 
       mrb_ensure_hash_type(mrb, hash);
-      mrb_hash_merge(mrb, hash, regs[a+1]);
-      ci = mrb->c->ci;
-      mrb_gc_arena_restore(mrb, ai);
+      if (!mrb_nil_p(regs[a+1])) {   /* `**nil` adds nothing */
+        mrb_hash_merge(mrb, hash, regs[a+1]);
+        ci = mrb->c->ci;
+        mrb_gc_arena_restore(mrb, ai);
+      }
       NEXT;
     }
 
@@ -5285,9 +5495,12 @@ RETRY_TRY_BLOCK:
       mrb_sym mid = irep->syms[b];
 
       MRB_METHOD_FROM_PROC(m, p);
-      MRB_METHOD_SET_VISIBILITY(m, MRB_METHOD_VDEFAULT_FL);
-      mrb_define_method_raw(mrb, target, mid, m);
-      mrb_method_added(mrb, target, mid);
+      /* also used for `def obj.x` when the irep index does not fit OP_SDEF;
+         the visibility written in the scope applies only to the class the
+         scope defines methods on */
+      MRB_METHOD_SET_VISIBILITY(m, target == current_target_class(mrb) ?
+                                MRB_METHOD_VDEFAULT_FL : MRB_METHOD_PUBLIC_FL);
+      mrb_define_method_def(mrb, target, mid, m);
       ci = mrb->c->ci;
       mrb_gc_arena_restore(mrb, ai);
       regs[a] = mrb_symbol_value(mid);
@@ -5452,7 +5665,11 @@ mrb_run(mrb_state *mrb, const struct RProc *proc, mrb_value self)
  *
  * It ensures that if there's an existing callinfo stack, the new execution
  * is pushed on top with `CINFO_SKIP`, indicating it's a new, distinct
- * execution context rather than a nested call from within the VM.
+ * execution context rather than a nested call from within the VM. The new
+ * frame starts above the registers of the frame that was running, as a frame
+ * `mrb_funcall()` pushes does, so a C function that called this (directly or
+ * through `mrb_load_string()` and the like) keeps its receiver and arguments
+ * readable and visible to the GC.
  *
  * @param mrb The mruby state.
  * @param proc The RProc object (representing the script or code) to execute.
@@ -5468,7 +5685,7 @@ MRB_API mrb_value
 mrb_top_run(mrb_state *mrb, const struct RProc *proc, mrb_value self, mrb_int stack_keep)
 {
   if (mrb->c->cibase && mrb->c->ci > mrb->c->cibase) {
-    cipush(mrb, 0, CINFO_SKIP, mrb->object_class, NULL, NULL, 0, 0);
+    cipush(mrb, mrb_ci_nregs(mrb->c->ci), CINFO_SKIP, mrb->object_class, NULL, NULL, 0, 0);
   }
   return mrb_vm_run(mrb, proc, self, stack_keep);
 }

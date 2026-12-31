@@ -74,6 +74,12 @@ typedef struct mrb_io_stat {
   mrb_int  st_ctime;     /* Last status change time */
   mrb_int  st_blksize;   /* Block size for filesystem I/O */
   mrb_int  st_blocks;    /* Number of 512B blocks allocated */
+  /* The microseconds of the three times, 0 to 999999.  A caller that reads
+     them clears the struct first, so a port whose system has whole seconds
+     need not set them. */
+  mrb_int  atime_usec;
+  mrb_int  mtime_usec;
+  mrb_int  ctime_usec;
 } mrb_io_stat;
 
 #ifdef MRB_IO_STAT_TIME_MACROS_SET_ASIDE
@@ -201,6 +207,32 @@ int mrb_hal_io_lstat(mrb_state *mrb, const char *path, mrb_io_stat *st);
  */
 int mrb_hal_io_chmod(mrb_state *mrb, const char *path, mrb_int mode);
 
+#ifdef MRB_HAL_IO_HAS_FCHMOD
+/**
+ * Change the permissions of an open file
+ *
+ * @param mrb mruby state
+ * @param fd File descriptor
+ * @param mode New permission mode
+ * @return 0 on success, -1 on error (sets errno)
+ */
+int mrb_hal_io_fchmod(mrb_state *mrb, int fd, mrb_int mode);
+#endif /* MRB_HAL_IO_HAS_FCHMOD */
+
+#ifdef MRB_HAL_IO_HAS_CHOWN
+/**
+ * Change the owner and the group of a file
+ *
+ * @param mrb mruby state
+ * @param path File path (UTF-8), or NULL to change the open file `fd`
+ * @param fd File descriptor, read when `path` is NULL
+ * @param uid New owner, or (uint32_t)-1 to leave it
+ * @param gid New group, or (uint32_t)-1 to leave it
+ * @return 0 on success, -1 on error (sets errno)
+ */
+int mrb_hal_io_chown(mrb_state *mrb, const char *path, int fd, uint32_t uid, uint32_t gid);
+#endif /* MRB_HAL_IO_HAS_CHOWN */
+
 /* What mrb_hal_io_access() is asked of a file, or'ed together */
 #define MRB_IO_ACCESS_R 4
 #define MRB_IO_ACCESS_W 2
@@ -225,13 +257,17 @@ int mrb_hal_io_access(mrb_state *mrb, const char *path, int mode);
 #define MRB_IO_OWNER_USER  1  /* the effective user owns the file */
 #define MRB_IO_OWNER_GROUP 2  /* its group is the effective group or one of
                                  the process's supplementary groups */
+#define MRB_IO_OWNER_SUPER 4  /* the effective user bypasses permission bits
+                                 (root); a port that has none leaves it out */
 
 /**
- * Whether the process owns a file, as `File.owned?` and `File.grpowned?` ask
+ * Whether the process owns a file, as `File.owned?` and `File.grpowned?` ask,
+ * and whether its permission bits bind the process at all, as
+ * `File::Stat#readable?` and the others need to know
  *
  * @param mrb mruby state
  * @param st The file's status, from mrb_hal_io_stat()
- * @return MRB_IO_OWNER_USER and MRB_IO_OWNER_GROUP or'ed
+ * @return MRB_IO_OWNER_USER, MRB_IO_OWNER_GROUP and MRB_IO_OWNER_SUPER or'ed
  */
 int mrb_hal_io_owner(mrb_state *mrb, const mrb_io_stat *st);
 #endif
@@ -444,6 +480,17 @@ mrb_int mrb_hal_io_lseek(mrb_state *mrb, int fd, mrb_int offset, int whence);
 int mrb_hal_io_dup(mrb_state *mrb, int fd);
 
 /**
+ * Make a descriptor number refer to what another one does, closing what it
+ * referred to before
+ *
+ * @param mrb mruby state
+ * @param fd File descriptor to duplicate
+ * @param new_fd Descriptor number that takes the duplicate
+ * @return 0 on success, -1 on error (sets errno)
+ */
+int mrb_hal_io_dup2(mrb_state *mrb, int fd, int new_fd);
+
+/**
  * Manipulate file descriptor
  *
  * @param mrb mruby state
@@ -546,18 +593,13 @@ int mrb_hal_io_waitpid(mrb_state *mrb, int pid, int *status, int options);
 /**
  * Allocate file descriptor set
  *
- * @param mrb mruby state
- * @return Pointer to fdset or NULL on error
- */
-mrb_io_fdset* mrb_hal_io_fdset_alloc(mrb_state *mrb);
-
-/**
- * Free file descriptor set
+ * The set belongs to the GC, which releases it with the rest of the garbage;
+ * the caller has nothing to free.
  *
  * @param mrb mruby state
- * @param fdset File descriptor set to free
+ * @return Pointer to fdset
  */
-void mrb_hal_io_fdset_free(mrb_state *mrb, mrb_io_fdset *fdset);
+mrb_io_fdset* mrb_hal_io_fdset_alloc(mrb_state *mrb);
 
 /**
  * Clear file descriptor set

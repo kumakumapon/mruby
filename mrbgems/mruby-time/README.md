@@ -30,7 +30,7 @@ You can create `Time` objects in several ways:
   t2 = Time.at(1678886400.5)   # Seconds with microseconds
   ```
 
-- **`Time.local(year, month, day, hour, min, sec, usec)`** (or **`Time.mktime`**): Creates a `Time` object from the given components in the local timezone. Arguments beyond `year` are optional and default to minimum values (e.g., month 1, day 1, hour 0, etc.).
+- **`Time.local(year, month, day, hour, min, sec, usec)`** (or **`Time.mktime`**): Creates a `Time` object from the given components in the local timezone. Arguments beyond `year` are optional and default to minimum values (e.g., month 1, day 1, hour 0, etc.). `sec` and `usec` may have a fraction; that of `sec` is not used when `usec` is given.
 
   ```ruby
   t = Time.local(2023, 3, 15, 12, 30, 0) # March 15, 2023, 12:30:00 local time
@@ -90,7 +90,7 @@ Once you have a `Time` object, you can extract its components:
 ### Formatting Time
 
 - **`t.to_s`**: Returns a string representation of the time (e.g., "2023-03-15 10:30:00 +0000"). The format may vary slightly.
-- **`t.inspect`**: Similar to `to_s`, provides a string representation.
+- **`t.inspect`**: Like `to_s`, with the fraction of the second if there is one (e.g., "2023-03-15 10:30:00.5 UTC").
 - **`t.asctime`** (or **`t.ctime`**): Returns a canonical string representation (e.g., "Wed Mar 15 10:30:00 2023").
 - **`t.to_i`**: Returns the number of seconds since the Epoch as an integer.
 - **`t.to_f`**: Returns the number of seconds since the Epoch as a float (including microseconds).

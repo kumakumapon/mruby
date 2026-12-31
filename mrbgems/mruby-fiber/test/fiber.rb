@@ -191,6 +191,102 @@ begin
     assert_false f1.alive?
   end
 
+  assert('Fiber#transfer goes back to the innermost resumed fiber at the end') do
+    ary = []
+    f = Fiber.new {
+      Fiber.new { ary << 1 }.transfer
+      ary << 2
+      Fiber.yield 3
+      ary << 4
+      5
+    }
+    assert_equal 3, f.resume
+    assert_equal 5, f.resume
+    assert_equal [1, 2, 4], ary
+    assert_false f.alive?
+
+    # not to the one that transferred, which is left as it is
+    ary = []
+    inner = nil
+    outer = Fiber.new {
+      middle = Fiber.new {
+        inner = Fiber.new {
+          Fiber.new { ary << :leaf }.transfer
+          ary << :inner
+        }
+        inner.resume
+        ary << :middle
+      }
+      middle.transfer
+      ary << :outer
+    }
+    outer.resume
+    assert_equal [:leaf, :outer], ary
+    assert_false outer.alive?
+    # here the one that was resumed is gone
+    inner.transfer
+    assert_equal [:leaf, :outer, :inner, :middle], ary
+  end
+
+  # needs MRB_GC_STRESS and AddressSanitizer to show for sure
+  assert('Fiber#transfer goes back to a fiber that nothing else refers to') do
+    root = Fiber.current
+    ary = []
+    # ends in a fiber that only the `prev` of another one refers to
+    run = ->(&blk) {
+      inner = nil
+      Fiber.new {
+        Fiber.new {
+          inner = Fiber.new {
+            Fiber.new { }.transfer
+            ary << :inner
+          }
+          inner.resume
+          blk.call
+        }.transfer
+      }.resume
+      GC.start
+      ary.clear
+      inner.transfer
+    }
+
+    run.call { ary << :middle }
+    assert_equal [:inner, :middle], ary
+
+    # the arguments are on the stack of the fiber that is left
+    assert_equal ["a1", "a2"], run.call { i = 0; root.transfer("a#{i += 1}", "a#{i += 1}") }
+    run.call {
+      args = Array.new(20) { |i| "a#{i}" }
+      Fiber.new { |*a| ary << a.size << a[19] }.transfer(*args)
+    }
+    assert_equal [:inner, 20, "a19"], ary
+
+    e = assert_raise(RuntimeError) { run.call { raise "middle" } }
+    assert_equal "middle", e.message
+  end
+
+  assert('Fiber#transfer goes back to the innermost resumed fiber on an exception') do
+    f = Fiber.new {
+      begin
+        Fiber.new { raise "foo" }.transfer
+      rescue => e
+        [e.message, Fiber.yield(1)]
+      end
+    }
+    assert_equal 1, f.resume
+    assert_equal ["foo", 2], f.resume(2)
+  end
+
+  assert('Fiber.yield after a transfer there and back') do
+    f = Fiber.new {
+      Fiber.new { f.transfer(1) }.transfer
+      Fiber.yield 2
+      3
+    }
+    assert_equal 2, f.resume
+    assert_equal 3, f.resume
+  end
+
   assert('CRuby Fiber#transfer test.') do
     ary = []
     f2 = nil
@@ -299,4 +395,75 @@ assert('call level limit counts nested fibers') do
   a = Fiber.new { 1000.times { b.transfer }; :a }
   b = Fiber.new { loop { a.transfer } }
   assert_equal :a, a.resume
+end
+
+assert('closure of a fiber that ends while the GC is marking') do
+  mode = GC.generational_mode
+  interval = GC.interval_ratio
+  step = GC.step_ratio
+  begin
+    # keeps the GC in its mark phase most of the time
+    GC.generational_mode = false
+    GC.interval_ratio = 101
+    GC.step_ratio = 5
+
+    procs = []
+    fibers = []
+    1000.times do |i|
+      f = Fiber.new { x = "value-#{i}"; procs << -> { x }; Fiber.yield }
+      f.resume
+      fibers << f
+      fibers.shift.resume if fibers.size > 50
+    end
+    bad = 0
+    procs.each_with_index { |pr, i| bad += 1 unless pr.call == "value-#{i}" }
+    assert_equal 0, bad
+  ensure
+    GC.step_ratio = step
+    GC.interval_ratio = interval
+    GC.generational_mode = mode
+  end
+end
+
+assert('$! of a fiber that stops in a rescue clause') do
+  stopped = lambda do
+    f = Fiber.new do
+      begin
+        raise 'fiber'
+      rescue
+        Fiber.yield $!.message
+        raise
+      end
+    end
+    assert_equal 'fiber', f.resume
+    f
+  end
+
+  # nothing is rescued here, so there is nothing to raise again
+  f = stopped.call
+  assert_nil $!
+  assert_equal '', (begin; raise; rescue => e; e.message; end)
+
+  # both raise their own exception again
+  begin
+    begin
+      raise 'main'
+    rescue
+      f = stopped.call
+      assert_equal 'main', $!.message
+      raise
+    end
+  rescue => e
+    assert_equal 'main', e.message
+    assert_equal 'fiber', (begin; f.resume; rescue => e2; e2.message; end)
+    assert_equal 'main', $!.message
+  end
+
+  # nor is it the cause of what is raised here
+  f = stopped.call
+  e = begin; raise 'other'; rescue => x; x; end
+  assert_nil e.cause
+
+  # a fiber starts with none
+  assert_nil (begin; raise 'main'; rescue; Fiber.new { $! }.resume; end)
 end

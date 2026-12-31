@@ -323,6 +323,15 @@ assert('Module#class_variable_set', '15.2.2.4.18') do
   assert_raise(FrozenError) { child.class_variable_set(:@@a, 1) }
 end
 
+assert('Module#class_variables with a prepended module') do
+  mod = Module.new
+  klass = Class.new do
+    prepend mod
+  end
+  klass.class_variable_set(:@@value, 1)
+  assert_equal [:@@value], klass.class_variables
+end
+
 assert('Module#class_variables', '15.2.2.4.19') do
   class Test4ClassVariables1
     @@var1 = 1
@@ -583,6 +592,26 @@ assert 'Module#prepend + #singleton_methods' do
   assert_equal([], o.singleton_methods)
 end
 
+assert('Module#remove_method of an undefined method') do
+  parent = Class.new { def foo; :parent; end }
+  child = Class.new(parent) {
+    def foo; :child; end
+    undef_method :foo
+  }
+  assert_raise(NameError) { child.class_eval { remove_method :foo } }
+  assert_raise(NoMethodError) { child.new.foo }
+
+  # the same for a method of a builtin class
+  str = Class.new(String) { undef_method :upcase }
+  assert_raise(NameError) { str.class_eval { remove_method :upcase } }
+  assert_raise(NoMethodError) { str.new("a").upcase }
+
+  # a method that is defined again can be removed
+  child.class_eval { def foo; :again; end }
+  child.class_eval { remove_method :foo }
+  assert_equal :parent, child.new.foo
+end
+
 assert 'Module#prepend + #remove_method' do
   c = Class.new do
     prepend Module.new { def foo; end }
@@ -678,6 +707,33 @@ assert('Object#public_send visibility') do
     end
   end.new
   assert_equal [:nope, [1]], mm.public_send(:nope, 1)
+end
+
+assert('Object#public_send gives method_missing what visibility rejects') do
+  c = Class.new do
+    def method_missing(name, *args, **opts, &blk)
+      [name, args, opts, blk ? blk.call : nil]
+    end
+    protected def prot; end
+    private def priv(*a); :priv; end
+  end
+  o = c.new
+  assert_equal [:priv, [1], {a: 2}, 3], o.public_send(:priv, 1, a: 2) { 3 }
+  assert_equal [:priv, (1..20).to_a, {}, nil], o.public_send(:priv, *(1..20))
+  assert_equal [:prot, [], {}, nil], o.public_send('prot')
+  assert_equal :priv, o.send(:priv)
+
+  c.undef_method(:method_missing)
+  assert_raise(NoMethodError) { o.public_send(:priv) }
+  assert_raise(NoMethodError) { o.public_send(:prot) }
+  assert_raise(NoMethodError) { o.priv }
+
+  c = Class.new do
+    private def priv; :priv; end
+    alias_method :method_missing, :__send__
+  end
+  assert_equal :priv, c.new.priv
+  assert_equal :priv, c.new.public_send(:priv)
 end
 
 assert('Kernel#send and #public_send to method_missing pass keywords') do

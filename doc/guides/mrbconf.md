@@ -30,7 +30,7 @@ end
 **_NOTE_**
 
 - Use common definitions (`conf.defines`) instead of per-compiler definitions (e.g., `conf.cc.defines`) unless there is a special reason not to.
-- It is now deprecated to edit the `include/mruby/mrbconf.h` file or give it directly as a compiler flag, as was the case before.
+- It is now deprecated to edit the `include/mrbconf.h` file or give it directly as a compiler flag, as was the case before.
 
 ## stdio setting
 
@@ -108,6 +108,13 @@ end
 - A floating-point literal in Ruby source is read as the Integer `0`, with a compiler warning.
 - Bytecode from an `mrbc` built with floating-point numbers still loads. Running one of its floating-point literals raises `NotImplementedError`, and code that does not reach one runs.
 
+`MRB_NO_EXACT_FLOAT_CONV`
+
+- When defined leaves out the multi-word arithmetic of `src/fp_uscale.c`, which saves 1 to 3 KB of code and about 1 KB of stack on x86-64.
+- `"%f"` then writes the first 18 digits of a large number and zeros after them: `"%.0f" % (2.0**63)` gives `9223372036854775810` instead of `9223372036854775808`.
+- Reading a number of 20 digits or more can then be off by one unit in the last place.
+- Undefined by default: both conversions are exact.
+
 `MRB_INT32`
 
 - When defined, or `MRB_INT64` are not defined on 32-bit CPU mode, `mrb_int` will be defined as `int32_t`.
@@ -149,6 +156,14 @@ end
 
 - Default value is `1024`.
 - Specifies number of `RBasic` per each heap page.
+
+`MRB_GRAY_STACK_SIZE`
+
+- Default value is `256`.
+- Number of objects the GC can queue for marking. The stack is a part of
+  `mrb_state` and takes one pointer per entry.
+- When it is full, the GC finds the rest by walking the heap, so a smaller
+  value only costs time: a few percent of a GC-heavy program at `64`.
 
 `MRB_USE_REDUCTION`
 
@@ -279,14 +294,23 @@ end
 `MRC_USE_THREAD_LOCAL`
 
 - Makes the state of `mruby-compiler` per-thread, so that several threads can
-  compile at once, each on an `mrb_state` of its own.
+  compile at once, each on an `mrb_state` of its own. An `mrc_ccontext` has to
+  stay on the thread that made it.
+- Defined by default on Linux, macOS, the BSDs and Windows with GCC, Clang or
+  MSVC. Define it for any other target that has thread-local storage; it is
+  not the default there because a bare-metal toolchain may have none.
 - Without it the compiler keeps the `mrb_state` it allocates through, the
   arena of the parse under way and the symbol ids of that parse in
   process-wide variables, and two threads compiling at the same time corrupt
   each other's parse.
-- Needs thread-local storage from the compiler and its runtime, which is why
-  it is not the default. `MRC_THREAD_LOCAL` names the storage class where the
-  compiler is not one `include/mruby/common.h` knows.
+- `MRC_THREAD_LOCAL` names the storage class where the compiler is not one
+  `include/mruby/common.h` knows. Code that declares `global_mrb` itself needs
+  it too: `extern MRC_THREAD_LOCAL mrb_state *global_mrb;`.
+
+`MRC_NO_THREAD_LOCAL`
+
+- Turns the default of `MRC_USE_THREAD_LOCAL` off, for a program that compiles
+  on one thread at a time.
 
 `MRB_USE_MALLOC_TRIM`
 
@@ -341,7 +365,9 @@ end
 
 `MRB_STR_LENGTH_MAX`
 
-- The maximum length of strings (default 1048576).
+- The maximum length of strings.
+- The default value is zero (no check) on Linux, macOS, FreeBSD, and OpenBSD.
+- The default value is 1048576 on all other platforms.
 - Set this value to zero to skip the check.
 
 `MRB_ARY_LENGTH_MAX`
@@ -364,6 +390,22 @@ end
 `MRB_NO_METHOD_CACHE`
 
 - Disable method cache to save memory.
+- The caches below are arrays in `mrb_state`, so their sizes are a part of
+  what every `mrb_open()` allocates. With the default sizes they take about
+  14 KB on 64-bit and 9 KB on 32-bit.
+
+`MRB_USE_TO_ARY`
+
+- Multiple assignment (`a, b = obj`), a parameter in parentheses (`|(a, b)|`)
+  and a block that takes its one argument apart (`|a, b|`) call `to_ary` on an
+  object that is not an array, as in CRuby. Without it such an object is a
+  single value.
+- An object whose `to_ary` answers `nil` is a single value too, and an answer
+  that is neither `nil` nor an array raises `TypeError`.
+- The compiler emits a method call for each multiple assignment whose right
+  side is not a list of values, to a method that only a build with this macro
+  has. A cross build gets an `mrbc` that agrees with it on the macro; bytecode
+  compiled by an `mrbc` from elsewhere needs one built the same way.
 
 `MRB_USE_REFINEMENTS`
 
@@ -400,8 +442,35 @@ end
 `MRB_METHOD_CACHE_SIZE`
 
 - Default value is `256`.
-- Ignored if `MRB_NO_METHOD_CACHE` is defined.
+- Turns the method cache on, even if `MRB_NO_METHOD_CACHE` is defined.
 - Need to be the power of 2.
+- An entry takes 32 bytes on 64-bit and 20 bytes on 32-bit.
+
+`MRB_NO_IV_CACHE`
+
+- Disable the instance variable cache to save memory.
+- The cache keeps where an instance variable is in an object that has more
+  than 12 of them. Without it, such an object is searched variable by
+  variable on each access; smaller objects are always searched this way.
+
+`MRB_IV_CACHE_SIZE`
+
+- Default value is `256`.
+- Turns the instance variable cache on, even if `MRB_NO_IV_CACHE` is defined.
+- Need to be the power of 2.
+- An entry takes 16 bytes on 64-bit and 12 bytes on 32-bit.
+
+`MRB_NO_CONST_CACHE`
+
+- Disable the constant cache to save memory. Every constant reference then
+  searches the enclosing scopes and the superclasses.
+
+`MRB_CONST_CACHE_SIZE`
+
+- Default value is `64`.
+- Turns the constant cache on, even if `MRB_NO_CONST_CACHE` is defined.
+- Need to be the power of 2.
+- An entry takes 24 bytes on 64-bit and 12 bytes on 32-bit (word boxing).
 
 `MRB_USE_ALL_SYMBOLS`
 
@@ -417,6 +486,9 @@ end
 
 - Default value is `256`.
 - Threshold for switching symbol table from linear search to hash table.
+- The hash table takes 2 bytes a slot (4 once symbol indexes pass 65535),
+  with slots for 4/3 to 8/3 of the symbol count. A large value saves that
+  memory and keeps the linear search, whose cost grows with the symbol count.
 
 `MRUBY_REVISION`, `MRUBY_FULL_REVISION`
 
@@ -468,8 +540,9 @@ deployment targets. Define one of the following:
 `MRB_CONSTRAINED_BASELINE_PROFILE`
 
 - For micro controllers.
-- Enables `MRB_NO_METHOD_CACHE`, reduces `KHASH_INITIAL_SIZE` to `16`,
-  and `MRB_HEAP_PAGE_SIZE` to `256`.
+- Enables `MRB_NO_METHOD_CACHE` and `MRB_NO_IV_CACHE`, reduces
+  `MRB_CONST_CACHE_SIZE` to `16`, `KHASH_INITIAL_SIZE` to `16`,
+  `MRB_HEAP_PAGE_SIZE` to `256` and `MRB_GRAY_STACK_SIZE` to `64`.
 
 `MRB_BASELINE_PROFILE`
 
@@ -478,11 +551,11 @@ deployment targets. Define one of the following:
 `MRB_MAIN_PROFILE`
 
 - For desktop computers or workstations.
-- Increases `MRB_METHOD_CACHE_SIZE` to `1024` and `MRB_HEAP_PAGE_SIZE`
-  to `4096`.
+- Increases `MRB_METHOD_CACHE_SIZE` to `1024`, `MRB_HEAP_PAGE_SIZE`
+  to `4096` and `MRB_GRAY_STACK_SIZE` to `1024`.
 
 `MRB_HIGH_PROFILE`
 
 - For long-lived server processes.
-- Increases `MRB_METHOD_CACHE_SIZE` to `4096` and `MRB_HEAP_PAGE_SIZE`
-  to `4096`.
+- Increases `MRB_METHOD_CACHE_SIZE` to `4096`, `MRB_HEAP_PAGE_SIZE`
+  to `4096` and `MRB_GRAY_STACK_SIZE` to `1024`.

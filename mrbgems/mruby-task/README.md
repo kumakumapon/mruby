@@ -84,7 +84,7 @@ Task.run
 
 ### Task Class Methods
 
-- **`Task.new(name: nil, priority: 128) { block }`**: Creates and starts a new task. Lower priority values run first (0 is highest priority). The `name` parameter must be a String if provided. The `priority` must be an Integer between 0-255.
+- **`Task.new(name: nil, priority: 128) { block }`**: Creates and starts a new task. Lower priority values run first (0 is highest priority). The `name` parameter must be a String if provided. The `priority` must be an Integer between 0-255. In the block, `self` is the one of the code around it, as in any other block.
 
   ```ruby
   task = Task.new(name: "background", priority: 200) do
@@ -359,7 +359,9 @@ to other tasks:
 
 **Note**: These methods override `mruby-sleep` when both gems are present. They
 provide task-aware cooperative sleep when called from within a task, or
-blocking sleep when called outside task context.
+blocking sleep when called outside task context. The time of a sleep in
+a task is rounded up to ticks, which adds up to two ticks. The task then runs
+when its turn comes, later than that if another task has the CPU.
 
 ## Configuration
 
@@ -541,7 +543,7 @@ MRB_API mrb_value mrb_create_task(mrb_state *mrb, struct RProc *proc,
                                   mrb_value top_self);
 ```
 
-Creates a new task from a `RProc` object. The `name` should be a String or `mrb_nil_value()`, `priority` should be an Integer (0-255) or `mrb_nil_value()` for default priority (128), and `top_self` sets the task's self object (or `mrb_nil_value()` to use default).
+Creates a new task from a `RProc` object. The `name` should be a String or `mrb_nil_value()`, `priority` should be an Integer (0-255) or `mrb_nil_value()` for default priority (128), and `top_self` sets the task's self object (or `mrb_nil_value()` for the `self` of the block `proc` was made from, and the main object for a `proc` that is no block).
 
 ### Task Control API
 

@@ -10,6 +10,7 @@
 #include <mruby/opcode.h>
 #include <mruby/proc.h>
 #include <mruby/string.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "../include/mrc_ccontext.h"
@@ -19,6 +20,14 @@
 #include "../include/mrc_irep.h"
 #include "../include/mrc_parser_util.h"
 #include "../include/mrc_pool.h"
+
+/* This file goes through a dump and a load, but a host may cast an mrc_irep
+   to an mrb_irep. Both structs are in sight here, so the layout is checked
+   here. */
+mrb_static_assert(sizeof(mrc_irep) == sizeof(mrb_irep),
+                  "mrc_irep and mrb_irep must have the same size");
+mrb_static_assert(offsetof(mrc_irep, refcnt) == offsetof(mrb_irep, refcnt),
+                  "refcnt of mrc_irep and mrb_irep must be at the same offset");
 
 static void
 copy_context_to_mrc(mrc_ccontext *dst, const mrb_ccontext *src)
@@ -99,7 +108,7 @@ update_context_locals_from_irep(mrb_state *mrb, mrb_ccontext *c, mrc_ccontext *m
     if (name && len > 0) {
       /* a local variable name is no dynamic symbol, and nothing the
          symbol GC walks holds it once the proc that had it is gone */
-      mrb_sym sym = mrb_intern(mrb, name, (size_t)len);
+      mrb_sym sym = mrb_intern_code(mrb, name, (size_t)len);
       mrb_sym_pin(mrb, sym);
       c->syms[count++] = sym;
     }
@@ -171,7 +180,7 @@ parser_init(struct mrb_parser_state *p, mrb_state *mrb, mrb_ccontext *c)
   p->no_return_value = c ? c->no_return_value : FALSE;
   p->upper = c ? c->upper : NULL;
   if (c && c->filename) {
-    p->filename_sym = mrb_intern_cstr(mrb, c->filename);
+    p->filename_sym = mrb_intern_code(mrb, c->filename, strlen(c->filename));
   }
 }
 
@@ -454,7 +463,7 @@ MRB_API void
 mrb_parser_set_filename(struct mrb_parser_state *p, char const *filename)
 {
   if (!p || !filename) return;
-  p->filename_sym = mrb_intern_cstr(p->mrb, filename);
+  p->filename_sym = mrb_intern_code(p->mrb, filename, strlen(filename));
   if (p->cxt) {
     mrb_ccontext_filename(p->mrb, p->cxt, filename);
   }
@@ -745,7 +754,7 @@ mrb_parser_foreach_top_variable(mrb_state *mrb, struct mrb_parser_state *p, mrb_
     mrc_int len = 0;
     const char *name = mrc_sym_name_len(mc, irep->lv[i], &len);
     if (name && len > 0) {
-      mrb_sym sym = mrb_intern(mrb, name, (size_t)len);
+      mrb_sym sym = mrb_intern_code(mrb, name, (size_t)len);
       if (!func(mrb, sym, user)) return;
     }
   }
@@ -757,52 +766,15 @@ mrb_parser_foreach_top_variable(mrb_state *mrb, struct mrb_parser_state *p, mrb_
 struct mrb_insn_data
 mrb_decode_insn(const mrb_code *pc)
 {
-  struct mrb_insn_data data = { 0 };
-  if (pc == 0) return data;
-  data.addr = pc;
-  mrb_code insn = READ_B();
-  uint32_t a = 0;
-  uint16_t b = 0;
-  uint16_t c = 0;
+  struct mrc_insn_data d = mrc_decode_insn(pc);
+  struct mrb_insn_data data;
 
-  switch (insn) {
-#define OPCODE(i,x) case OP_ ## i: FETCH_ ## x (); break;
-#include <mruby/ops.h>
-#undef OPCODE
-  }
-  switch (insn) {
-  case OP_EXT1:
-    insn = READ_B();
-    switch (insn) {
-#define OPCODE(i,x) case OP_ ## i: FETCH_ ## x ## _1 (); break;
-#include <mruby/ops.h>
-#undef OPCODE
-    }
-    break;
-  case OP_EXT2:
-    insn = READ_B();
-    switch (insn) {
-#define OPCODE(i,x) case OP_ ## i: FETCH_ ## x ## _2 (); break;
-#include <mruby/ops.h>
-#undef OPCODE
-    }
-    break;
-  case OP_EXT3:
-    insn = READ_B();
-    switch (insn) {
-#define OPCODE(i,x) case OP_ ## i: FETCH_ ## x ## _3 (); break;
-#include <mruby/ops.h>
-#undef OPCODE
-    }
-    break;
-  default:
-    break;
-  }
-  data.insn = insn;
-  data.a = a;
-  data.b = b;
-  data.c = c;
-  data.next = pc;
+  data.insn = d.insn;
+  data.a = d.a;
+  data.b = d.b;
+  data.c = d.cc;
+  data.addr = d.addr;
+  data.next = d.next;
   return data;
 }
 

@@ -23,6 +23,66 @@ assert('GC heap region smaller than the alignment padding') do
   assert_equal 0, __gc_add_region_undersized
 end
 
+assert('mrb_gc_adjust_memory_usage C invariants') do
+  assert_equal 0, __gc_adjust_memory_usage_c_invariants
+end
+
+assert('a dfree that interns the name being interned gets the same symbol') do
+  assert_equal 0, __gc_intern_in_dfree
+end
+
+assert('mrb_gc_adjust_memory_usage reclaims unreachable RData including promoted old buffers') do
+  origin_thresh = GC.malloc_threshold
+  origin_mode = GC.generational_mode
+  origin_step = GC.step_ratio
+  begin
+    keep = Array.new(2000) { Object.new }
+    [true, false].each do |gen|
+      GC.generational_mode = gen
+      GC.step_ratio = 1000
+      GC.malloc_threshold = 4096
+      GC.start
+      __gc_ext_alloc_reset
+
+      # 128 wrappers are well below the ~2000-object gc_debt credit and the
+      # major-GC object threshold.  Holding `prev` across one iteration lets a
+      # subset of wrappers survive a minor GC into the old generation before
+      # becoming unreachable, exercising both minor/incremental steps and the
+      # live-external-bytes full-GC trigger.
+      prev = nil
+      128.times do
+        cur = __gc_ext_alloc_make(1024)
+        prev = cur
+        nil
+      end
+      prev = nil
+
+      assert_operator __gc_ext_alloc_freed, :>, 0
+      assert_operator __gc_ext_live_bytes, :<=, 4 * 4096
+    end
+    assert_equal 2000, keep.size
+  ensure
+    GC.step_ratio = origin_step
+    GC.malloc_threshold = origin_thresh
+    GC.generational_mode = origin_mode
+    GC.start
+  end
+end
+
+# Driven from C (mrbgems/mruby-test/gc.c), which can stop a collection in the
+# middle of its sweep.
+assert('an allocation that fails during a sweep loses no object') do
+  assert_equal 0, __gc_emergency_in_sweep(false)
+end
+
+assert('an allocation that fails during a sweep frees what became garbage since the mark') do
+  assert_equal 0, __gc_emergency_in_sweep(true)
+end
+
+assert('the symbol GC of a state does not depend on that of another one') do
+  assert_equal 0, __gc_symbols_of_two_states
+end
+
 assert('GC.interval_ratio=') do
   origin = GC.interval_ratio
   begin
@@ -161,6 +221,70 @@ assert('GC.malloc_threshold - byte pressure advances an incremental cycle') do
     GC.malloc_threshold = 1024
     40.times { "x" * 65536 }       # 2.6MB of buffers, 40 objects
     assert_true GC.stat[:malloc_increase] < 262144
+  ensure
+    GC.malloc_threshold = origin
+    GC.generational_mode = origin_mode
+  end
+end
+
+# The rise in `GC.stat[:live]` over the loops below counts the dead Strings
+# that wait for a collection.  With MRB_GC_STRESS none ever do.
+assert('GC.malloc_threshold - each crossing does more of an incremental cycle') do
+  origin = GC.malloc_threshold
+  origin_mode = GC.generational_mode
+  origin_ratio = GC.step_ratio
+  begin
+    GC.generational_mode = false
+    GC.step_ratio = 1              # 10 objects, so hundreds of steps for a cycle
+    GC.start
+    GC.malloc_threshold = 4096
+    live = GC.stat[:live]
+    200.times { "x" * 4096 }
+    assert_operator GC.stat[:live] - live, :<, 200
+  ensure
+    GC.malloc_threshold = origin
+    GC.step_ratio = origin_ratio
+    GC.generational_mode = origin_mode
+  end
+end
+
+assert('GC.malloc_threshold - frees buffers that became old') do
+  origin = GC.malloc_threshold
+  origin_mode = GC.generational_mode
+  begin
+    GC.generational_mode = true
+    GC.start
+    GC.malloc_threshold = 4096
+    live = GC.stat[:live]
+    size = live * 128              # one is more than 64 bytes for each object
+    s = nil
+    100.times { s = "x" * size }   # `s` is alive in each collection
+    assert_operator GC.stat[:live] - live, :<, 50
+  ensure
+    GC.malloc_threshold = origin
+    GC.generational_mode = origin_mode
+  end
+end
+
+assert('GC.malloc_threshold - buffers that die young start no major cycle') do
+  stress                           # MRB_GC_STRESS collects for each string
+  origin = GC.malloc_threshold
+  origin_mode = GC.generational_mode
+  begin
+    GC.generational_mode = true
+    keep = Array.new(30) { Array.new(1000) { [nil] } }
+    GC.start
+    GC.malloc_threshold = 4 << 20
+    live = GC.stat[:live]
+    peak = 0
+    200.times do                   # 100 MiB
+      32.times { "x" * 16384 }
+      peak = [peak, GC.stat[:live]].max
+    end
+    # A minor GC frees the 256 of a threshold. In a major one those of several
+    # thresholds wait for its end.
+    assert_operator peak - live, :<, 1500
+    assert_equal 30, keep.size
   ensure
     GC.malloc_threshold = origin
     GC.generational_mode = origin_mode
@@ -351,6 +475,29 @@ assert('OP_ENTER keeps the block alive while it lays out a short argument list')
     i += 1
   end
   assert_equal 0, bad
+end
+
+assert('OP_ENTER keeps the block alive while the GC arena grows for it') do
+  # The splat and the keywords go into the arena before the block does, and the
+  # optional parameters lie over the registers the block was passed in.  Only a
+  # build that collects on a realloc can tell, hence MRB_GC_STRESS.
+  def self.opt_rest_key(a = 1, b = 2, c = 3, d = 4, e = 5, *r, k: 0, &blk)
+    [blk, a, e, r, k]
+  end
+  empty = []
+
+  10.times do |room|
+    seen = nil
+    __gc_with_arena_room(room) do
+      seen = opt_rest_key(*empty, k: 6) { :block }
+      nil
+    end
+    # the helper does not call the block then
+    skip "the GC arena has a fixed size" if seen.nil?
+    assert_equal Proc, seen[0].class, "room for #{room}"
+    assert_equal :block, seen[0].call
+    assert_equal [1, 5, [], 6], seen[1..-1]
+  end
 end
 
 assert('OP_ADD does not retain an overflowed Integer in the GC arena') do

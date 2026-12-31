@@ -35,6 +35,51 @@ assert('Integer#*', '15.2.8.3.3') do
   assert_raise(TypeError){ 1*nil }
 end
 
+assert('Integer#** of zero to a negative power') do
+  skip unless Object.const_defined?(:Float)
+  assert_raise(ZeroDivisionError) { 0 ** -1 }
+end
+
+assert('Integer#** of a big Integer to a negative power') do
+  skip unless Object.const_defined?(:Float)
+  shift = 100
+  big = begin
+    1 << shift
+  rescue RangeError
+    skip "requires mruby-bigint"
+  end
+  assert_equal 2.0 ** -100, big ** -1
+end
+
+assert('Integer#** to a negative big Integer') do
+  skip unless Object.const_defined?(:Float)
+  shift = 100
+  big = begin
+    1 << shift
+  rescue RangeError
+    skip "requires mruby-bigint"
+  end
+  assert_raise(ZeroDivisionError) { 0 ** -big }
+  assert_equal 0.0, 2 ** -big
+  assert_equal 0.0, big ** -big
+  assert_equal 1.0, 1 ** -big
+  assert_equal 1.0, (-1) ** -big
+  assert_equal(-1.0, (-1) ** -(big + 1))
+end
+
+assert('Integer#** of a big Integer past the range of Float to -1') do
+  skip unless Object.const_defined?(:Float)
+  shift = 1e39.infinite? ? 128 : 1024
+  big = begin
+    1 << shift
+  rescue RangeError
+    skip "requires mruby-bigint"
+  end
+  # half of 2 ** -(shift - 1), which is still a Float
+  assert_equal 0.5 * 2.0 ** (1 - shift), big ** -1
+  assert_true big ** -1 > 0
+end
+
 assert('Integer#/', '15.2.8.3.4') do
   a = 2/1
   assert_equal 2, a
@@ -54,6 +99,30 @@ if Object.const_defined?(:Float)
     a = 6.quo(5)
     assert_equal 1.2, a
   end
+
+  assert('Integer#fdiv') do
+    assert_float(1.2, 6.fdiv(5))
+    assert_float(-3.0, 6.fdiv(-2.0))
+  end
+
+  assert('Integer#fdiv by zero') do
+    inf = 1.0 / 0
+    assert_equal inf, 3.fdiv(0)
+    assert_equal(-inf, -3.fdiv(0))
+    assert_equal(-inf, 3.fdiv(-0.0))
+    assert_true 0.fdiv(0).nan?
+  end
+end
+
+assert('Integer#fdiv rounds once') do
+  skip unless Object.const_defined?(:Float)
+  # not written as literals, which not every mrb_int holds
+  x, y = begin
+    ["3704010261027798901".to_i, "4628239782443872510".to_i]
+  rescue RangeError
+    skip "no Integer here is wide enough"
+  end
+  assert_equal 0.8003064739813355, x.fdiv(y)
 end
 
 assert('Integer#%', '15.2.8.3.5') do
@@ -291,6 +360,22 @@ assert('Integer#^', '15.2.8.3.11') do
   # ^ 0011 (3)
   # = 0110 (6)
   assert_equal 6, 5 ^ 3
+end
+
+assert('big Integer bitwise ops reject non-Integer operands') do
+  shift = 100
+  big = begin
+    1 << shift
+  rescue RangeError
+    skip "requires mruby-bigint"
+  end
+  assert_raise(TypeError) { big & :sym }
+  if Object.const_defined?(:Float)
+    assert_raise(TypeError) { big & 1.5 }
+    assert_raise(TypeError) { big | 1.5 }
+    assert_raise(TypeError) { big ^ 1.5 }
+  end
+  assert_raise(TypeError) { big & Rational(1, 2) } if Object.const_defined?(:Rational)
 end
 
 assert('Integer bitwise ops reject non-Integer operands') do
@@ -730,4 +815,57 @@ assert('Integer operators on two literals reach a redefinition') do
   i = 7
   i += 1
   assert_equal 8, i
+end
+
+assert('Integer#dup and #clone') do
+  # From some width on, which depends on the build, an Integer is boxed in an
+  # object, and that one was copied as 0.
+  [1, 29, 30, 31, 61, 62, 63].each do |k|
+    begin
+      n = (1 << (k - 1)) - 1 + (1 << (k - 1))
+      ints = [n, -n, -n - 1]
+    rescue RangeError
+      next
+    end
+    ints.each do |i|
+      assert_equal i, i.dup
+      assert_equal i, i.clone
+      assert_equal i.frozen?, i.dup.frozen?
+      assert_equal i + 1, i.dup + 1 if i < n
+    end
+  end
+end
+
+assert('Integer#upto and #downto as far as an Integer goes') do
+  # the greatest mrb_int of 32 and of 64 bits; a step past it overflows in a
+  # build without mruby-bigint, as the second does where mrb_int has 32
+  his = [0x7fffffff]
+  begin
+    his << (his[0] * 0x10000 + 0xffff) * 0x10000 + 0xffff
+  rescue RangeError
+  end
+  his.each do |hi|
+    a = []
+    assert_equal hi - 1, (hi - 1).upto(hi) { |i| a << i }
+    hi.upto(hi) { |i| a << i }
+    hi.upto(hi - 1) { |i| a << i }
+    assert_equal [hi - 1, hi, hi], a
+
+    lo = -hi - 1
+    a = []
+    assert_equal lo + 1, (lo + 1).downto(lo) { |i| a << i }
+    lo.downto(lo) { |i| a << i }
+    lo.downto(lo + 1) { |i| a << i }
+    assert_equal [lo + 1, lo, lo], a
+  end
+end
+
+assert('Integer#upto and #downto with a Float') do
+  skip unless Object.const_defined?(:Float)
+  a = []
+  1.upto(3.0) { |i| a << i }
+  1.upto(2.5) { |i| a << i }
+  3.downto(1.0) { |i| a << i }
+  2.downto(0.5) { |i| a << i }
+  assert_equal [1, 2, 3, 1, 2, 3, 2, 1, 2, 1], a
 end

@@ -27,9 +27,83 @@ assert('String#<=>', '15.2.10.5.1') do
   assert_nil 'a' <=> 1024
 end
 
+assert('String#<=> with an object that is not a string') do
+  c = Class.new do
+    def initialize(v); @v = v; end
+    def <=>(o); @v; end
+  end
+  assert_equal(-1, 'a' <=> c.new(1))
+  assert_equal(-1, 'a' <=> c.new(5))
+  assert_equal 1, 'a' <=> c.new(-7)
+  assert_equal 0, 'a' <=> c.new(0)
+  assert_nil 'a' <=> c.new(nil)
+  assert_raise(ArgumentError) { 'a' <=> c.new('x') }
+  assert_nil 'a' <=> nil
+  assert_nil 'a' <=> :a
+
+  assert_true 'a' < c.new(1)
+  assert_false 'a' > c.new(1)
+  assert_raise(ArgumentError) { 'a' < c.new(nil) }
+  z = c.new(1)
+  assert_equal ['a', z], [z, 'a'].sort
+
+  # only the sign counts
+  z = c.new(-2)
+  assert_equal [z, 'a'], ['a', z].sort
+  assert_equal [z, 'a'], [z, 'a'].sort
+  sign = Class.new { def >(o); true; end; def <(o); false; end }
+  assert_equal(-1, 'a' <=> c.new(sign.new))
+
+  back = Class.new { def <=>(o); o <=> self; end }
+  assert_nil 'a' <=> back.new
+
+  s = Class.new { def to_str; 'b'; end }
+  assert_equal(-1, 'a' <=> s.new)
+  assert_equal 1, 'c' <=> s.new
+end
+
 assert('String#==', '15.2.10.5.2') do
   assert_equal 'abc', 'abc'
   assert_not_equal 'abc', 'cba'
+end
+
+assert('String#== leaves the answer to an object that has to_str') do
+  name = Class.new do
+    def initialize(str) = @str = str
+    def to_str = raise("not to be called")
+    def ==(other) = @str == other
+  end
+
+  assert_true('a' == name.new('a'))
+  assert_false('a' == name.new('b'))
+  assert_false('a' != name.new('a'))
+  assert_true('a' === name.new('a'))
+  assert_true(Class.new(String).new('a') == name.new('a'))
+  assert_true([['a']] == [[name.new('a')]])
+  assert_equal(1, ['b', 'a'].index(name.new('a')))
+  assert_false('a'.eql?(name.new('a')))
+
+  # the answer is true or false, whatever the method gives
+  truthy = Class.new do
+    def to_str; end
+    def ==(other) = :yes
+  end
+  assert_same(true, 'a'.__send__(:==, truthy.new))
+
+  # without to_str the object is not asked
+  always = Class.new do
+    def ==(other) = true
+  end
+  assert_false('a' == always.new)
+  assert_nil(['a'].index(always.new))
+
+  # an object that asks the string back does not recurse without end
+  back = Class.new do
+    def to_str; end
+    def ==(other) = other == self
+  end
+  assert_false('a' == back.new)
+  assert_nil(['a'].index(back.new))
 end
 
 # 'String#=~', '15.2.10.5.3' will be tested in mrbgems.
@@ -679,6 +753,40 @@ assert('String case conversion - ASCII only') do
   assert_equal [195, 65, 66, 67], "\xC3ABC".upcase.bytes
 end unless UNICODECASE
 
+assert('String case conversion - :ascii') do
+  # Asked for ASCII, every build answers the same: the characters above it
+  # stand as they were, whatever case Unicode gives them.
+  assert_equal 'Äb', 'ÄB'.downcase(:ascii)
+  assert_equal 'äßB', 'äßb'.upcase(:ascii)
+  assert_equal 'äÖb', 'äÖB'.capitalize(:ascii)
+  assert_equal 'AbÖ', 'aBÖ'.capitalize(:ascii)
+  assert_equal 'abc', 'ABC'.downcase(:ascii)
+  assert_equal '', ''.upcase(:ascii)
+
+  s = 'ÄB'
+  assert_same s, s.downcase!(:ascii)
+  assert_equal 'Äb', s
+  assert_nil s.downcase!(:ascii)
+  assert_nil 'ä'.upcase!(:ascii)
+  assert_nil 'äÖ'.capitalize!(:ascii)
+
+  # No character is read, so bytes that spell none are handed back.
+  assert_equal [195, 97, 98, 99], "\xC3ABC".downcase(:ascii).bytes
+  assert_equal [195, 65, 66, 67], "\xC3abc".upcase(:ascii).bytes
+
+  assert_raise(FrozenError) { 'AB'.freeze.downcase!(:ascii) }
+end
+
+assert('String case conversion - an option that is not :ascii') do
+  [:upcase, :downcase, :capitalize, :upcase!, :downcase!, :capitalize!].each do |m|
+    [:bogus, 'ascii', nil].each do |opt|
+      assert_raise_with_message(ArgumentError, 'invalid option') { 'aB'.__send__(m, opt) }
+    end
+    assert_raise(ArgumentError) { 'aB'.__send__(m, :ascii, :ascii) }
+    assert_raise(ArgumentError) { 'aB'.__send__(m, ascii: true) }
+  end
+end
+
 assert('String#chomp', '15.2.10.5.9') do
   a = 'abc'.chomp
   b = ''.chomp
@@ -695,6 +803,16 @@ assert('String#chomp', '15.2.10.5.9') do
   assert_equal "abc\n", d
   assert_equal 'abc', e
   assert_equal "abc\n", f
+end
+
+assert('String#chomp and String#chomp! leave the newline for a nil separator') do
+  str = "abc\n"
+  copy = str.chomp(nil)
+  assert_equal "abc\n", copy
+  assert_not_same str, copy
+  assert_nil str.chomp!(nil)
+  assert_equal "abc\n", str
+  assert_raise(FrozenError) { str.freeze.chomp!(nil) }
 end
 
 assert('String#chomp does not cut inside a character') do
@@ -830,6 +948,46 @@ assert('String#each_line', '15.2.10.5.15') do
     n_list << line
   end
   assert_equal ["first li", "ne\nsecond li", "ne\nthird li", "ne"], n_list
+
+  # paragraph mode: the newlines after "\n\n" are skipped
+  n_list.clear
+  "a\n\n\nb\n\nc".each_line("") { |line| n_list << line }
+  assert_equal ["a\n\n", "b\n\n", "c"], n_list
+
+  # paragraph mode: a line break is "\n" or "\r\n", and a CR alone is not one
+  paragraphs = Proc.new do |str|
+    list = []
+    str.each_line("") { |line| list << line }
+    list
+  end
+  assert_equal ["a\r\n\r\n", "b"], paragraphs.call("a\r\n\r\nb")
+  assert_equal ["a\r\n\n", "b"], paragraphs.call("a\r\n\nb")
+  assert_equal ["a\n\r\n", "b"], paragraphs.call("a\n\r\nb")
+  assert_equal ["a\r\n\r\n", "b\n\n", "c"], paragraphs.call("a\r\n\r\n\r\nb\n\nc")
+  assert_equal ["a\r\n\r\n", "\rb"], paragraphs.call("a\r\n\r\n\rb")
+  assert_equal ["a\n\rb"], paragraphs.call("a\n\rb")
+  assert_equal ["a\r\nb"], paragraphs.call("a\r\nb")
+  assert_equal ["\n\n", "a"], paragraphs.call("\n\na")
+  assert_equal ["\n"], paragraphs.call("\n")
+end
+
+assert('String#each_line with chomp') do
+  # a block, not to_a: the core tests have no Enumerator
+  lines = Proc.new do |str, *args|
+    list = []
+    str.each_line(*args, chomp: true) { |line| list << line }
+    list
+  end
+  assert_equal ["a", "b", "c"], lines.call("a\nb\r\nc\n")
+  assert_equal ["a", "b", "c"], lines.call("a,b,c", ",")
+  assert_equal ["a", "b", "c"], lines.call("a\n\n\nb\n\nc", "")
+  assert_equal ["a", "b", "c"], lines.call("a\r\n\r\n\r\nb\n\nc", "")
+  assert_equal ["a", "b"], lines.call("a\r\n\nb", "")
+  assert_equal ["", "a"], lines.call("\n\na", "")
+  assert_equal ["a\nb"], lines.call("a\nb", nil)
+  assert_equal ["a", "b"], lines.call("a\r\nb", "\r\n")
+  # a CR alone ends no line
+  assert_equal ["a\r"], lines.call("a\r")
 end
 
 assert('String#empty?', '15.2.10.5.16') do
@@ -871,6 +1029,17 @@ assert('String#gsub with backslash') do
   assert_equal 'ab<ab>cd<abXcd>ef', s.gsub('X', '<\\`>')
   assert_equal 'ab<cdXef>cd<ef>ef', s.gsub('X', '<\\\'>')
 end
+
+assert('String#gsub with multibyte characters') do
+  assert_equal 'xいxう',      'あいあう'.gsub('あ', 'x')
+  assert_equal 'あ×い×う',    'あZいZう'.gsub('Z', '×')
+  assert_equal '<あ>い<あ>',  'あいあ'.gsub('あ') { |w| "<#{w}>" }
+end
+
+assert('String#gsub with an empty pattern steps by character') do
+  assert_equal '.あ.b.い.', 'あbい'.gsub('', '.')
+  assert_equal '.', ''.gsub('', '.')
+end if UTF8STRING
 
 assert('String#gsub!', '15.2.10.5.19') do
   a = 'abcabc'
@@ -941,6 +1110,31 @@ assert('String#initialize', '15.2.10.5.23') do
 
   a.__send__(:initialize,'abcdefghijklmnopqrstuvwxyz')
   assert_equal 'abcdefghijklmnopqrstuvwxyz', a
+end
+
+assert('String.new with capacity:') do
+  assert_equal "", String.new(capacity: 1024)
+  assert_equal "abc", String.new("abc", capacity: 1)
+  assert_equal "", String.new(capacity: -1)
+  # []= and setbyte, not <<: the core tests have no mruby-string-ext
+  s = String.new("abc", capacity: 1024)
+  s[3, 0] = "d" * 100
+  assert_equal "abc" + "d" * 100, s
+  # the source string is left as it was
+  src = "x" * 40
+  s = String.new(src, capacity: 100)
+  s.setbyte(0, 121) # 121 == "y"
+  s[40, 0] = "y"
+  assert_equal "x" * 40, src
+  assert_equal "y" + "x" * 39 + "y", s
+  assert_raise(TypeError) { String.new(capacity: nil) }
+  assert_raise(TypeError) { String.new(capacity: "1") }
+  assert_raise(ArgumentError) { String.new("abc", foo: 1) }
+end
+
+assert('String.new with encoding: is an unknown keyword without mruby-encoding') do
+  skip "mruby-encoding is in this build" if "".respond_to?(:force_encoding)
+  assert_raise(ArgumentError) { String.new("abc", encoding: "BINARY") }
 end
 
 assert('String#initialize_copy', '15.2.10.5.24') do
@@ -1405,6 +1599,32 @@ assert('String#split', '15.2.10.5.35') do
   assert_equal ['a', 'b', 'c'], 'abc'.split("")
 end
 
+assert('String#split with a block') do
+  str = "a,b,,c,"
+  got = []
+  assert_same str, str.split(",") { |s| got << s }
+  assert_equal ["a", "b", "", "c"], got
+  got = []
+  str.split(",", -1) { |s| got << s }
+  assert_equal ["a", "b", "", "c", ""], got
+  assert_equal "b", str.split(",") { |s| break s if s == "b" }
+  str.split(",", 1) { |s| s.replace("z") }
+  assert_equal "a,b,,c,", str
+end
+
+assert('String#split with a limit of 1 gives a new string') do
+  str = "a,b"
+  str.split(",", 1)[0].replace("z")
+  assert_equal "a,b", str
+  # long enough to share its buffer
+  str = "a" * 100
+  got = str.split(",", 1)[0]
+  got[0] = "z"
+  assert_equal "a" * 100, str
+  str[1] = "y"
+  assert_equal "z" + "a" * 99, got
+end
+
 assert('String#split(UTF-8)', '15.2.10.5.35') do
   got = "こんにちは世界!".split('')
   assert_equal ['こ', 'ん', 'に', 'ち', 'は', '世', '界', '!'], got
@@ -1437,6 +1657,15 @@ assert('String#sub with backslash') do
   assert_equal 'ab<cdXef>cdXef', s.sub('X', '<\\\'>')
 end
 
+assert('String#sub with multibyte characters') do
+  assert_equal 'あxう',       'あいう'.sub('い', 'x')
+  assert_equal 'あいx',       'あいう'.sub('う', 'x')
+  assert_equal 'あ×いZ',      'あZいZ'.sub('Z', '×')
+  assert_equal 'あ<い>う',    'あいう'.sub('い') { |w| "<#{w}>" }
+  assert_equal 'あ[あ|い|う]う', 'あいう'.sub('い', '[\\`|\\&|\\\']')
+  assert_equal '.あい',       'あい'.sub('', '.')
+end
+
 assert('String#sub!', '15.2.10.5.37') do
   a = 'abcabc'
   a.sub!('b', 'B')
@@ -1460,6 +1689,8 @@ assert('String#to_f', '15.2.10.5.38') do
   assert_operator(123.0, :eql?, '1_2_3'.to_f)
   assert_operator(68.0, :eql?, '68_'.to_f)
   assert_operator(68.0, :eql?, '68._7'.to_f)
+  assert_operator(1.0, :eql?, '1_.5'.to_f)
+  assert_operator(1.0, :eql?, '1_e2'.to_f)
   assert_operator(68.7, :eql?, '68.7_'.to_f)
   assert_operator(68.7, :eql?, '68.7_ '.to_f)
   assert_operator(6.0, :eql?, '6 8.7'.to_f)
@@ -1516,6 +1747,21 @@ assert('String#to_f on a shared substring', '#7846') do
   assert_operator(12.5, :eql?, ('12.5, ' + 'x' * 500).to_f)
   assert_operator(12.5, :eql?, ("12.5\t" + 'x' * 500).to_f)
   assert_operator(12.5, :eql?, "12.5\0extra".to_f)
+end if Object.const_defined?(:Float)
+
+assert('String#to_f ends the number at a second point') do
+  assert_equal 1.0, '1.00000000000000011102.9'.to_f
+  assert_equal 1.0, '1.00000000000000011102'.to_f
+end if Object.const_defined?(:Float)
+
+assert('String#to_f reads digits past the 19th') do
+  skip "built with MRB_NO_EXACT_FLOAT_CONV" unless Mrbtest::EXACT_FLOAT_CONV
+  skip if 1e39.infinite?
+  # halfway between two Floats, and next to it
+  assert_equal 9007199254740992.0, '9007199254740993.00000000000000000000'.to_f
+  assert_equal 9007199254740994.0, '9007199254740993.00000000000000000001'.to_f
+  assert_equal 18446744073709551616.0, '18446744073709553664'.to_f
+  assert_equal 18446744073709555712.0, '18446744073709553665'.to_f
 end if Object.const_defined?(:Float)
 
 assert('String#to_i', '15.2.10.5.39') do
@@ -1852,6 +2098,11 @@ assert('String#bytesplice') do
 
   # check the negative length
   assert_raise(IndexError) { "0123456789".bytesplice(3, -4, "ab") }
+
+  # a Range outside the receiver or replacement raises RangeError
+  assert_raise(RangeError) { "a".bytesplice(7..7, "") }
+  assert_raise(RangeError) { "a".bytesplice(-6..3, "") }
+  assert_raise(RangeError) { "a".bytesplice(0..0, "b", 7..7) }
 
   # with an empty string
   assert_equal "012789", "0123456789".bytesplice(3, 4, "")

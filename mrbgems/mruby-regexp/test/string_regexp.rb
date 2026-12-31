@@ -1742,3 +1742,18 @@ assert("String#sub/gsub/sub!/gsub!, start_with?, Regexp.union, and MatchData tai
   assert_equal [0, 8], dup_md.offset(0)
   assert_equal [7, 8], dup_md.offset(8)
 end
+
+assert('String#split by a pattern with a block') do
+  str = "a,b,,c,"
+  got = []
+  assert_same str, str.split(/,/) { |s| got << s }
+  assert_equal ["a", "b", "", "c"], got
+  got = []
+  str.split(/(,)/, 2) { |s| got << s }
+  assert_equal ["a", ",", "b,,c,"], got
+  assert_equal "b", str.split(/,/) { |s| break s if s == "b" }
+  str.split(/,/, 1) { |s| s.replace("z") }
+  assert_equal "a,b,,c,", str
+  str.split(/,/, 1)[0].replace("z")
+  assert_equal "a,b,,c,", str
+end

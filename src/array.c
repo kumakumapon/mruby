@@ -229,9 +229,10 @@ mrb_ary_modify(mrb_state *mrb, struct RArray* a)
   ary_modify(mrb, a);
 }
 
-/* Converts array to shared representation for copy-on-write semantics */
+/* Converts array to shared representation for copy-on-write semantics.
+   With `shrink`, the buffer is cut down to the elements it holds. */
 static void
-ary_make_shared(mrb_state *mrb, struct RArray *a)
+ary_make_shared(mrb_state *mrb, struct RArray *a, mrb_bool shrink)
 {
   if (!ARY_SHARED_P(a) && !ARY_EMBED_P(a)) {
     mrb_shared_array *shared = (mrb_shared_array*)mrb_malloc(mrb, sizeof(mrb_shared_array));
@@ -239,7 +240,7 @@ ary_make_shared(mrb_state *mrb, struct RArray *a)
     mrb_int len = a->as.heap.len;
 
     shared->refcnt = 1;
-    if (a->as.heap.aux.capa > len) {
+    if (shrink && a->as.heap.aux.capa > len) {
       /* Shrink to fit.  `len` can be zero here: a heap array emptied by
          `pop` keeps the capacity it grew to, and mrb_ary_make_shared_copy()
          brings such an array through.  mrb_realloc() with a size of zero
@@ -251,6 +252,7 @@ ary_make_shared(mrb_state *mrb, struct RArray *a)
     }
     else {
       shared->ptr = ptr;
+      len = a->as.heap.aux.capa;
     }
     shared->len = len;
     a->as.heap.aux.shared = shared;
@@ -280,7 +282,7 @@ mrb_ary_make_shared_copy(mrb_state *mrb, mrb_value ary)
 
   // Make original array shared if not already
   if (!ARY_SHARED_P(orig)) {
-    ary_make_shared(mrb, orig);
+    ary_make_shared(mrb, orig, TRUE);
   }
 
   // Create new array that shares the buffer
@@ -341,6 +343,32 @@ ary_expand_capa(mrb_state *mrb, struct RArray *a, mrb_int len)
 
     a->as.heap.aux.capa = capa;
     a->as.heap.ptr = expanded_ptr;
+  }
+}
+
+/* Prepares array for `n` more elements at its end. An array that `shift` made
+   shared takes them where it is, as long as nobody else reads the buffer and
+   there is room behind the elements: a copy for each push would make a queue
+   slow. The copy is still made when most of the buffer is not in use. */
+static void
+ary_modify_tail(mrb_state *mrb, struct RArray *a, mrb_int n)
+{
+  if (ARY_SHARED_P(a)) {
+    const mrb_shared_array *shared = a->as.heap.aux.shared;
+    mrb_int len = a->as.heap.len;
+
+    /* an empty array may have no buffer at all */
+    if (shared->refcnt == 1 && shared->ptr
+        && shared->len - (a->as.heap.ptr - shared->ptr) - len >= n
+        && (shared->len - 1) / ARY_SHRINK_RATIO < len) {
+      ary_modify_check(mrb, a);
+      return;
+    }
+  }
+  ary_modify(mrb, a);
+  n += ARY_LEN(a);
+  if (ARY_CAPA(a) < n) {
+    ary_expand_capa(mrb, a, n);
   }
 }
 
@@ -522,15 +550,10 @@ ary_concat(mrb_state *mrb, struct RArray *a, struct RArray *a2)
 
   mrb_int len2 = ARY_LEN(a2);
   ary_check_too_big(mrb, len2, len);
-  ary_modify(mrb, a);
-
-  mrb_int newlen = len + len2;
-  if (ARY_CAPA(a) < newlen) {
-    ary_expand_capa(mrb, a, newlen);
-  }
+  ary_modify_tail(mrb, a, len2);
   array_copy(ARY_PTR(a)+len, ARY_PTR(a2), len2);
   mrb_write_barrier(mrb, (struct RBasic*)a);
-  ARY_SET_LEN(a, newlen);
+  ARY_SET_LEN(a, len + len2);
 }
 
 /**
@@ -571,8 +594,19 @@ mrb_ary_concat_m(mrb_state *mrb, mrb_value self)
   for (int i=0; i<len; i++) {
     mrb_ensure_array_type(mrb, args[i]);
   }
-  for (int i=0; i<len; i++) {
-    mrb_ary_concat(mrb, self, args[i]);
+  if (len == 0) {
+    ary_modify_check(mrb, mrb_ary_ptr(self));
+  }
+  else if (len == 1) {
+    mrb_ary_concat(mrb, self, args[0]);
+  }
+  else {
+    /* collect them first; `self` can be among them, and is added as it was */
+    mrb_value ary = mrb_ary_new(mrb);
+    for (int i=0; i<len; i++) {
+      mrb_ary_concat(mrb, ary, args[i]);
+    }
+    mrb_ary_concat(mrb, self, ary);
   }
   return self;
 }
@@ -639,7 +673,7 @@ ary_replace(mrb_state *mrb, struct RArray *a, struct RArray *b)
     return;
   }
   if (len > ARY_REPLACE_SHARED_MIN) {
-    ary_make_shared(mrb, b);
+    ary_make_shared(mrb, b, TRUE);
     goto shared_b;
   }
   if (ARY_CAPA(a) < len)
@@ -833,12 +867,32 @@ mrb_ary_push(mrb_state *mrb, mrb_value ary, mrb_value elem)
   struct RArray *a = mrb_ary_ptr(ary);
   mrb_int len = ARY_LEN(a);
 
-  ary_modify(mrb, a);
-  if (len == ARY_CAPA(a))
-    ary_expand_capa(mrb, a, len + 1);
+  if (ARY_SHARED_P(a)) {
+    ary_modify_tail(mrb, a, 1);
+  }
+  else {
+    ary_modify_check(mrb, a);
+    if (len == ARY_CAPA(a))
+      ary_expand_capa(mrb, a, len + 1);
+  }
   ARY_PTR(a)[len] = elem;
   ARY_SET_LEN(a, len+1);
   mrb_field_write_barrier_value(mrb, (struct RBasic*)a, elem);
+}
+
+/* The arguments of a method that stores all of them, such as Array#push.
+   Keywords make the last one, a hash. mrb_get_argc() does not count them, so
+   mrb_get_args() gathers them; it is slower, and only called for keywords. */
+static mrb_int
+ary_get_items(mrb_state *mrb, const mrb_value **argv)
+{
+  if (mrb->c->ci->kw) {
+    mrb_int argc;
+    mrb_get_args(mrb, "*!", argv, &argc);
+    return argc;
+  }
+  *argv = mrb_get_argv(mrb);
+  return mrb_get_argc(mrb);
 }
 
 /*
@@ -861,21 +915,17 @@ mrb_ary_push(mrb_state *mrb, mrb_value ary, mrb_value elem)
 static mrb_value
 mrb_ary_push_m(mrb_state *mrb, mrb_value self)
 {
-  mrb_int argc = mrb_get_argc(mrb);
+  const mrb_value *argv;
+  mrb_int argc = ary_get_items(mrb, &argv);
   if (argc == 1) {
-    mrb_ary_push(mrb, self, mrb_get_argv(mrb)[0]);
+    mrb_ary_push(mrb, self, argv[0]);
     return self;
   }
   struct RArray *a = mrb_ary_ptr(self);
   mrb_int len = ARY_LEN(a);
-  mrb_int len2 = len + argc;
-  ary_modify(mrb, a);
-  if (ARY_CAPA(a) < len2) {
-    ary_expand_capa(mrb, a, len2);
-  }
-  const mrb_value *argv = mrb_get_argv(mrb);
+  ary_modify_tail(mrb, a, argc);
   array_copy(ARY_PTR(a)+len, argv, argc);
-  ARY_SET_LEN(a, len2);
+  ARY_SET_LEN(a, len + argc);
   while (argc--) {
     mrb_field_write_barrier_value(mrb, (struct RBasic*)a, *argv);
     argv++;
@@ -903,6 +953,42 @@ mrb_ary_pop(mrb_state *mrb, mrb_value ary)
   if (len == 0) return mrb_nil_value();
   ARY_SET_LEN(a, len-1);
   return ARY_PTR(a)[len-1];
+}
+
+/*
+ *  call-seq:
+ *     array.pop    -> obj or nil
+ *     array.pop(n) -> new_array
+ *
+ *  Removes and returns the last element of the array, or nil when it is
+ *  empty. With n, removes the last n elements and returns them in a new
+ *  array, in their order; all of them when the array has fewer.
+ *
+ *     a = [1, 2, 3, 4]
+ *     a.pop     #=> 4
+ *     a.pop(2)  #=> [2, 3]
+ *     a         #=> [1]
+ */
+static mrb_value
+mrb_ary_pop_m(mrb_state *mrb, mrb_value self)
+{
+  if (mrb_get_argc(mrb) == 0) {
+    return mrb_ary_pop(mrb, self);
+  }
+
+  mrb_int n = mrb_as_int(mrb, mrb_get_arg1(mrb));
+  struct RArray *a = mrb_ary_ptr(self);
+  mrb_int len = ARY_LEN(a);
+
+  ary_modify_check(mrb, a);
+  if (n < 0) mrb_raise(mrb, E_ARGUMENT_ERROR, "negative array size");
+  if (n > len) n = len;
+  /* an empty array may have no buffer (MRB_ARY_NO_EMBED): no pointer
+     arithmetic on NULL */
+  if (n == 0) return mrb_ary_new(mrb);
+  mrb_value val = mrb_ary_new_from_values(mrb, n, ARY_PTR(a)+len-n);
+  ARY_SET_LEN(a, len-n);
+  return val;
 }
 
 #define ARY_SHIFT_SHARED_MIN 10
@@ -933,7 +1019,7 @@ mrb_ary_shift(mrb_state *mrb, mrb_value self)
     return a->as.heap.ptr[-1];
   }
   else if (len > ARY_SHIFT_SHARED_MIN) {
-    ary_make_shared(mrb, a);
+    ary_make_shared(mrb, a, FALSE);
     goto L_SHIFT;
   }
   else {
@@ -984,8 +1070,8 @@ mrb_ary_shift_m(mrb_state *mrb, mrb_value self)
   mrb_int len = ARY_LEN(a);
 
   ary_modify_check(mrb, a);
-  if (len == 0 || n == 0) return mrb_ary_new(mrb);
   if (n < 0) mrb_raise(mrb, E_ARGUMENT_ERROR, "negative array shift");
+  if (len == 0 || n == 0) return mrb_ary_new(mrb);
   if (n > len) n = len;
   mrb_value val = mrb_ary_new_from_values(mrb, n, ARY_PTR(a));
   if (ARY_SHARED_P(a)) {
@@ -995,7 +1081,7 @@ mrb_ary_shift_m(mrb_state *mrb, mrb_value self)
     return val;
   }
   if (len > ARY_SHIFT_SHARED_MIN) {
-    ary_make_shared(mrb, a);
+    ary_make_shared(mrb, a, FALSE);
     goto L_SHIFT;
   }
   else if (len == n) {
@@ -1013,6 +1099,9 @@ mrb_ary_shift_m(mrb_state *mrb, mrb_value self)
   }
   return val;
 }
+
+/* moving fewer elements is faster than making the array a shared one */
+#define ARY_UNSHIFT_SHARED_MIN 64
 
 MRB_API mrb_value
 mrb_ary_unshift_values(mrb_state *mrb, mrb_value self,
@@ -1039,14 +1128,25 @@ mrb_ary_unshift_values(mrb_state *mrb, mrb_value self,
     ptr = a->as.heap.ptr;
   }
   else {
-    mrb_bool same = argv == ARY_PTR(a);
+    /* more elements than `a` has are those of another array, which shares the
+       buffer and keeps it */
+    mrb_bool same = argv == ARY_PTR(a) && argc <= len;
+    mrb_int room = 0;
     ary_modify(mrb, a);
     if (ARY_CAPA(a) < len + argc)
       ary_expand_capa(mrb, a, len + argc);
-    ptr = ARY_PTR(a);
-    value_move(ptr + argc, ptr, len);
+    if (len > ARY_UNSHIFT_SHARED_MIN) {
+      /* Most of the free space goes to the front, for the next calls. As after
+         `shift`, a shared array is what can start behind its buffer. */
+      room = ARY_CAPA(a) - len - argc;
+      room -= room / 16;
+      if (room > 0) ary_make_shared(mrb, a, FALSE);
+    }
+    ptr = ARY_PTR(a) + room;
+    value_move(ptr + argc, ptr - room, len);
+    if (room > 0) a->as.heap.ptr = ptr;
     if (same)
-      argv = ptr;
+      argv = ptr + argc;
   }
   array_copy(ptr, argv, argc);
   ARY_SET_LEN(a, len + argc);
@@ -1097,7 +1197,9 @@ mrb_ary_unshift(mrb_state *mrb, mrb_value self, mrb_value item)
 static mrb_value
 mrb_ary_unshift_m(mrb_state *mrb, mrb_value self)
 {
-  return mrb_ary_unshift_values(mrb, self, mrb_get_argc(mrb), mrb_get_argv(mrb));
+  const mrb_value *argv;
+  mrb_int argc = ary_get_items(mrb, &argv);
+  return mrb_ary_unshift_values(mrb, self, argc, argv);
 }
 
 /**
@@ -1283,10 +1385,12 @@ ary_subseq(mrb_state *mrb, struct RArray *a, mrb_int beg, mrb_int len)
 {
   struct RArray *b;
 
-  if (!ARY_SHARED_P(a) && len <= ARY_SHIFT_SHARED_MIN) {
+  /* also of a shared array: with a second reference to the buffer the next
+     push or unshift had to copy all of it */
+  if (len <= ARY_SHIFT_SHARED_MIN) {
     return mrb_ary_new_from_values(mrb, len, ARY_PTR(a)+beg);
   }
-  ary_make_shared(mrb, a);
+  ary_make_shared(mrb, a, TRUE);
   b = MRB_OBJ_ALLOC(mrb, MRB_TT_ARRAY, mrb->array_class);
   b->as.heap.ptr = a->as.heap.ptr + beg;
   b->as.heap.len = len;
@@ -1443,12 +1547,13 @@ mrb_ary_aget(mrb_state *mrb, mrb_value self)
 static mrb_value
 mrb_ary_aset(mrb_state *mrb, mrb_value self)
 {
-  mrb_value v1, v2, v3;
+  mrb_value v1, v3;
 
   if (mrb_get_argc(mrb) == 2) {
     mrb_int i, len;
     const mrb_value *vs = mrb_get_argv(mrb);
-    v1 = vs[0]; v2 = vs[1];
+    mrb_value v2 = vs[1];
+    v1 = vs[0];
 
     /* a[n..m] = v */
     switch (mrb_range_beg_len(mrb, v1, &i, &len, RARRAY_LEN(self), FALSE)) {
@@ -1465,9 +1570,11 @@ mrb_ary_aset(mrb_state *mrb, mrb_value self)
     return v2;
   }
 
-  mrb_get_args(mrb, "ooo", &v1, &v2, &v3);
-  /* a[n,m] = v */
-  mrb_ary_splice(mrb, self, aget_index(mrb, v1), aget_index(mrb, v2), v3);
+  /* a[n,m] = v; aget_index() converts the first argument only, so the length
+     is asked of mrb_get_args(), as mrb_ary_aget() does */
+  mrb_int len;
+  mrb_get_args(mrb, "oio", &v1, &len, &v3);
+  mrb_ary_splice(mrb, self, aget_index(mrb, v1), len, v3);
   return v3;
 }
 
@@ -1608,12 +1715,14 @@ static mrb_value
 mrb_ary_index_m(mrb_state *mrb, mrb_value self)
 {
   mrb_value obj, blk;
+  mrb_int argc = mrb_get_args(mrb, "|o&", &obj, &blk);
 
-  if (mrb_get_args(mrb, "|o&", &obj, &blk) == 0 && mrb_nil_p(blk)) {
+  if (argc == 0 && mrb_nil_p(blk)) {
     return mrb_funcall_argv1(mrb, self, MRB_SYM(to_enum), mrb_symbol_value(MRB_SYM(index)));
   }
 
-  if (mrb_nil_p(blk)) {
+  /* a block given along with an argument is not used */
+  if (argc > 0) {
     for (mrb_int i = 0; i < RARRAY_LEN(self); i++) {
       if (mrb_equal(mrb, RARRAY_PTR(self)[i], obj)) {
         return mrb_int_value(mrb, i);
@@ -1650,13 +1759,15 @@ static mrb_value
 mrb_ary_rindex_m(mrb_state *mrb, mrb_value self)
 {
   mrb_value obj, blk;
+  mrb_int argc = mrb_get_args(mrb, "|o&", &obj, &blk);
 
-  if (mrb_get_args(mrb, "|o&", &obj, &blk) == 0 && mrb_nil_p(blk)) {
+  if (argc == 0 && mrb_nil_p(blk)) {
     return mrb_funcall_argv1(mrb, self, MRB_SYM(to_enum), mrb_symbol_value(MRB_SYM(rindex)));
   }
 
   for (mrb_int i = RARRAY_LEN(self) - 1; i >= 0; i--) {
-    if (mrb_nil_p(blk)) {
+    /* a block given along with an argument is not used */
+    if (argc > 0) {
       if (mrb_equal(mrb, RARRAY_PTR(self)[i], obj)) {
       return mrb_int_value(mrb, i);
       }
@@ -1827,6 +1938,7 @@ join_ary(mrb_state *mrb, mrb_value ary, mrb_value sep)
   mrb_ary_ptr(stack)->c = NULL; /* hide from ObjectSpace.each_object */
   mrb_str_ptr(result)->c = NULL; /* and the string under construction */
   mrb_ary_push(mrb, stack, ary);
+  int ai = mrb_gc_arena_save(mrb);
   for (;;) {
     while (idx < RARRAY_LEN(ary)) {
       mrb_value val = RARRAY_PTR(ary)[idx];
@@ -1878,6 +1990,7 @@ join_ary(mrb_state *mrb, mrb_value ary, mrb_value sep)
       else {
         mrb_str_cat_str(mrb, result, val);
       }
+      mrb_gc_arena_restore(mrb, ai);
     }
 
     mrb_ary_pop(mrb, stack);    /* the array just walked */
@@ -1983,11 +2096,24 @@ ary_eq(mrb_state *mrb, mrb_value ary1, mrb_value ary2)
  *  of elements and if each element is equal to (according to
  *  Object.==) the corresponding element in the other array.
  *
+ *  An _other_ that is not an array but has `to_ary` is asked
+ *  `other == array` instead; `to_ary` itself is not called.
+ *
  */
 static mrb_value
 mrb_ary_eq(mrb_state *mrb, mrb_value ary1)
 {
   mrb_value ary2 = mrb_get_arg1(mrb);
+
+  if (!mrb_array_p(ary2)) {
+    if (!mrb_respond_to(mrb, ary2, MRB_SYM(to_ary))) return mrb_false_value();
+    /* when that `==` asks the array back, the pair is not equal */
+    if (MRB_RECURSIVE_BINARY_FUNC_P(mrb, MRB_OPSYM(eq), ary1, ary2)) {
+      return mrb_false_value();
+    }
+    return mrb_bool_value(mrb_equal(mrb, ary2, ary1));
+  }
+
   mrb_int n = ary_eq(mrb, ary1, ary2);
 
   if (n == 1) return mrb_true_value();
@@ -2000,7 +2126,8 @@ mrb_ary_eq(mrb_state *mrb, mrb_value ary1)
   }
 
   int ai = mrb_gc_arena_save(mrb);
-  for (mrb_int i=0; i<RARRAY_LEN(ary1); i++) {
+  mrb_int len = RARRAY_LEN(ary1);
+  for (mrb_int i=0; i<len; i++) {
     /* `OP_EQ` takes two values for equal where they are the same object and
        dispatches `==` only after, and so does the search `#index` and
        `#delete` make. The same pair of steps is written out here rather than
@@ -2011,6 +2138,8 @@ mrb_ary_eq(mrb_state *mrb, mrb_value ary1)
     if (!mrb_obj_eq(mrb, a, b)) {
       mrb_value eq = mrb_funcall_argv1(mrb, a, MRB_OPSYM(eq), b);
       if (!mrb_test(eq)) return mrb_false_value();
+      len = RARRAY_LEN(ary1);
+      if (len != RARRAY_LEN(ary2)) return mrb_false_value();
     }
     mrb_gc_arena_restore(mrb, ai);
   }
@@ -2071,12 +2200,19 @@ mrb_ary_cmp(mrb_state *mrb, mrb_value ary1)
   if (mrb_obj_equal(mrb, ary1, ary2)) return mrb_fixnum_value(0);
   if (!mrb_array_p(ary2)) return mrb_nil_value();
 
-  for (mrb_int i=0; i<RARRAY_LEN(ary1) && i<RARRAY_LEN(ary2); i++) {
-    mrb_int n = mrb_cmp(mrb, RARRAY_PTR(ary1)[i], RARRAY_PTR(ary2)[i]);
-    if (n == -2) return mrb_nil_value();
-    if (n != 0) return mrb_fixnum_value(n);
+  mrb_int len;
+  /* a pair already being compared is told apart by the lengths alone, as in
+     CRuby */
+  if (!MRB_RECURSIVE_BINARY_FUNC_P(mrb, MRB_OPSYM(cmp), ary1, ary2)) {
+    len = RARRAY_LEN(ary1);
+    if (len > RARRAY_LEN(ary2)) len = RARRAY_LEN(ary2);
+    for (mrb_int i=0; i<len; i++) {
+      mrb_int n = mrb_cmp(mrb, mrb_ary_entry(ary1, i), mrb_ary_entry(ary2, i));
+      if (n == -2) return mrb_nil_value();
+      if (n != 0) return mrb_fixnum_value(n);
+    }
   }
-  mrb_int len = RARRAY_LEN(ary1) - RARRAY_LEN(ary2);
+  len = RARRAY_LEN(ary1) - RARRAY_LEN(ary2);
   if (len == 0) return mrb_fixnum_value(0);
   else if (len > 0) return mrb_fixnum_value(1);
   else return mrb_fixnum_value(-1);
@@ -2094,6 +2230,19 @@ mrb_ary_svalue(mrb_state *mrb, mrb_value ary)
   default:
     return ary;
   }
+}
+
+/* internal method: the arguments to call `block` with for the values yielded
+   together that this array holds, where they are one element, `[[a, b]]` for
+   `[a, b]`; CRuby's `rb_yield_force_blockarg()` */
+static mrb_value
+mrb_ary_svalue_args(mrb_state *mrb, mrb_value ary)
+{
+  mrb_value blk = mrb_get_arg1(mrb);
+
+  if (RARRAY_LEN(ary) < 2) return ary;
+  if (mrb_proc_p(blk) && mrb_proc_takes_values_p(mrb_proc_ptr(blk))) return ary;
+  return mrb_ary_new_from_values(mrb, 1, &ary);
 }
 
 /* internal method: whether the value `__svalue` reads off this array is equal
@@ -2162,7 +2311,8 @@ mrb_ary_delete(mrb_state *mrb, mrb_value self)
     j++;
   }
 
-  if (i == j) {
+  /* i == j: nothing matched, even if the last == shrunk the array */
+  if (i == j || ARY_LEN(ary) == j) {
     if (mrb_nil_p(blk)) return mrb_nil_value();
     return mrb_yield(mrb, blk, obj);
   }
@@ -2342,8 +2492,8 @@ insertion_sort_str(mrb_state *mrb, mrb_value *a, mrb_int size)
    already read their own block through. It calls back into the VM, which is
    the price of ordering by an object that answers only to sends; the Integer
    arm ahead of it takes every block that returns `a <=> b`. */
-static mrb_int
-cmpint(mrb_state *mrb, mrb_value c, mrb_value a, mrb_value b)
+mrb_int
+mrb_cmpint(mrb_state *mrb, mrb_value c, mrb_value a, mrb_value b)
 {
   if (mrb_fixnum_p(c)) {
     return mrb_fixnum(c);
@@ -2366,11 +2516,14 @@ cmpint(mrb_state *mrb, mrb_value c, mrb_value a, mrb_value b)
   return 0;
 }
 
+/* The three routines below ask whether one element is greater than another by
+   their places, and only ever swap two of them. The comparison can raise or
+   break out of the sort, and the array is to hold every element once then. */
 static mrb_bool
-sort_cmp(mrb_state *mrb, mrb_value ary, mrb_value a_val, mrb_value b_val, mrb_value blk)
+sort_cmp(mrb_state *mrb, mrb_value ary, mrb_int i, mrb_int j, mrb_value blk)
 {
-  mrb_value *p = RARRAY_PTR(ary);
   mrb_int n = RARRAY_LEN(ary);
+  mrb_value a_val = RARRAY_PTR(ary)[i], b_val = RARRAY_PTR(ary)[j];
 
   mrb_int cmp;
   int ai = mrb_gc_arena_save(mrb);
@@ -2386,25 +2539,24 @@ sort_cmp(mrb_state *mrb, mrb_value ary, mrb_value a_val, mrb_value b_val, mrb_va
           /* Read with mrb_integer(): an Integer too wide to sit in the value
              is an object here, and reading that one as an inline value reads
              its address. */
-          mrb_int a_i = mrb_integer(a_val), b_i = mrb_integer(b_val);
-          cmp = (a_i > b_i) ? 1 : (a_i < b_i) ? -1 : 0;
+          return mrb_integer(a_val) > mrb_integer(b_val);
         }
-        break;
 #ifndef MRB_NO_FLOAT
       case MRB_TT_FLOAT:
         {
-          /* A NaN is greater than, less than and equal to nothing at all, so
-             the pair is reported as one that cannot be compared. Falling out
-             of the two tests below would call it a tie and leave the NaN
+          /* A NaN is greater than, less than and equal to nothing at all, so a
+             pair with one passes neither test below and is reported as one
+             that cannot be compared. Calling it a tie would leave the NaN
              wherever the sort happened to put it. */
           mrb_float a_flo = mrb_float(a_val), b_flo = mrb_float(b_val);
-          cmp = (a_flo > b_flo) ? 1 : (a_flo < b_flo) ? -1 : (a_flo == b_flo) ? 0 : -2;
+          if (a_flo > b_flo) return TRUE;
+          if (a_flo <= b_flo) return FALSE;
+          cmp = -2;
         }
         break;
 #endif
       case MRB_TT_STRING:
-        cmp = mrb_str_cmp(mrb, a_val, b_val);
-        break;
+        return mrb_str_cmp(mrb, a_val, b_val) > 0;
       default:
         cmp = mrb_cmp(mrb, a_val, b_val);
         break;
@@ -2424,106 +2576,87 @@ sort_cmp(mrb_state *mrb, mrb_value ary, mrb_value a_val, mrb_value b_val, mrb_va
   else {
     mrb_value args[2] = {a_val, b_val};
     mrb_value c = mrb_yield_argv(mrb, blk, 2, args);
-    /* The pair goes to `cmpint()` out of `args`, which the yield leaves as it
+    /* The pair goes to `mrb_cmpint()` out of `args`, which the yield leaves as it
        found it, rather than out of the parameters: one arm of the map calls
        Ruby, and holding the two in registers across the yield so that arm can
        reach them costs every comparison the sort makes, Integer answers
        included. */
-    cmp = cmpint(mrb, c, args[0], args[1]);
+    cmp = mrb_cmpint(mrb, c, args[0], args[1]);
   }
   mrb_gc_arena_restore(mrb, ai);
-  if (RARRAY_PTR(ary) != p || RARRAY_LEN(ary) != n) {
+  if (RARRAY_LEN(ary) != n) {
     mrb_raise(mrb, E_RUNTIME_ERROR, "array modified during sort");
   }
+  /* a copy made meanwhile shares the elements, and is to keep their order */
+  ary_modify(mrb, mrb_ary_ptr(ary));
   return cmp > 0;
 }
 
-/* Hole-style sift-down: save root, move larger children up, write once at end.
-   Reduces assignments from 3 per level (swap) to 1 per level (move). */
 static void
-heapify(mrb_state *mrb, mrb_value ary, mrb_value *a, mrb_int index, mrb_int size, mrb_value blk)
+sort_swap(mrb_value ary, mrb_int i, mrb_int j)
 {
-  int ai = mrb_gc_arena_save(mrb);
-  mrb_value val = a[index];  /* save root to hole */
-  mrb_gc_protect(mrb, val);
+  mrb_value *p = RARRAY_PTR(ary);
+  mrb_value tmp = p[i];
+  p[i] = p[j];
+  p[j] = tmp;
+}
 
+/* Moves the element at `index` down until no child of it is greater. */
+static void
+heapify(mrb_state *mrb, mrb_value ary, mrb_int index, mrb_int size, mrb_value blk)
+{
   while (1) {
     mrb_int child = 2 * index + 1;
     if (child >= size) break;
 
     /* pick the larger child */
-    if (child + 1 < size && sort_cmp(mrb, ary, a[child + 1], a[child], blk)) {
+    if (child + 1 < size && sort_cmp(mrb, ary, child + 1, child, blk)) {
       child++;
     }
-    /* if hole value >= larger child, done */
-    if (!sort_cmp(mrb, ary, a[child], val, blk)) break;
+    if (!sort_cmp(mrb, ary, child, index, blk)) break;
 
-    a[index] = a[child];     /* move child up */
+    sort_swap(ary, index, child);
     index = child;
   }
-  a[index] = val;             /* place saved value */
-  mrb_gc_arena_restore(mrb, ai);
 }
 
-/* Floyd's bottom-up heap deletion: sift the hole down to a leaf without
-   comparing against the removed root, then sift up from the leaf position.
+/* Floyd's bottom-up heap deletion: move the new root down to a leaf without
+   comparing against it, then up again from there to its place.
    This reduces comparisons from ~2 log n to ~log n per extraction,
    because most elements end up near the bottom of the heap anyway. */
 static void
-heap_delete_root(mrb_state *mrb, mrb_value ary, mrb_value *a, mrb_int size, mrb_value blk)
+heap_delete_root(mrb_state *mrb, mrb_value ary, mrb_int size, mrb_value blk)
 {
-  int ai = mrb_gc_arena_save(mrb);
-  /* a[0] already holds the value to be re-inserted (set by caller) */
-  mrb_value last = a[0];
-  mrb_gc_protect(mrb, last);
-
-  /* Phase 1: sift the hole down to a leaf (only child-child comparisons) */
-  mrb_int hole = 0;
+  /* Phase 1: down to a leaf (only child-child comparisons) */
+  mrb_int index = 0;
   mrb_int child = 1;
-  while (child + 1 < size) {
+  while (child < size) {
     /* pick the larger child - 1 comparison per level */
-    if (sort_cmp(mrb, ary, a[child + 1], a[child], blk)) {
+    if (child + 1 < size && sort_cmp(mrb, ary, child + 1, child, blk)) {
       child++;
     }
-    a[hole] = a[child];
-    hole = child;
-    child = 2 * hole + 1;
-  }
-  /* handle single child at bottom */
-  if (child < size) {
-    a[hole] = a[child];
-    hole = child;
+    sort_swap(ary, index, child);
+    index = child;
+    child = 2 * index + 1;
   }
 
-  /* Phase 2: sift up from hole to find correct position for last */
-  while (hole > 0) {
-    mrb_int parent = (hole - 1) / 2;
-    if (!sort_cmp(mrb, ary, last, a[parent], blk)) break;
-    a[hole] = a[parent];
-    hole = parent;
+  /* Phase 2: up to the correct position */
+  while (index > 0) {
+    mrb_int parent = (index - 1) / 2;
+    if (!sort_cmp(mrb, ary, index, parent, blk)) break;
+    sort_swap(ary, index, parent);
+    index = parent;
   }
-  a[hole] = last;
-  mrb_gc_arena_restore(mrb, ai);
 }
 
 static void
-insertion_sort(mrb_state *mrb, mrb_value ary, mrb_value *a, mrb_int size, mrb_value blk)
+insertion_sort(mrb_state *mrb, mrb_value ary, mrb_int size, mrb_value blk)
 {
-  int ai = mrb_gc_arena_save(mrb);
   for (mrb_int i = 1; i < size; i++) {
-    mrb_value key = a[i];
-    mrb_int j = i - 1;
-
-    /* Protect key from GC - it's temporarily out of the array during sort */
-    mrb_gc_protect(mrb, key);
-
-    /* Move elements that are greater than key to one position ahead */
-    while (j >= 0 && sort_cmp(mrb, ary, a[j], key, blk)) {
-      a[j + 1] = a[j];
-      j--;
+    /* Move the element ahead of those that are greater */
+    for (mrb_int j = i; j > 0 && sort_cmp(mrb, ary, j - 1, j, blk); j--) {
+      sort_swap(ary, j - 1, j);
     }
-    a[j + 1] = key;
-    mrb_gc_arena_restore(mrb, ai);
   }
 }
 
@@ -2614,20 +2747,18 @@ mrb_ary_sort_bang(mrb_state *mrb, mrb_value ary)
   /* General path */
   if (n <= SMALL_ARRAY_SORT_THRESHOLD) {
     /* Use insertion sort for small arrays */
-    insertion_sort(mrb, ary, a, n, blk);
+    insertion_sort(mrb, ary, n, blk);
   }
   else {
     /* Heap sort with Floyd's bottom-up deletion */
-    /* Phase 1: build max-heap (standard sift-down, hole style) */
+    /* Phase 1: build max-heap (standard sift-down) */
     for (mrb_int i = n / 2 - 1; i >= 0; i--) {
-      heapify(mrb, ary, a, i, n, blk);
+      heapify(mrb, ary, i, n, blk);
     }
     /* Phase 2: extract max elements using Floyd's method */
     for (mrb_int i = n - 1; i > 0; i--) {
-      mrb_value max = a[0];
-      a[0] = a[i];   /* temporary for GC safety */
-      a[i] = max;     /* max goes to final position */
-      heap_delete_root(mrb, ary, a, i, blk);
+      sort_swap(ary, 0, i);     /* max goes to final position */
+      heap_delete_root(mrb, ary, i, blk);
     }
   }
   return ary;
@@ -2659,7 +2790,7 @@ static const mrb_mt_entry array_rom_entries[] = {
   MRB_MT_ENTRY(mrb_ary_aset,         MRB_OPSYM(aset),          MRB_ARGS_ARG(2,1)),                 /* 15.2.12.5.5  */
   MRB_MT_ENTRY(mrb_ary_clear,        MRB_SYM(clear),           MRB_ARGS_NONE()),                   /* 15.2.12.5.6  */
   MRB_MT_ENTRY(mrb_ary_cmp,          MRB_OPSYM(cmp),           MRB_ARGS_REQ(1)),
-  MRB_MT_ENTRY(mrb_ary_concat_m,     MRB_SYM(concat),          MRB_ARGS_REQ(1)),                   /* 15.2.12.5.8  */
+  MRB_MT_ENTRY(mrb_ary_concat_m,     MRB_SYM(concat),          MRB_ARGS_REST()),                   /* 15.2.12.5.8  */
   MRB_MT_ENTRY(mrb_ary_delete,       MRB_SYM(delete),          MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(mrb_ary_delete_at,    MRB_SYM(delete_at),       MRB_ARGS_REQ(1)),                   /* 15.2.12.5.9  */
   MRB_MT_ENTRY(mrb_ary_empty_p,      MRB_SYM_Q(empty),         MRB_ARGS_NONE()),                   /* 15.2.12.5.12 */
@@ -2672,7 +2803,7 @@ static const mrb_mt_entry array_rom_entries[] = {
   MRB_MT_ENTRY(mrb_ary_join_m,       MRB_SYM(join),            MRB_ARGS_OPT(1)),                   /* 15.2.12.5.17 */
   MRB_MT_ENTRY(mrb_ary_last,         MRB_SYM(last),            MRB_ARGS_OPT(1)),                   /* 15.2.12.5.18 */
   MRB_MT_ENTRY(mrb_ary_size,         MRB_SYM(length),          MRB_ARGS_NONE()),                   /* 15.2.12.5.19 */
-  MRB_MT_ENTRY(mrb_ary_pop,          MRB_SYM(pop),             MRB_ARGS_NONE()),                   /* 15.2.12.5.21 */
+  MRB_MT_ENTRY(mrb_ary_pop_m,        MRB_SYM(pop),             MRB_ARGS_OPT(1)),                   /* 15.2.12.5.21 */
   MRB_MT_ENTRY(mrb_ary_push_m,       MRB_SYM(push),            MRB_ARGS_ANY()),                    /* 15.2.12.5.22 */
   MRB_MT_ENTRY(mrb_ary_replace_m,    MRB_SYM(replace),         MRB_ARGS_REQ(1)),                   /* 15.2.12.5.23 */
   MRB_MT_ENTRY(mrb_ary_reverse,      MRB_SYM(reverse),         MRB_ARGS_NONE()),                   /* 15.2.12.5.24 */
@@ -2689,6 +2820,7 @@ static const mrb_mt_entry array_rom_entries[] = {
   MRB_MT_ENTRY(mrb_ary_to_s,         MRB_SYM(inspect),         MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_ary_sort_bang,    MRB_SYM_B(sort),          MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_ary_svalue,       MRB_SYM(__svalue),        MRB_ARGS_NONE()),
+  MRB_MT_ENTRY(mrb_ary_svalue_args,  MRB_SYM(__svalue_args),   MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(mrb_ary_svalue_eq,    MRB_SYM(__svalue_eq),     MRB_ARGS_REQ(1)),
 };
 

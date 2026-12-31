@@ -359,7 +359,7 @@ read_irep_record_1(mrb_state *mrb, const uint8_t *bin, const uint8_t *end, size_
 
       if (src + snl + 1 > end) return FALSE;
       if (flags & FLAG_SRC_MALLOC) {
-        syms[i] = mrb_intern(mrb, (char*)src, snl);
+        syms[i] = mrb_intern_code(mrb, (char*)src, snl);
       }
       else {
         syms[i] = mrb_intern_static(mrb, (char*)src, snl);
@@ -756,7 +756,8 @@ read_debug_record(mrb_state *mrb, const uint8_t *start, const uint8_t *end, mrb_
         size_t c = (size_t)file->line_entry_count;
         size_t n = sizeof(mrb_irep_debug_info_line);
 
-        if (bin + c*n > end) return MRB_DUMP_GENERAL_FAILURE;
+        if (SIZE_ERROR_MUL(c, n)) return MRB_DUMP_GENERAL_FAILURE;
+        if (c*n > (size_t)(end - bin)) return MRB_DUMP_GENERAL_FAILURE;
         mrb_irep_debug_info_line *flat_map = (mrb_irep_debug_info_line*)mrb_calloc(mrb, c, n);
         for (size_t l = 0; l < file->line_entry_count; l++) {
           flat_map[l].start_pos = bin_to_uint32(bin);
@@ -770,7 +771,7 @@ read_debug_record(mrb_state *mrb, const uint8_t *start, const uint8_t *end, mrb_
       case mrb_debug_line_packed_map: {
         size_t l = (size_t)file->line_entry_count;
 
-        if (bin + l > end) return MRB_DUMP_GENERAL_FAILURE;
+        if (l > (size_t)(end - bin)) return MRB_DUMP_GENERAL_FAILURE;
         uint8_t *packed_map = NULL;
         if (l > 0) {
           packed_map = (uint8_t*)mrb_malloc(mrb, l);
@@ -837,7 +838,7 @@ read_section_debug(mrb_state *mrb, const uint8_t *start, size_t size, mrb_irep *
       goto debug_exit;
     }
     mrb_sym sym = (flags & FLAG_SRC_MALLOC) ?
-      mrb_intern(mrb, (const char*)bin, (size_t)f_len) :
+      mrb_intern_code(mrb, (const char*)bin, (size_t)f_len) :
       mrb_intern_static(mrb, (const char*)bin, (size_t)f_len);
     mrb_ary_push(mrb, filenames, mrb_symbol_value(sym));
     bin += f_len;
@@ -911,7 +912,7 @@ read_section_lv(mrb_state *mrb, const uint8_t *start, size_t size, mrb_irep *ire
   uint32_t syms_len;
   mrb_value syms;
   mrb_sym (*intern_func)(mrb_state*, const char*, size_t) =
-    (flags & FLAG_SRC_MALLOC)? mrb_intern : mrb_intern_static;
+    (flags & FLAG_SRC_MALLOC)? mrb_intern_code : mrb_intern_static;
 
   bin = start;
   header = (struct rite_section_lv_header const*)bin;

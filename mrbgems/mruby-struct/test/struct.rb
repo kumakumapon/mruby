@@ -124,6 +124,19 @@ assert('Struct#each_pair', '15.2.18.4.5') do
   assert_equal [[:m1, 1], [:m2, 2]], a
 end
 
+assert('Struct#each_pair passes the name and the value as one array') do
+  s = Struct.new(:a, :b).new(1, 2)
+  one = []
+  s.each_pair { |pair| one << pair }
+  assert_equal [[:a, 1], [:b, 2]], one
+  two = []
+  s.each_pair { |k, v| two << v << k }
+  assert_equal [1, :a, 2, :b], two
+  rest = []
+  s.each_pair { |*args| rest << args }
+  assert_equal [[[:a, 1]], [[:b, 2]]], rest
+end
+
 assert('Struct#members', '15.2.18.4.6') do
   c = Struct.new(:m1, :m2)
   assert_equal [:m1, :m2], c.new(1,2).members
@@ -215,6 +228,40 @@ assert("Struct#dig") do
   assert_equal 'aki', a.dig(:blue)
   assert_equal 1, a.dig(:purple, :red)
   assert_equal 1, a.dig(1, 0)
+  assert_equal 'aki', a.dig('blue')
+  assert_equal 1, a.dig(-1, -1)
+end
+
+assert("Struct#dig with what names no member") do
+  a = Struct.new(:blue, :purple).new('aki', Struct.new(:red).new(1))
+  [:green, 'green', 'no such symbol yet', 2, -3].each do |key|
+    assert_nil a.dig(key)
+    assert_nil a.dig(key, 0)
+    assert_nil a.dig(:purple, key)
+  end
+  assert_raise(TypeError) { a.dig(nil) }
+  assert_raise(ArgumentError) { a.dig }
+  assert_raise(TypeError) { a.dig(:blue, 0) }
+
+  missing = Class.new do
+    def respond_to_missing?(name, priv) = name == :dig
+    def method_missing(name, *args) = args
+  end
+  assert_equal [0], Struct.new(:a).new(missing.new).dig(:a, 0)
+
+  basic = Class.new(BasicObject) do
+    def method_missing(name, *args) = name == :dig ? args : super
+  end
+  assert_equal [0], Struct.new(:a).new(basic.new).dig(:a, 0)
+
+  proxy = Class.new do
+    def method_missing(name, *args) = name == :dig ? args : super
+  end
+  assert_equal [0], Struct.new(:a).new(proxy.new).dig(:a, 0)
+  other = Class.new do
+    def method_missing(name, *args) = super
+  end
+  assert_raise(TypeError) { Struct.new(:a).new(other.new).dig(:a, 0) }
 end
 
 # TODO: suppress redefining Struct warning during test
@@ -688,5 +735,28 @@ assert("Struct#each, #each_pair and #select return an Enumerator without a block
   s = Struct.new(:a, :b).new(1, 2)
   assert_equal [1, 2], s.each.to_a
   assert_equal [[:a, 1], [:b, 2]], s.each_pair.to_a
+  assert_equal [[:a, 1], [:b, 2]], s.each_pair.map { |pair| pair }
   assert_equal [2], s.select.each { |v| v > 1 }
+end
+
+assert('Struct#inspect overridden with super') do
+  c = Struct.new(:a) { def inspect; "<#{super}>"; end }
+  assert_equal "<#<struct a=1>>", c.new(1).inspect
+end
+
+assert('a Struct accessor takes a keyword as an argument') do
+  s = Struct.new(:a).new(1)
+  assert_raise(ArgumentError) { s.a(k: 1) }
+  assert_equal({k: 1}, s.__send__(:a=, k: 1))
+  assert_equal({k: 1}, s.a)
+end
+
+assert('Struct.new refuses the name of a writer') do
+  [:a=, :A=, :_1=, :"@a=", :"@@a=", :"$a=", :"a?=", :"a!=", "\u00e9=".to_sym].each do |name|
+    assert_raise_with_message(ArgumentError, "invalid struct member: #{name}") { Struct.new(:b, name) }
+  end
+  # not the name of one
+  [:a?, :a!, :[]=, :"1a=", :"a==", :"a b=", :"a-="].each do |name|
+    assert_equal [name], Struct.new(name).members
+  end
 end

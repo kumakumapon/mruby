@@ -235,6 +235,16 @@ struct mrb_context {
      frames of this context.  Sits in the padding before `fib`. */
   uint16_t base_level;
   struct RFiber *fib;
+
+  /* The exception `$!` names in this context, NULL for nil. A fiber or a task
+     that stops in a rescue clause keeps its own: the code that runs meanwhile
+     neither sees it nor replaces it. */
+  struct RObject *errinfo;
+
+  /* The scope the block of a thread was written in, whose special variables
+     the thread has for itself (CRuby's root_lep). For the block of a fiber or
+     a task the frame at `cibase` tells it. */
+  const struct REnv *svar_root;
 };
 
 #ifdef MRB_METHOD_CACHE_SIZE
@@ -278,7 +288,13 @@ typedef struct {
 struct mrb_cache_entry {
   struct RClass *c, *c0;
   mrb_sym mid;
-  mrb_method_t m;
+  /* the fields of mrb_method_t; kept apart so that the flags share a word
+     with the symbol on 64-bit */
+  uint32_t flags;
+  union {
+    const struct RProc *proc;
+    mrb_func_t func;
+  } as;
 };
 #endif
 
@@ -307,6 +323,7 @@ struct mrb_const_cache_entry {
   const struct mrb_irep *irep;
   mrb_sym sym;
   mrb_value value;
+  struct RClass *scope;         /* the class the entry is for, NULL for any */
 };
 #endif
 
@@ -374,6 +391,7 @@ typedef struct mrb_task_state {
   volatile uint32_t wakeup_tick;    /* Next wakeup tick */
   volatile mrb_bool switching;      /* Context switch pending flag */
   struct mrb_task *main_task;       /* Main task wrapper for root context */
+  struct RClass *task_class;        /* Task, whatever constant names it */
   uint8_t scheduler_lock;           /* Lock counter for synchronous execution */
   uint8_t irq_nesting;              /* Depth counter for scheduler-IRQ exclusion */
   mrb_bool loop_running;            /* Active mrb_task_run loop flag */
@@ -458,6 +476,7 @@ struct mrb_state {
 #endif
 
   mrb_bool bootstrapping;
+  mrb_bool in_symbol_gc;                  /* the symbol GC of this state is running */
 
   /* Set from outside a running mrb_vm_exec() to ask it to stop: from a signal
      handler, or from another thread.  The VM reads it where a program can
@@ -493,12 +512,16 @@ struct mrb_state {
 #endif
 
   mrb_sym symidx;
+  mrb_sym sym_free;                       /* no freed entry of symtbl comes before this one */
+  mrb_sym sym_free_count;                 /* freed entries of symtbl */
+  mrb_sym sym_made;                       /* names added so far, to see if one came in meanwhile */
   const char **symtbl;
   uint8_t *sym_flags;                     /* per-symbol flags (SYM_FL_*) */
   size_t symcapa;
   struct mrb_sym_hash_table *symhash;
   void *sym_pool;
-  mrb_sym dynamic_sym_count;              /* count of dynamic (GC-candidate) symbols */
+  mrb_sym dynamic_sym_count;              /* count of dynamic (GC-candidate) symbols, without those in code */
+  mrb_sym code_sym_count;                 /* names in code made since the last symbol GC */
 #ifndef MRB_USE_ALL_SYMBOLS
   char symbuf[8];                         /* buffer for small symbol names */
 #endif
@@ -1619,10 +1642,10 @@ MRB_API mrb_value mrb_top_self(mrb_state *mrb);
  *      Values on the stack outside this range will be initialized to `nil`.
  *
  * @note
- *      When called from a C function defined as a method, the current stack is destroyed.
- *      If you want to use arguments obtained by `mrb_get_args()` or other methods after `mrb_top_run()`,
- *      you must protect them by `mrb_gc_protect()` or other ways before this function.
- *      Or consider using `mrb_yield()` family functions.
+ *      When called from a C function defined as a method, the proc runs in a frame above that
+ *      method's registers: the receiver and the arguments obtained by `mrb_get_args()` stay as
+ *      they were and are kept from the GC. `stack_keep` then applies to the new frame, not to
+ *      the method's registers.
  */
 MRB_API mrb_value mrb_top_run(mrb_state *mrb, const struct RProc *proc, mrb_value self, mrb_int stack_keep);
 
@@ -1767,6 +1790,7 @@ MRB_API mrb_value mrb_vformat(mrb_state *mrb, const char *format, va_list ap);
 #define E_REGEXP_ERROR       mrb_exc_get_id(mrb, MRB_ERROR_SYM(RegexpError))
 #define E_FROZEN_ERROR       mrb_exc_get_id(mrb, MRB_ERROR_SYM(FrozenError))
 #define E_NOTIMP_ERROR       mrb_exc_get_id(mrb, MRB_ERROR_SYM(NotImplementedError))
+#define E_ABSTRACT_METHOD_ERROR mrb_exc_get_id(mrb, MRB_ERROR_SYM(AbstractMethodError))
 #define E_KEY_ERROR          mrb_exc_get_id(mrb, MRB_ERROR_SYM(KeyError))
 #ifndef MRB_NO_FLOAT
 # define E_FLOATDOMAIN_ERROR mrb_exc_get_id(mrb, MRB_ERROR_SYM(FloatDomainError))
@@ -1920,6 +1944,20 @@ MRB_API void* mrb_temp_alloc(mrb_state *mrb, size_t);
 #define mrb_alloca(mrb, size) mrb_temp_alloc(mrb, size) /* for compatibility */
 
 MRB_API void mrb_state_atexit(mrb_state *mrb, mrb_atexit_func func);
+
+/**
+ * Initializes a gem that the build left out of mrb_open() with
+ * `spec.lazy_init = true`. Each is initialized once per state and
+ * finalized when the state closes. The gem alone is initialized: its lazy
+ * dependencies are the caller's to have initialized first, or replaced.
+ *
+ * @param mrb The mruby state.
+ * @param name The gem's name, as its mrbgem.rake gives it.
+ * @return TRUE when `name` is a lazy gem of this build, initialized now or
+ *         earlier; FALSE when it is not one. Raises what the gem's own
+ *         initialization raises, and the gem then counts as initialized.
+ */
+MRB_API mrb_bool mrb_gem_init_by_name(mrb_state *mrb, const char *name);
 
 MRB_API void mrb_show_version(mrb_state *mrb);
 MRB_API void mrb_show_copyright(mrb_state *mrb);

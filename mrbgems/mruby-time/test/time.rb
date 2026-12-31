@@ -21,6 +21,30 @@ assert('Time.at', '15.2.19.6.1') do
   assert_raise(FloatDomainError) { Time.at(0, -Float::INFINITY) }
 end
 
+assert('Time.at with a Time') do
+  t = Time.at(1300000000, 123456)
+  u = Time.at(t)
+  assert_equal t, u
+  assert_false t.equal?(u)
+  assert_equal 123456, u.usec
+  assert_false u.utc?
+
+  u = Time.at(t.dup.utc)
+  assert_equal t, u
+  assert_true u.utc?
+  assert_equal 7, u.hour
+
+  c = Class.new(Time)
+  assert_equal c, c.at(t).class
+
+  assert_raise(TypeError) { Time.at(t, 1) }
+  assert_raise(TypeError) { Time.at(1, t) }
+
+  if Object.const_defined?(:Float)
+    assert_equal 1500, Time.at(Time.at(1, 1.5)).nsec
+  end
+end
+
 assert('Time.at with a fractional microsecond argument') do
   skip unless Object.const_defined?(:Float)
   t = Time.at(1, 999999.5)
@@ -33,6 +57,25 @@ assert('Time.at with a fractional microsecond argument') do
   assert_equal 999999500, Time.at(1, -0.5).nsec
 end
 
+assert('Time.at, Time#+ and Time#- keep the nanoseconds of a Float') do
+  skip unless Object.const_defined?(:Float)
+  f = 0.001953125 # 2.0**-9, 1953125 nanoseconds
+  assert_equal 1953125, Time.at(f).nsec
+  assert_equal 1953625, Time.at(f, 0.5).nsec
+  t = Time.at(5 - f)
+  assert_equal [4, 998046875], [t.to_i, t.nsec]
+
+  t = Time.at(5, 1)
+  assert_equal 1954125, (t + f).nsec
+  assert_equal [4, 998047875], [(t - f).to_i, (t - f).nsec]
+  assert_equal t, t + f - f
+
+  # less than a microsecond
+  t += 0.0000005
+  assert_operator t, :>, Time.at(5, 1)
+  assert_operator t, :<, Time.at(5, 2)
+end
+
 assert('Time.gm', '15.2.19.6.2') do
   t = Time.gm(2012, 9, 23)
   assert_operator(2012, :eql?, t.year)
@@ -42,6 +85,40 @@ assert('Time.gm', '15.2.19.6.2') do
   assert_operator(   0, :eql?, t.min)
   assert_operator(   0, :eql?, t.sec)
   assert_operator(   0, :eql?, t.usec)
+end
+
+assert('Time.gm, .local and .new keep the fraction of a second') do
+  skip unless Object.const_defined?(:Float)
+  [:gm, :local, :new].each do |m|
+    t = Time.__send__(m, 2024, 1, 2, 3, 4, 5.25)
+    assert_equal [5, 250_000_000], [t.sec, t.nsec]
+    # the microseconds stand for the fraction when they are given
+    t = Time.__send__(m, 2024, 1, 2, 3, 4, 5.25, 7.5)
+    assert_equal [5, 7_500], [t.sec, t.nsec]
+    assert_equal 0, Time.__send__(m, 2024, 1, 2, 3, 4, 5.25, 0).nsec
+  end
+
+  assert_equal(-0.5, Time.gm(1969, 12, 31, 23, 59, 59.5).to_f)
+  assert_raise(ArgumentError) { Time.gm(2024, 1, 1, 0, 0, -0.5) }
+  assert_raise(ArgumentError) { Time.gm(2024, 1, 1, 0, 0, 0, -0.5) }
+  assert_raise(ArgumentError) { Time.gm(2024, 1, 1, 0, 0, 61.5) }
+  assert_raise(RangeError) { Time.gm(2024, 1, 1, 0, 0, Float::INFINITY) }
+end
+
+assert('Time.gm keeps the fraction of a Rational second') do
+  t = Time.gm(2024, 1, 2, 3, 4, Rational(11, 2))
+  assert_equal [5, 500_000_000], [t.sec, t.nsec]
+  assert_equal 7_500, Time.gm(2024, 1, 2, 3, 4, 5, Rational(15, 2)).nsec
+  assert_raise(ArgumentError) { Time.gm(2024, 1, 1, 0, 0, Rational(-1, 2)) }
+  # the nanoseconds fit mrb_int where the numerator times 10**9 does not
+  assert_equal 700_000_000, Time.gm(2024, 1, 1, 0, 0, Rational(7, 10)).nsec
+end
+
+assert('Time#initialize refused leaves the time as it was') do
+  t = Time.gm(2024, 1, 2)
+  assert_raise(TypeError) { t.__send__(:initialize, 2024, 1, 1, 0, 0, nil) }
+  assert_raise(ArgumentError) { t.__send__(:initialize, 2024, 13) }
+  assert_equal 2, t.day
 end
 
 assert('Time.gm refuses microseconds outside a second') do
@@ -111,6 +188,11 @@ assert('Time#-', '15.2.19.7.2') do
   assert_equal("Sun Mar 13 07:05:40 2011", t2.utc.asctime)
 
   skip unless Object.const_defined?(:Float)
+  assert_equal(-0.000001, Time.at(1, 999999) - Time.at(2))
+  assert_equal(0.000001, Time.at(2) - Time.at(1, 999999))
+  assert_equal(-1.5, Time.at(1) - Time.at(2, 500000))
+  # more seconds than a 32 bit Float tells apart
+  assert_equal(1.0, Time.at(1700000001) - Time.at(1700000000))
   assert_raise(FloatDomainError) { Time.at(0) - Float::NAN }
   assert_raise(FloatDomainError) { Time.at(0) - Float::INFINITY }
   assert_raise(FloatDomainError) { Time.at(0) - -Float::INFINITY }
@@ -220,6 +302,16 @@ end
 assert('Time#to_f', '15.2.19.7.24') do
   skip unless Object.const_defined?(:Float)
   assert_operator(2.0, :eql?, Time.at(2).to_f)
+end
+
+assert('Time#to_f before the epoch') do
+  skip unless Object.const_defined?(:Float)
+  t = begin
+    Time.at(0, -1)
+  rescue RangeError, ArgumentError
+    skip "no Time before the epoch here"
+  end
+  assert_operator(-1.0e-6, :eql?, t.to_f)
 end
 
 assert('Time#to_i', '15.2.19.7.25') do
@@ -365,6 +457,27 @@ end
 
 # Not ISO specified
 
+assert('Time#hash agrees with equality across timezones') do
+  utc = Time.at(0).utc
+  local = Time.at(0).localtime
+  assert_equal utc, local
+  assert_equal utc.hash, local.hash
+end
+
+assert('Time#utc and #localtime of a frozen Time') do
+  assert_raise(FrozenError) { Time.utc(2020).freeze.localtime }
+  assert_raise(FrozenError) { Time.local(2020).freeze.utc }
+  # nothing changes where the zone is the one asked for
+  assert_nothing_raised { Time.utc(2020).freeze.utc }
+  assert_nothing_raised { Time.local(2020).freeze.localtime }
+end
+
+assert('Time#initialize and #initialize_copy of a frozen Time') do
+  t = Time.at(0).freeze
+  assert_raise(FrozenError) { t.__send__(:initialize, 2020) }
+  assert_raise(FrozenError) { t.__send__(:initialize_copy, Time.at(1)) }
+end
+
 assert('Time#to_s') do
   assert_equal("2003-04-05 06:07:08 UTC", Time.gm(2003,4,5,6,7,8,9).to_s)
 end
@@ -372,6 +485,9 @@ end
 assert('Time#inspect') do
   assert_match("2013-10-28 16:27:48 [+-][0-9][0-9][0-9][0-9]",
                Time.local(2013,10,28,16,27,48).inspect)
+  assert_equal("2013-10-28 16:27:48.5 UTC", Time.gm(2013,10,28,16,27,48,500000).inspect)
+  assert_equal("2013-10-28 16:27:48.000009 UTC", Time.gm(2013,10,28,16,27,48,9).inspect)
+  assert_match("2013-10-28 16:27:48.12 [+-]*", Time.local(2013,10,28,16,27,48,120000).inspect)
 end
 
 assert('day of week methods') do

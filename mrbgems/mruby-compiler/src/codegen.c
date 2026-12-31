@@ -132,6 +132,9 @@ typedef struct scope {
   mrc_irep *irep;
   mrc_pool_value *pool;
   mrc_sym *syms;
+  uint16_t *lit_index;     /* hash indexes over pool and syms; see find_lit() */
+  uint16_t *sym_index;
+  uint32_t lit_index_capa, sym_index_capa;
   mrc_irep **reps;
   struct mrc_irep_catch_handler *catch_table;
   uint32_t pcapa, scapa, rcapa;
@@ -146,6 +149,7 @@ typedef struct scope {
 
   int rlev;                     /* recursion levels */
   uint16_t for_depth;           /* number of for-loop scopes above */
+  uint16_t operand;             /* the next operand gen_target() loads */
 
   /* Kept in the scope generate_code() made: the scope being compiled, from
      which the scopes are given back when an error leaves the codegen */
@@ -183,6 +187,8 @@ scope_unwind(mrc_codegen_scope *s)
         mrc_free(s->c, s->pool);
       }
       mrc_free(s->c, s->syms);
+      mrc_free(s->c, s->lit_index);
+      mrc_free(s->c, s->sym_index);
       mrc_free(s->c, s->catch_table);
       if (s->reps) {
         /* Compiler ireps are singly owned (refcnt is only ever set to 1), so
@@ -563,19 +569,12 @@ scope_new(mrc_ccontext *c, mrc_codegen_scope *prev, mrc_constant_id_list *nlv)
   s->scapa = 256;
   s->syms = (mrc_sym *)mrc_malloc(c, sizeof(mrc_sym)*s->scapa);
   if (nlv == NULL) {
-    /* for-loop scope: empty lv so search_upvar skips this scope,
-       but mirror parent's register layout */
+    /* for-loop scope: it has no locals, so search_upvar skips it, and so do
+       eval and Binding, which read the names from the irep */
     s->lv = NULL;
-    s->sp = prev->nlocals;
+    s->sp += 1; /* add self */
     s->nlocals = s->nregs = s->sp;
-    if (prev->irep->lv) {
-      size_t lv_size = sizeof(mrc_sym) * (s->nlocals - 1);
-      s->irep->lv = (mrc_sym *)mrc_malloc(c, lv_size);
-      memcpy(s->irep->lv, prev->irep->lv, lv_size);
-    }
-    else {
-      s->irep->lv = NULL;
-    }
+    s->irep->lv = NULL;
   }
   else {
     if (nlv->size >= UINT8_MAX) {
@@ -634,55 +633,60 @@ no_optimize(mrc_codegen_scope *s)
   return FALSE;
 }
 
+/* The operand format of each instruction, for mrc_decode_insn() */
+enum { FMT_Z, FMT_B, FMT_BB, FMT_BBB, FMT_BS, FMT_BSS, FMT_S, FMT_W };
+static const uint8_t mrc_insn_fmt[] = {
+#define OPCODE(_,x) FMT_ ## x,
+#include "mrc_ops.h"
+#undef OPCODE
+};
+
+/* Decode one instruction, with its OP_EXT1..3 prefix if any.  EXT1 widens
+   the 1st operand (a) to 16 bits, EXT2 a 2nd operand (b) of 8 bits, and
+   EXT3 both, except that it leaves the lone operand of a B instruction. */
 struct mrc_insn_data
 mrc_decode_insn(const mrc_code *pc)
 {
   struct mrc_insn_data data = { 0 };
   if (pc == 0) return data;
   data.addr = pc;
-  mrc_code insn = READ_B();
-  uint32_t a = 0;
-  uint16_t b = 0;
-  uint16_t cc = 0;
-
-  switch (insn) {
-#define FETCH_Z() /* empty */
-#define OPCODE(i,x) case OP_ ## i: FETCH_ ## x (); break;
-#include "mrc_ops.h"
-#undef OPCODE
+  uint8_t insn = READ_B();
+  int ext = 0;
+  if (OP_EXT1 <= insn && insn <= OP_EXT3) {
+    ext = insn - OP_EXT1 + 1;
+    insn = READ_B();
   }
-  switch (insn) {
-  case OP_EXT1:
-    insn = READ_B();
-    switch (insn) {
-#define OPCODE(i,x) case OP_ ## i: FETCH_ ## x ## _1 (); break;
-#include "mrc_ops.h"
-#undef OPCODE
-    }
+  uint8_t fmt = insn < sizeof(mrc_insn_fmt) ? mrc_insn_fmt[insn] : FMT_Z;
+  mrc_bool wide_a = (ext & 1) && !(fmt == FMT_B && ext == 3);
+  mrc_bool wide_b = (ext & 2) != 0;
+
+  switch (fmt) {
+  case FMT_B:
+    data.a = wide_a ? READ_S() : READ_B();
     break;
-  case OP_EXT2:
-    insn = READ_B();
-    switch (insn) {
-#define OPCODE(i,x) case OP_ ## i: FETCH_ ## x ## _2 (); break;
-#include "mrc_ops.h"
-#undef OPCODE
-    }
+  case FMT_BB:
+  case FMT_BBB:
+    data.a = wide_a ? READ_S() : READ_B();
+    data.b = wide_b ? READ_S() : READ_B();
+    if (fmt == FMT_BBB) data.cc = READ_B();
     break;
-  case OP_EXT3:
-    insn = READ_B();
-    switch (insn) {
-#define OPCODE(i,x) case OP_ ## i: FETCH_ ## x ## _3 (); break;
-#include "mrc_ops.h"
-#undef OPCODE
-    }
+  case FMT_BS:
+  case FMT_BSS:
+    data.a = wide_a ? READ_S() : READ_B();
+    data.b = READ_S();
+    if (fmt == FMT_BSS) data.cc = READ_S();
+    break;
+  case FMT_S:
+    data.a = READ_S();
+    break;
+  case FMT_W:
+    data.a = READ_W();
     break;
   default:
     break;
   }
   data.insn = insn;
-  data.a = a;
-  data.b = b;
-  data.cc = cc;
+  data.next = pc;
   return data;
 }
 
@@ -780,7 +784,7 @@ static struct mrc_insn_data
 mrc_last_insn(mrc_codegen_scope *s)
 {
   if (s->pc == 0) {
-    struct mrc_insn_data data = { OP_NOP, 0, 0, 0, NULL };
+    struct mrc_insn_data data = { OP_NOP, 0, 0, 0, NULL, NULL };
     return data;
   }
   return mrc_decode_insn(&s->iseq[s->lastpc]);
@@ -846,9 +850,14 @@ no_peephole(mrc_codegen_scope *s)
 static void
 gen_jmpdst(mrc_codegen_scope *s, uint32_t pc)
 {
-
+  /* A jump that starts a link chain has no destination yet. Its operand is
+     the end-of-chain marker 0, which dispatch() reads as such; a link always
+     points back to an earlier operand, so it never encodes as 0. Encoding
+     the marker as a jump to address 0 instead made every new chain fail
+     with "too big jump offset" once the code passed 32KB. */
   if (pc == JMPLINK_START) {
-    pc = 0;
+    gen_S(s, 0);
+    return;
   }
   uint32_t pos2 = s->pc+2;
   int32_t off = pc - pos2;
@@ -1242,6 +1251,9 @@ scope_finish(mrc_codegen_scope *s)
   s->pool = NULL;
   irep->syms = (const mrc_sym *)simple_realloc(s->c, s->syms, sizeof(mrc_sym)*irep->slen);
   s->syms = NULL;
+  mrc_free(s->c, s->lit_index);
+  mrc_free(s->c, s->sym_index);
+  s->lit_index = s->sym_index = NULL;
   irep->reps = (const mrc_irep **)simple_realloc(s->c, s->reps, sizeof(mrc_irep *)*irep->rlen);
   s->reps = NULL;
   if (s->filename) {
@@ -1281,41 +1293,157 @@ lit_pool_extend(mrc_codegen_scope *s)
   return pv;
 }
 
+/* gcc -O3 copies the functions below into one another, which costs about 600
+   bytes and brings no speed. */
+#if defined(__GNUC__) || defined(__clang__)
+#define LIT_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define LIT_NOINLINE __declspec(noinline)
+#else
+#define LIT_NOINLINE
+#endif
+
+/* An entry of the pool, or a symbol in the shape of one. */
+static LIT_NOINLINE mrc_pool_value
+lit_entry(mrc_codegen_scope *s, mrc_bool sym, int i)
+{
+  if (!sym) return s->pool[i];
+  mrc_pool_value v = {IREP_TT_INT32, {0}};
+  v.u.i32 = (int32_t)s->syms[i];
+  return v;
+}
+
+/* The bytes that tell a literal from others with the same tt. */
+static LIT_NOINLINE const char*
+lit_bytes(const mrc_pool_value *v, size_t *len)
+{
+  switch (v->tt) {
+  case IREP_TT_INT32:
+    *len = sizeof(v->u.i32);
+    return (const char*)&v->u;
+  case IREP_TT_INT64:
+    *len = sizeof(v->u.i64);
+    return (const char*)&v->u;
+#ifndef MRC_NO_FLOAT
+  case IREP_TT_FLOAT:
+    *len = sizeof(v->u.f);
+    return (const char*)&v->u;
+#endif
+  case IREP_TT_BIGINT:
+    *len = (size_t)(uint8_t)v->u.str[0] + 2;
+    break;
+  default:                      /* a string */
+    *len = v->tt >> 2;
+    break;
+  }
+  return v->u.str;
+}
+
+static LIT_NOINLINE uint32_t
+lit_hash(const mrc_pool_value *v)
+{
+  size_t len;
+  const char *p = lit_bytes(v, &len);
+  uint32_t h = v->tt;
+
+  while (len--) h = (h ^ (uint8_t)*p++) * 16777619u;   /* FNV-1a */
+  return h ^ h >> 16;
+}
+
+#define LIT_INDEX_MIN 64
+
+/* The index of `key` among the n entries of the pool (or of the symbols), or
+   -1, and then the caller appends it.  A scan of the entries makes a scope
+   with many literals quadratic, so past LIT_INDEX_MIN they are looked up in a
+   hash table of entry numbers + 1 (at most 0xffff), at most half full. */
+static LIT_NOINLINE int
+find_lit(mrc_codegen_scope *s, mrc_bool sym, const mrc_pool_value *key)
+{
+  uint16_t **index = sym ? &s->sym_index : &s->lit_index;
+  uint32_t *capa = sym ? &s->sym_index_capa : &s->lit_index_capa;
+  uint32_t n = sym ? s->irep->slen : s->irep->plen;
+  uint32_t pos = 0, i;
+  size_t len, elen;
+  const char *p = lit_bytes(key, &len);
+  mrc_pool_value e;
+
+  if (n >= LIT_INDEX_MIN) {
+    if (n * 2 >= *capa) {
+      uint32_t c = *capa ? *capa * 2 : LIT_INDEX_MIN * 4;
+      *index = (uint16_t*)mrc_realloc(s->c, *index, sizeof(uint16_t) * c);
+      memset(*index, 0, sizeof(uint16_t) * c);
+      *capa = c;
+      for (i=0; i<n; i++) {
+        e = lit_entry(s, sym, i);
+        for (pos = lit_hash(&e); (*index)[pos & (c-1)]; pos++)
+          ;
+        (*index)[pos & (c-1)] = (uint16_t)(i + 1);
+      }
+    }
+    pos = lit_hash(key);
+  }
+  for (i=0; ; i++, pos++) {
+    uint32_t k = i;
+    if (n >= LIT_INDEX_MIN) {
+      uint16_t *slot = &(*index)[pos & (*capa-1)];
+      if (*slot == 0) {
+        *slot = (uint16_t)(n + 1);
+        return -1;
+      }
+      k = *slot - 1;
+    }
+    else if (i == n) return -1;
+    e = lit_entry(s, sym, k);
+    /* an empty string may be NULL, which memcmp() must not get */
+    if (e.tt == key->tt) {
+      const char *q = lit_bytes(&e, &elen);
+      if (elen == len && (len == 0 || memcmp(q, p, len) == 0)) return (int)k;
+    }
+  }
+}
+
+static LIT_NOINLINE int
+new_lit(mrc_codegen_scope *s, const mrc_pool_value *key)
+{
+  int i = find_lit(s, FALSE, key);
+  if (i >= 0) return i;
+
+  mrc_pool_value *pv = lit_pool_extend(s);
+  size_t len;
+  const char *p = lit_bytes(key, &len);
+
+  *pv = *key;
+  if (p != (const char*)&key->u) {
+    pv->u.str = NULL;           /* for scope_unwind() if this fails */
+    char *buf = (char*)mrc_realloc(s->c, NULL, len+1);
+    if (len) memcpy(buf, p, len);   /* p may be NULL for an empty literal */
+    buf[len] = '\0';
+    pv->u.str = buf;
+  }
+  return s->irep->plen - 1;
+}
+
 #ifndef MRC_NO_FLOAT
 static int
 new_lit_float(mrc_codegen_scope *s, mrc_float num)
 {
-  int i;
-  mrc_pool_value *pv;
-
-  for (i=0; i<s->irep->plen; i++) {
-    mrc_float f;
-    pv = &s->pool[i];
-    if (pv->tt != IREP_TT_FLOAT) continue;
-    f = pv->u.f;
-    if (f == num && !signbit(f) == !signbit(num)) return i;
-  }
-
-  pv = lit_pool_extend(s);
-
-  pv->tt = IREP_TT_FLOAT;
-  pv->u.f = num;
-
-  return i;
+  mrc_pool_value v = {IREP_TT_FLOAT, {0}};
+  v.u.f = num;
+  return new_lit(s, &v);
 }
 #endif
 
 static int
 new_sym(mrc_codegen_scope *s, mrc_sym sym)
 {
-  int i, len;
+  mrc_pool_value v = {IREP_TT_INT32, {0}};
+  int i;
 
   mrc_assert(s->irep);
 
-  len = s->irep->slen;
-  for (i=0; i<len; i++) {
-    if (s->syms[i] == sym) return i;
-  }
+  v.u.i32 = (int32_t)sym;
+  i = find_lit(s, TRUE, &v);
+  if (i >= 0) return i;
   {
     /* The dump writes a symbol name's length in 16 bits, and then walks the
        cursor by the truncated count while copying the name in full, so a
@@ -1451,46 +1579,26 @@ dispatch_linked(mrc_codegen_scope *s, uint32_t pos)
 static int
 new_litbint(mrc_codegen_scope *s, const char *p, int base, mrc_bool neg)
 {
-  int i;
-  size_t plen;
-  mrc_pool_value *pv;
+  size_t plen = strlen(p);
+  char buf[2+255];
+  mrc_pool_value v = {IREP_TT_BIGINT, {0}};
 
-  plen = strlen(p);
   if (plen > 255) {
     codegen_error(s, "integer too big");
   }
-  for (i=0; i<s->irep->plen; i++) {
-    size_t len;
-    pv = &s->pool[i];
-    if (pv->tt != IREP_TT_BIGINT) continue;
-    len = pv->u.str[0];
-    /* str[1] encodes the sign as -base for negative values, so compare the
-       signed base; otherwise a negative literal would dedup onto a positive
-       one of the same magnitude and lose its sign. */
-    if (len == plen && pv->u.str[1] == (neg ? -base : base) && memcmp(pv->u.str+2, p, len) == 0)
-      return i;
-  }
-
-  pv = lit_pool_extend(s);
-
-  char *buf;
-  pv->tt = IREP_TT_BIGINT;
-  buf = (char*)mrc_realloc(s->c, NULL, plen+3);
+  /* The base is negative for a negative literal, so the sign is a part of
+     what new_lit() compares. */
   buf[0] = (char)plen;
-  if (neg) buf[1] = -base;
-  else buf[1] = base;
+  buf[1] = (char)(neg ? -base : base);
   memcpy(buf+2, p, plen);
-  buf[plen+2] = '\0';
-  pv->u.str = buf;
-
-  return i;
+  v.u.str = buf;
+  return new_lit(s, &v);
 }
 
 static int
 new_lit_str(mrc_codegen_scope *s, const char *str, mrc_int len)
 {
-  int i;
-  mrc_pool_value *pv;
+  mrc_pool_value v = {0};
 
   /* The dump writes a pool string's length in 16 bits, so a longer one is
      recorded truncated while its bytes are written in full, and every field
@@ -1498,27 +1606,9 @@ new_lit_str(mrc_codegen_scope *s, const char *str, mrc_int len)
   if (len > UINT16_MAX) {
     codegen_error(s, "string literal too long");
   }
-  for (i=0; i<s->irep->plen; i++) {
-    pv = &s->pool[i];
-    if (pv->tt & IREP_TT_NFLAG) continue;
-    mrc_int plen = pv->tt>>2;
-    if (len != plen) continue;
-    /* plen==0 means both are empty; skip memcmp so a NULL str (empty string
-       literal) is not passed to its nonnull argument (UB clang miscompiles). */
-    if (plen == 0 || memcmp(pv->u.str, str, plen) == 0)
-      return i;
-  }
-
-  pv = lit_pool_extend(s);
-
-  char *p;
-  pv->tt = (uint32_t)(len<<2) | IREP_TT_STR;
-  p = (char*)mrc_realloc(s->c, NULL, len+1);
-  if (len) memcpy(p, str, len);   /* str may be NULL for an empty literal */
-  p[len] = '\0';
-  pv->u.str = p;
-
-  return i;
+  v.tt = (uint32_t)(len<<2) | IREP_TT_STR;
+  v.u.str = str;
+  return new_lit(s, &v);
 }
 
 static int
@@ -1530,33 +1620,14 @@ new_lit_cstr(mrc_codegen_scope *s, const char *str)
 static int
 new_lit_int(mrc_codegen_scope *s, mrc_int num)
 {
-  int i;
-  mrc_pool_value *pv;
-
-  for (i=0; i<s->irep->plen; i++) {
-    pv = &s->pool[i];
-    if (pv->tt == IREP_TT_INT32) {
-      if (num == pv->u.i32) return i;
-    }
-#ifdef MRC_64BIT
-    else if (pv->tt == IREP_TT_INT64) {
-      if (num == pv->u.i64) return i;
-    }
-    continue;
-#endif
-  }
-
-  pv = lit_pool_extend(s);
-
 #ifdef MRC_INT64
-  pv->tt = IREP_TT_INT64;
-  pv->u.i64 = num;
+  mrc_pool_value v = {IREP_TT_INT64, {0}};
+  v.u.i64 = num;
 #else
-  pv->tt = IREP_TT_INT32;
-  pv->u.i32 = num;
+  mrc_pool_value v = {IREP_TT_INT32, {0}};
+  v.u.i32 = num;
 #endif
-
-  return i;
+  return new_lit(s, &v);
 }
 
 static int
@@ -2012,6 +2083,7 @@ mrc_generate_code(mrc_ccontext *c, mrc_node *node)
   pm_##name##_node_t *to = (pm_##name##_node_t *)from
 #define CAST(name) CAST3(name,tree,cast)
 
+static void gen_assignment(mrc_codegen_scope *s, mrc_node *tree, int sp, int val);
 static void gen_massignment(mrc_codegen_scope *s, mrc_node *tree, int rhs, int val);
 static void gen_lvar(mrc_codegen_scope *s, mrc_sym name, int depth);
 static void codegen_pattern(mrc_codegen_scope *s, mrc_node *pattern, int target,
@@ -2037,9 +2109,8 @@ nsym(mrc_parser_state *p, const uint8_t *start, size_t length)
 }
 
 static int32_t
-node_lineno(mrc_ccontext *c, mrc_node *node)
+loc_lineno(mrc_ccontext *c, const pm_location_t *loc)
 {
-  pm_location_t *loc = &((pm_node_t *)node)->location;
   int32_t abs_line = pm_line_offset_list_line(&c->p->line_offsets, loc->start, 1);
   int32_t line_offset = c->lineno > 0 ? c->lineno - 1 : 0;
   uint32_t node_pos = loc->start;
@@ -2054,6 +2125,23 @@ node_lineno(mrc_ccontext *c, mrc_node *node)
   if (file_start == 0) return abs_line + line_offset;
   int32_t file_start_line = pm_line_offset_list_line(&c->p->line_offsets, file_start, 1);
   return abs_line - file_start_line + 1 + line_offset;
+}
+
+static int32_t
+node_lineno(mrc_ccontext *c, mrc_node *node)
+{
+  return loc_lineno(c, &((pm_node_t *)node)->location);
+}
+
+/* The line a call is on is the one its method name is on, as in CRuby, and
+   not the one its receiver starts on or its last argument is on. To be set
+   when these have been generated, right before the instruction that calls. */
+static void
+set_call_lineno(mrc_codegen_scope *s, pm_call_node_t *call)
+{
+  const pm_location_t *loc = &call->message_loc;
+  if (loc->length == 0) loc = &call->base.location;   /* `recv.()` */
+  s->lineno = loc_lineno(s->c, loc);
 }
 
 /* `alias` and `undef` take compile-time symbol indices, but prism hands them a
@@ -2189,8 +2277,21 @@ gen_anon_splat(mrc_codegen_scope *s, mrc_sym sym)
   push();
 }
 
+/* Whether a keyword hash is made of `**` alone, and so may come out empty. */
+static mrc_bool
+all_double_splat_p(mrc_node *tree)
+{
+  CAST(keyword_hash);
+  for (size_t i = 0; i < cast->elements.size; i++) {
+    if (nint(cast->elements.nodes[i]) != PM_ASSOC_SPLAT_NODE) return FALSE;
+  }
+  return TRUE;
+}
+
 /* The first `upto` of the arguments, which is all of them for gen_values()
-   below.  An attribute write asks for one fewer: the last of its arguments
+   below.  With a limit of 0 they are the elements of an array, `[1, k: 2]` or
+   `return 1, k: 2`, where the keywords are a hash like any other element; a
+   call passes its keywords on its own, so they are left to the caller.  An attribute write asks for one fewer: the last of its arguments
    is the value being assigned, which it has to hold on to rather than let
    into the array a splat gathers the rest into. */
 static int
@@ -2203,6 +2304,7 @@ gen_values_upto(mrc_codegen_scope *s, mrc_node *tree, int val, int limit, size_t
   int n = 0;
   int first = 1;
   int slimit = GEN_VAL_STACK_MAX;
+  mrc_bool ary = (limit == 0);
 
   if (limit == 0) limit = GEN_LIT_ARY_MAX;
   if (cursp() >= slimit) slimit = INT16_MAX;
@@ -2218,14 +2320,19 @@ gen_values_upto(mrc_codegen_scope *s, mrc_node *tree, int val, int limit, size_t
 
   for (size_t i = 0; i < upto; i++) {
     t = (mrc_node *)cast->arguments.nodes[i];
-    if (nint(t) == PM_KEYWORD_HASH_NODE) break;
+    if (nint(t) == PM_KEYWORD_HASH_NODE && !ary) break;
+    /* `[1, **h]` has no hash in it when h is empty */
+    int is_dsplat = nint(t) == PM_KEYWORD_HASH_NODE && all_double_splat_p(t);
     int is_splat = nint(t) == PM_SPLAT_NODE;
     int is_forwarding = nint(t) == PM_FORWARDING_ARGUMENTS_NODE;
 
-    if (is_splat || is_forwarding || cursp() >= slimit) { /* flush stack */
+    if (is_splat || is_dsplat || is_forwarding || cursp() >= slimit) { /* flush stack */
       pop_n(n);
       if (first) {
-        if (n == 0) {
+        if (n == 0 && is_dsplat) {
+          genop_2(s, OP_ARRAY, cursp(), 0);
+        }
+        else if (n == 0) {
           genop_1(s, OP_LOADNIL, cursp());
         }
         else {
@@ -2255,6 +2362,17 @@ gen_values_upto(mrc_codegen_scope *s, mrc_node *tree, int val, int limit, size_t
       pop(); pop();
       genop_1(s, OP_ARYCAT, cursp());
       push();
+    }
+    else if (is_dsplat) {
+      codegen(s, t, val);
+      gen_move(s, cursp(), cursp()-1, 1);
+      push(); push(); pop(); pop(); /* space for a block */
+      genop_3(s, OP_SEND, cursp(), new_sym(s, MRC_SYM_2(__empty_p)), 0);
+      uint32_t skip = genjmp2(s, OP_JMPIF, cursp(), JMPLINK_START, val);
+      pop(); pop();
+      genop_2(s, OP_ARYPUSH, cursp(), 1);
+      push();
+      dispatch(s, skip);
     }
     else if (is_forwarding) {
       /* ARYCAT rest args (*) into the flushed array */
@@ -2302,43 +2420,214 @@ gen_values(mrc_codegen_scope *s, mrc_node *tree, int val, int limit)
   return gen_values_upto(s, tree, val, limit, cast->arguments.size);
 }
 
+/* Go over one operand of a target: evaluate it when `sp` is negative, or else
+   load it at cursp(). An operand that is the same whenever it is read is left
+   to the load. */
 static void
-gen_assignment(mrc_codegen_scope *s, mrc_node *tree, mrc_node *rhs, int sp, int val)
+gen_operand(mrc_codegen_scope *s, mrc_node *tree, int sp)
 {
-  int idx;
+  int type = nint(tree);
+  mrc_bool fixed = type == PM_SELF_NODE || type == PM_NIL_NODE ||
+                   type == PM_TRUE_NODE || type == PM_FALSE_NODE ||
+                   type == PM_INTEGER_NODE || type == PM_SYMBOL_NODE;
+
+  if (fixed == (0 <= sp)) {
+    uint16_t lineno = s->lineno;
+    codegen(s, tree, VAL);
+    s->lineno = lineno;         /* the line stays that of the target */
+  }
+  else if (!fixed) {
+    genop_2(s, OP_MOVE, cursp(), s->operand++);
+    push();
+  }
+}
+
+static int gen_target_list(mrc_codegen_scope *s, const pm_node_list_t *list, int sp);
+
+/* A target of a multiple assignment is gone over twice. With a negative `sp`,
+   what it is assigned through is evaluated and left on the stack: the receiver
+   and the indices of `a.b` and `a[i]`, and the `A` of `A::B`. That is done for
+   all targets, from left to right, before the value and before the first target
+   is assigned. The caller then sets `s->operand` to the first of these
+   registers, and the second call, in the same order, assigns the value in `sp`.
+   It copies the operands to the top of the stack, as a send takes the registers
+   above its receiver, where the operands of the targets that follow are. */
+static void
+gen_target(mrc_codegen_scope *s, mrc_node *tree, int sp)
+{
+  mrc_node *recv;
+  mrc_sym name;
+  int op = OP_SEND;
+  int n = 0;                    /* registers between the receiver and the value */
+  int argc = 1;
+
+  /* the values, which may be on lines of their own, have moved the line on */
+  if (0 <= sp) s->lineno = node_lineno(s->c, tree);
 
   switch (nint(tree)) {
-    case PM_LOCAL_VARIABLE_WRITE_NODE:
-    case PM_LOCAL_VARIABLE_TARGET_NODE:
-    case PM_INSTANCE_VARIABLE_WRITE_NODE:
-    case PM_INSTANCE_VARIABLE_TARGET_NODE:
-    case PM_CONSTANT_WRITE_NODE:
-    case PM_CONSTANT_TARGET_NODE:
-    case PM_GLOBAL_VARIABLE_WRITE_NODE:
-    case PM_GLOBAL_VARIABLE_TARGET_NODE:
-    case PM_CLASS_VARIABLE_WRITE_NODE:
-    case PM_CLASS_VARIABLE_TARGET_NODE:
+    case PM_MULTI_WRITE_NODE:
     case PM_MULTI_TARGET_NODE:
-    case PM_REQUIRED_PARAMETER_NODE:
+    {
+      CAST(multi_write);
+      if (0 <= sp) {
+        gen_massignment(s, tree, sp, NOVAL);
+        return;
+      }
+      gen_target_list(s, &cast->lefts, sp);
+      if (cast->rest) {
+        gen_target(s, cast->rest, sp);
+      }
+      gen_target_list(s, &cast->rights, sp);
+      return;
+    }
+    case PM_SPLAT_NODE:
+    {
+      CAST(splat);
+      if (cast->expression) {
+        gen_target(s, cast->expression, sp);
+      }
+      return;
+    }
+    case PM_CONSTANT_PATH_TARGET_NODE:
+    {
+      CAST(constant_path_target);
+      if (0 <= sp) {
+        /* OP_SETMCNST takes the value, which lives in sp, and next to it what
+           the path is looked up in */
+        genop_2(s, OP_MOVE, cursp(), sp);
+        push();
+      }
+      if (cast->parent) {
+        gen_operand(s, cast->parent, sp);
+      }
+      if (0 <= sp) {
+        if (!cast->parent) {
+          genop_1(s, OP_OCLASS, cursp());
+          push();
+        }
+        pop_n(2);
+        genop_2(s, OP_SETMCNST, cursp(), new_sym(s, cast->name));
+      }
+      return;
+    }
     case PM_INDEX_TARGET_NODE:
+    {
+      CAST(index_target);
+      pm_arguments_node_t *args = cast->arguments; /* NULL for `a[]` */
+      recv = cast->receiver;
+      name = MRC_OPSYM_2(aset);
+      gen_operand(s, recv, sp);
+      if (args == NULL) break;
+      n = (int)args->arguments.size;
+      /* The indices are gathered in an array when there is a splat, or more of
+         them than a count carries. The limit is 13 rather than 14, as the
+         value to assign is an argument too, and a count that reaches
+         CALL_MAXARGS is the mark for an array. */
+      if (13 < n || (args->base.flags & PM_ARGUMENTS_NODE_FLAGS_CONTAINS_SPLAT)) {
+        if (sp < 0) {
+          gen_values(s, (mrc_node *)args, VAL, 13);
+        }
+        else {
+          genop_2(s, OP_MOVE, cursp(), s->operand++);
+        }
+        push();
+        argc = CALL_MAXARGS;
+        break;
+      }
+      for (int i = 0; i < n; i++) {
+        gen_operand(s, args->arguments.nodes[i], sp);
+      }
+      argc = n + 1;
+      if (n == 1) op = OP_SETIDX;
+      break;
+    }
     case PM_CALL_TARGET_NODE:
     {
-      if (rhs) {
-        codegen(s, rhs, VAL);
-        pop();
-        sp = cursp();
+      CAST(call_target);
+      recv = cast->receiver;
+      name = cast->name;
+      if (nint(recv) == PM_SELF_NODE) {
+        /* a written `self` is a call on self, so OP_SSEND, which fills the
+           receiver register itself */
+        if (sp < 0) return;
+        push();
+        op = OP_SSEND;
+      }
+      else {
+        gen_operand(s, recv, sp);
       }
       break;
     }
-    case PM_CONSTANT_PATH_WRITE_NODE:
-      break;
     default:
-    {
-      codegen_error(s, "Not implemented (#1)");
-      break;
+      if (0 <= sp) gen_assignment(s, tree, sp, NOVAL);
+      return;
+  }
+  if (sp < 0) return;
+
+  /* The value goes in the register after the receiver and the indices. That one
+     and the block slot, which the send or the fallback of OP_SETIDX sets, are
+     reserved so that `nregs` accounts for them. */
+  genop_2(s, OP_MOVE, cursp(), sp);
+  push();
+  if (argc == CALL_MAXARGS) {
+    /* the value joins the indices in the array, and leaves its register to be
+       the block slot */
+    pop_n(2);
+    genop_2(s, OP_ARYPUSH, cursp(), 1);
+    pop();
+  }
+  else {
+    push();
+    pop_n(n+3);
+  }
+  if (op == OP_SETIDX) {
+    genop_1(s, OP_SETIDX, cursp());
+  }
+  else {
+    genop_3(s, op, cursp(), new_sym(s, name), argc);
+  }
+}
+
+/* gen_target() for the targets in `list`. They are assigned the values in `sp`
+   and up, which end at cursp(), and nil when there are no more of them. Return
+   the register after the last value taken. */
+static int
+gen_target_list(mrc_codegen_scope *s, const pm_node_list_t *list, int sp)
+{
+  int end = cursp();
+
+  for (size_t i = 0; i < list->size; i++) {
+    if (sp < end) {
+      gen_target(s, list->nodes[i], sp);
+      if (0 <= sp) sp++;
+    }
+    else {
+      genop_1(s, OP_LOADNIL, end);
+      push();
+      gen_target(s, list->nodes[i], end);
+      pop();
     }
   }
+  return sp;
+}
 
+/* Assign the value in `sp` to the target of a `for` or a `rescue`, with what it
+   is assigned through evaluated here. */
+static void
+gen_single_target(mrc_codegen_scope *s, mrc_node *tree, int sp)
+{
+  int ops = cursp();
+  gen_target(s, tree, -1);
+  int n = cursp() - ops;
+  s->operand = ops;
+  gen_target(s, tree, sp);
+  pop_n(n);
+}
+
+/* Assign the value in `sp` to a variable or a constant. */
+static void
+gen_assignment(mrc_codegen_scope *s, mrc_node *tree, int sp, int val)
+{
   switch (nint(tree)) {
     case PM_LOCAL_VARIABLE_WRITE_NODE:
     case PM_LOCAL_VARIABLE_TARGET_NODE:
@@ -2370,32 +2659,6 @@ gen_assignment(mrc_codegen_scope *s, mrc_node *tree, mrc_node *rhs, int sp, int 
       gen_setxv(s, OP_SETCONST, sp, cast->name, val);
       break;
     }
-    case PM_CONSTANT_PATH_WRITE_NODE:
-    case PM_CONSTANT_PATH_TARGET_NODE:
-    {
-      CAST(constant_path_write);
-      if (sp) {
-        gen_move(s, cursp(), sp, 0);
-      }
-      sp = cursp();
-      push();
-      if (cast->target->parent) {
-        codegen(s, cast->target->parent, VAL);
-        idx = new_sym(s, cast->target->name);
-      }
-      else {   /* NODE_COLON3 */
-        genop_1(s, OP_OCLASS, cursp());
-        push();
-        idx = new_sym(s, cast->target->name);
-      }
-      if (rhs) {
-        codegen(s, rhs, VAL); pop();
-        gen_move(s, sp, cursp(), 0);
-      }
-      pop_n(2);
-      genop_2(s, OP_SETMCNST, sp, idx);
-      break;
-    }
     case PM_GLOBAL_VARIABLE_WRITE_NODE:
     case PM_GLOBAL_VARIABLE_TARGET_NODE:
     {
@@ -2410,76 +2673,9 @@ gen_assignment(mrc_codegen_scope *s, mrc_node *tree, mrc_node *rhs, int sp, int 
       gen_setxv(s, OP_SETCV, sp, cast->name, val);
       break;
     }
-    case PM_MULTI_TARGET_NODE:
-    {
-      gen_massignment(s, tree, sp, val);
-      break;
-    }
-    case PM_INDEX_TARGET_NODE:
-    {
-      CAST(index_target);
-      codegen(s, cast->receiver, VAL);
-      /* 13 rather than 14: the value to assign is an argument too, and a
-         count that reaches CALL_MAXARGS is the mark for arguments gathered
-         in an array rather than a count of them. */
-      int n = gen_values(s, (mrc_node *)cast->arguments, VAL, 13);
-      if (n < 0) {
-        /* More indices than a count carries: gen_values() gathered them into
-           an array at cursp(), and the value joins them there. */
-        push();
-        genop_2(s, OP_MOVE, cursp(), sp);
-        push();          /* the value, which is also the block slot the send
-                            reads after the array */
-        pop();
-        pop();
-        genop_2(s, OP_ARYPUSH, cursp(), 1);
-        pop();
-        genop_3(s, OP_SEND, cursp(), new_sym(s, MRC_OPSYM_2(aset)), CALL_MAXARGS);
-        break;
-      }
-      /* the value to assign lives in sp (set by the caller for multiple
-         assignment); cursp()-n*2+1 would point at an index register */
-      genop_2(s, OP_MOVE, cursp(), sp);
-      push();  /* reserve the value register so nregs accounts for it */
-      if (n == 1) {
-        push(); pop();  /* and the block slot the OP_SETIDX fallback sets */
-        pop_n(3);
-        genop_1(s, OP_SETIDX, cursp());
-      }
-      else {
-        push(); pop();  /* touch block slot so nregs covers the OP_SEND */
-        pop_n(n+2);
-        genop_3(s, OP_SEND, cursp(), new_sym(s, MRC_OPSYM_2(aset)), n+1);
-      }
-      break;
-    }
-    case PM_CALL_TARGET_NODE:
-    {
-      CAST(call_target);
-      /* a written `self` is a call on self, so OP_SSEND, which fills the
-         receiver register itself */
-      int noself = nint(cast->receiver) == PM_SELF_NODE;
-      if (noself) {
-        push();
-      }
-      else {
-        codegen(s, cast->receiver, VAL);
-      }
-      /* the value to assign lives in sp (set by the caller for multiple
-         assignment) and goes in the register after the receiver, which the
-         `aset` arm above reserves the same way: the OP_SEND below reads its
-         one argument from there and its block from the register after that,
-         so both have to be counted or `nregs` leaves the frame short of them */
-      genop_2(s, OP_MOVE, cursp(), sp);
-      push();  /* reserve the value register so nregs accounts for it */
-      push(); pop();  /* touch block slot so nregs covers the OP_SEND */
-      pop_n(2);
-      genop_3(s, noself ? OP_SSEND : OP_SEND, cursp(), new_sym(s, cast->name), 1);
-      break;
-    }
     default:
     {
-      codegen_error(s, "Not implemented (#2)");
+      codegen_error(s, "Not implemented (#1)");
       break;
     }
   }
@@ -2738,6 +2934,7 @@ gen_call_assign(mrc_codegen_scope *s, mrc_node *tree, int val, int safe, int rec
 
   push(); pop();
   s->sp = callsp;
+  set_call_lineno(s, cast);
 
   if (opt_op == OP_SETIDX && n == 2) {
     genop_1(s, OP_SETIDX, cursp());
@@ -2849,6 +3046,7 @@ gen_call(mrc_codegen_scope *s, mrc_node *tree, int val, int safe, int recv_ready
   }
   push();pop();
   s->sp = sp_save;
+  set_call_lineno(s, cast);
 
   if (!noop && sym == MRC_OPSYM_2(add) && n == 1)  {
     gen_addsub(s, OP_ADD, cursp());
@@ -2938,6 +3136,32 @@ gen_aref_scratch(mrc_codegen_scope *s, int len)
   return scratch;
 }
 
+/* The mrbc a build makes for itself has neither target macro set, and compiles
+   for mruby. */
+#if defined(MRB_USE_TO_ARY) && !defined(MRC_TARGET_MRUBYC)
+# define MRC_CALL_TO_ARY
+#endif
+
+#ifdef MRC_CALL_TO_ARY
+/* Leave the array that the value at `rhs` stands for in cursp(): what its
+   `to_ary` answers, or the value itself. `Object` takes the call, as the
+   value may be a BasicObject. */
+static void
+gen_masgn_ary(mrc_codegen_scope *s, int rhs)
+{
+  static const char mid[] = "__masgn_ary";
+  int reg = cursp();
+
+  genop_1(s, OP_OCLASS, reg);
+  push();
+  gen_move(s, cursp(), rhs, 1);
+  push(); push(); pop();        /* argument and block slot */
+  pop(); pop();
+  genop_3(s, OP_SEND, reg, new_sym(s, nsym(s->c->p, (const uint8_t*)mid, sizeof(mid)-1)), 1);
+}
+#endif
+
+/* `s->operand` is where the operands of the targets are; see gen_target(). */
 static void
 gen_massignment(mrc_codegen_scope *s, mrc_node *tree, int rhs, int val)
 {
@@ -2947,6 +3171,7 @@ gen_massignment(mrc_codegen_scope *s, mrc_node *tree, int rhs, int val)
   int base = rhs; /* the array the index below counts from */
   int idx = 0;    /* how far into `base` the pre targets have come */
   int scratch;
+  int held = 0;   /* registers taken for the converted array */
 
   /* The post count is the third operand of OP_APOST and cannot be rebased
      away: whether the post targets are filled from the front or from the back
@@ -2955,6 +3180,11 @@ gen_massignment(mrc_codegen_scope *s, mrc_node *tree, int rhs, int val)
   if (255 < post) {
     codegen_error(s, "too many post-splat assignment targets");
   }
+#ifdef MRC_CALL_TO_ARY
+  gen_masgn_ary(s, rhs);
+  base = cursp();
+  push(); held = 1;             /* kept until the targets are filled */
+#endif
   scratch = gen_aref_scratch(s, n);
   if (0 < n) { /* pre */
     for (int i = 0; i < n; i++) {
@@ -2965,7 +3195,7 @@ gen_massignment(mrc_codegen_scope *s, mrc_node *tree, int rhs, int val)
       int sp = cursp();
       genop_3(s, OP_AREF, sp, base, idx++);
       push();
-      gen_assignment(s, cast->lefts.nodes[i], NULL, sp, NOVAL);
+      gen_target(s, cast->lefts.nodes[i], sp);
       pop();
     }
   }
@@ -2978,19 +3208,16 @@ gen_massignment(mrc_codegen_scope *s, mrc_node *tree, int rhs, int val)
     push_n(post+1);
     genop_3(s, OP_APOST, sp, idx, post);
     if (has_rest) { /* rest */
-      pm_node_t *rest_expr = ((pm_splat_node_t *)cast->rest)->expression;
-      if (rest_expr) {
-        gen_assignment(s, rest_expr, NULL, sp, NOVAL);
-      }
+      gen_target(s, cast->rest, sp);
     }
-    for (int i = 0; i < post; i++) {
-      gen_assignment(s, cast->rights.nodes[i], NULL, sp+i+1, NOVAL);
-    }
+    gen_target_list(s, &cast->rights, sp+1);
     pop_n(post+1);
     if (0 <= scratch) { /* the value is the original array, not a rebased one */
       pop();
       scratch = -1;
     }
+    pop_n(held);
+    held = 0;
     if (val) {
       gen_move(s, cursp(), rhs, 0);
     }
@@ -2998,6 +3225,7 @@ gen_massignment(mrc_codegen_scope *s, mrc_node *tree, int rhs, int val)
   if (0 <= scratch) {
     pop();
   }
+  pop_n(held);
 }
 
 /* Fail the match unless `value` answers `===` for the value at `target`: the
@@ -3207,7 +3435,7 @@ codegen_pattern_1(mrc_codegen_scope *s, mrc_node *pattern, int target, uint32_t 
   }
 
   switch (nint(pattern)) {
-  /* Value patterns: literals */
+  /* Value patterns: literals and constants */
   case PM_INTEGER_NODE:
   case PM_FLOAT_NODE:
   case PM_RATIONAL_NODE:
@@ -3215,6 +3443,7 @@ codegen_pattern_1(mrc_codegen_scope *s, mrc_node *pattern, int target, uint32_t 
   case PM_STRING_NODE:
   case PM_INTERPOLATED_STRING_NODE:
   case PM_X_STRING_NODE:
+  case PM_INTERPOLATED_X_STRING_NODE:
   case PM_SYMBOL_NODE:
   case PM_INTERPOLATED_SYMBOL_NODE:
   case PM_REGULAR_EXPRESSION_NODE:
@@ -3223,6 +3452,12 @@ codegen_pattern_1(mrc_codegen_scope *s, mrc_node *pattern, int target, uint32_t 
   case PM_TRUE_NODE:
   case PM_FALSE_NODE:
   case PM_NIL_NODE:
+  case PM_SELF_NODE:
+  case PM_SOURCE_FILE_NODE:
+  case PM_SOURCE_LINE_NODE:
+  case PM_SOURCE_ENCODING_NODE:
+  case PM_ARRAY_NODE:   /* %w[] and %i[] */
+  case PM_LAMBDA_NODE:
   case PM_CONSTANT_READ_NODE:
   case PM_CONSTANT_PATH_NODE:
     {
@@ -3286,12 +3521,16 @@ codegen_pattern_1(mrc_codegen_scope *s, mrc_node *pattern, int target, uint32_t 
          by chance and had that operand rewritten. */
       struct mrc_insn_data last = mrc_last_insn(s);
       if (nint(pat_alt->left) != PM_ALTERNATION_PATTERN_NODE &&
+          /* nothing may already jump here: an alternation nested in the
+             left pattern sends its successes to this pc, and the rewrite
+             makes this pc the place the left pattern fails to */
+          s->lastlabel != s->pc &&
           left_fail != JMPLINK_START && left_fail + 2 == s->pc &&
           last.insn == OP_JMPNOT && addr_pc(s, last.addr) + 2 == left_fail) {
         /* Extract the previous link from the JMPNOT chain */
         int16_t prev_offset = (int16_t)PEEK_S(s->iseq + left_fail);
         int32_t next_addr = (int32_t)(left_fail + 2) + prev_offset;
-        uint32_t prev_link = (next_addr == 0) ? JMPLINK_START : (uint32_t)next_addr;
+        uint32_t prev_link = (prev_offset == 0 || next_addr == 0) ? JMPLINK_START : (uint32_t)next_addr;
         /* Convert JMPNOT to JMPIF */
         s->iseq[left_fail - 2] = OP_JMPIF;
         /* Clear offset to mark end of success chain */
@@ -3880,12 +4119,7 @@ for_body(mrc_codegen_scope *s, mrc_node *tree)
   /* generate loop variable */
   n2 = cast->index;
   genop_W(s, OP_ENTER, 0x40000);
-  if (nint(n2) == PM_MULTI_TARGET_NODE) {
-    gen_massignment(s, n2, 1, VAL);
-  }
-  else {
-    gen_assignment(s, n2, NULL, 1, NOVAL);
-  }
+  gen_single_target(s, n2, 1);
   /* construct loop */
   lp = loop_push(s, LOOP_FOR);
   lp->pc1 = new_label(s);
@@ -4363,9 +4597,33 @@ gen_lvar(mrc_codegen_scope *s, mrc_sym name, int depth)
   push();
 }
 
+/* Read what `||=` may find missing, a constant or a class variable: false
+   when the read raises. OP_GETMCNST has its operand at cursp() already. */
 static void
-gen_binary_operator(mrc_codegen_scope *s, mrc_sym binary_operator)
+gen_get_or_false(mrc_codegen_scope *s, int op_get, int idx)
 {
+  struct loopinfo *lp = loop_push(s, LOOP_BEGIN);
+  int catch_entry, begin, end, noexc;
+
+  lp->pc0 = new_label(s);
+  catch_entry = catch_handler_new(s);
+  begin = s->pc;
+  genop_2(s, op_get, cursp(), idx);
+  end = s->pc;
+  noexc = genjmp_0(s, OP_JMP);
+  lp->type = LOOP_RESCUE;
+  catch_handler_set(s, catch_entry, MRC_CATCH_RESCUE, begin, end, s->pc);
+  genop_1(s, OP_EXCEPT, cursp());
+  genop_1(s, OP_LOADFALSE, cursp());
+  dispatch(s, noexc);
+  loop_pop(s, NOVAL);
+  push();
+}
+
+static void
+gen_binary_operator(mrc_codegen_scope *s, mrc_node *tree, mrc_sym binary_operator)
+{
+  s->lineno = node_lineno(s->c, tree);
   if (binary_operator == MRC_OPSYM_2(add)) {
     gen_addsub(s, OP_ADD, cursp());
   }
@@ -4509,7 +4767,9 @@ gen_rescue(mrc_codegen_scope *s, mrc_node *tree, uint32_t *pos1, int *exc, uint3
   genop_2(s, OP_SETGV, *exc, new_sym(s, MRC_SYM_2(errinfo)));
   /* exc_var: `=> e` */
   if (rescue->reference) {
-    gen_assignment(s, rescue->reference, NULL, *exc, NOVAL);
+    push();   /* keep the exception: the receiver of `=> a.b` goes above it */
+    gen_single_target(s, rescue->reference, *exc);
+    pop();
   }
   /* handle body */
   codegen(s, (mrc_node *)rescue->statements, val);
@@ -4545,19 +4805,14 @@ gen_ensure(mrc_codegen_scope *s, mrc_node *tree, uint32_t catch_entry, uint32_t 
   push();
   /* An exception unwinding through the ensure is what `$!` names while it
      runs, and what `$!` held before is put back on the way out.  A normal
-     entry and a `break` or `return` passing through leave the name alone:
-     the register then holds `nil` or a break, neither an exception. */
+     entry leaves the name alone, and so does a `break` or `return` passing
+     through: the register then holds `nil` or a break, and an assignment of
+     the latter to `$!` changes nothing.  OP_RESCUE is not the one to tell
+     them apart, as it may call a `===` of the program. */
   errsave = cursp();
   genop_2(s, OP_GETGV, errsave, new_sym(s, MRC_SYM_2(errinfo)));
   push();
-  /* `::Exception` rather than the lexical name, which a library that keeps
-     an `Exception` of its own would shadow. */
-  genop_1(s, OP_OCLASS, cursp());
-  genop_2(s, OP_GETMCNST, cursp(), new_sym(s, MRC_SYM_1(Exception)));
-  push();
-  pop();
-  genop_2(s, OP_RESCUE, idx, cursp());
-  skip = genjmp2_0(s, OP_JMPNOT, cursp(), NOVAL);
+  skip = genjmp2_0(s, OP_JMPNIL, idx, NOVAL);
   genop_2(s, OP_SETGV, idx, new_sym(s, MRC_SYM_2(errinfo)));
   dispatch(s, skip);
   body_catch = catch_handler_new(s);
@@ -5287,12 +5542,9 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
   case NODE_TYPE##_WRITE_NODE: \
     { \
       CAST_TYPE##_write_node_t *cast = (CAST_TYPE##_write_node_t *)tree; \
-      gen_assignment(s, tree, (mrc_node *)cast->value, 0, val); \
-      break; \
-    } \
-  case NODE_TYPE##_TARGET_NODE: \
-    { \
-      gen_assignment(s, tree, NULL, 0, val); \
+      codegen(s, cast->value, VAL); \
+      pop(); \
+      gen_assignment(s, tree, cursp(), val); \
       break; \
     }
     case_WRITE_NODE(PM_INSTANCE_VARIABLE, pm_instance_variable)
@@ -5300,104 +5552,131 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
     case_WRITE_NODE(PM_CONSTANT, pm_constant)
     case_WRITE_NODE(PM_GLOBAL_VARIABLE, pm_global_variable)
     case_WRITE_NODE(PM_CLASS_VARIABLE, pm_global_variable)
-    case_WRITE_NODE(PM_CONSTANT_PATH, pm_constant_path)
+    case PM_CONSTANT_PATH_WRITE_NODE:
+    {
+      CAST(constant_path_write);
+      int sp = cursp();
+      push();
+      /* `A` of `A::B = v` is evaluated before the value */
+      if (cast->target->parent) {
+        codegen(s, cast->target->parent, VAL);
+      }
+      else {   /* NODE_COLON3 */
+        genop_1(s, OP_OCLASS, cursp());
+        push();
+      }
+      int idx = new_sym(s, cast->target->name);
+      codegen(s, cast->value, VAL); pop();
+      gen_move(s, sp, cursp(), 0);
+      pop_n(2);
+      genop_2(s, OP_SETMCNST, sp, idx);
+      if (val) push();
+      break;
+    }
     case PM_MULTI_WRITE_NODE:
     {
       CAST(multi_write);
-      size_t len = 0, n = 0, post = 0;
       CAST3(array, cast->value, t);
+      int ops = cursp();
+      gen_target(s, tree, -1);
       int rhs = cursp();
+      int held = rhs - ops;
 
       if (!val && nint((mrc_node *)t) == PM_ARRAY_NODE && !(t->base.flags & PM_ARRAY_NODE_FLAGS_CONTAINS_SPLAT) ) {
         /* fixed rhs */
-        len = t->elements.size;
-        for (size_t i = 0; i < len; i++) {
+        for (size_t i = 0; i < t->elements.size; i++) {
           codegen(s, t->elements.nodes[i], VAL);
         }
-        if (0 < cast->lefts.size) {
-          n = 0;
-          for (size_t i = 0; i < cast->lefts.size; i++) {
-            if (i < len) {
-              gen_assignment(s, cast->lefts.nodes[i], NULL, rhs+n, NOVAL);
-              n++;
+        s->operand = ops;
+        int sp = gen_target_list(s, &cast->lefts, rhs);
+        if (cast->rest) {
+          /* `a, = ...` and `a, * = ...` have no target for the rest */
+          pm_node_t *rest_expr = nint(cast->rest) == PM_IMPLICIT_REST_NODE
+            ? NULL : ((pm_splat_node_t *)cast->rest)->expression;
+          int reg = cursp();
+          int rn = reg - sp - (int)cast->rights.size;
+          if (rn < 0) rn = 0;
+          if (rest_expr) {
+            if (reg == sp) {
+              genop_2(s, OP_ARRAY, reg, rn);
             }
             else {
-              int sp = cursp();
-              genop_1(s, OP_LOADNIL, sp);
-              push();
-              gen_assignment(s, cast->lefts.nodes[i], NULL, sp, NOVAL);
-              pop();
+              genop_3(s, OP_ARRAY2, reg, sp, rn);
             }
-          }
-        }
-        post = cast->rights.size;
-        if (cast->rest && nint(cast->rest) != PM_IMPLICIT_REST_NODE) {
-          int rn;
-          if (len < post + n) {
-            rn = 0;
-          }
-          else {
-            rn = len - post - n;
-          }
-          if (cursp() == rhs+n) {
-            genop_2(s, OP_ARRAY, cursp(), rn);
-          }
-          else {
-            genop_3(s, OP_ARRAY2, cursp(), rhs+n, rn);
-          }
-          if (((pm_splat_node_t *)cast->rest)->expression) {
-            int sp = cursp();
             /* the array is above the values but not reserved; a target that is
                a call or an index assigns through a send whose receiver is built
                at cursp() and would overwrite it */
             push();
-            gen_assignment(s, ((pm_splat_node_t *)cast->rest)->expression, NULL, sp, NOVAL);
+            gen_target(s, rest_expr, reg);
             pop();
           }
-          n += rn;
+          sp += rn;
         }
-        else if (cast->rest && nint(cast->rest) == PM_IMPLICIT_REST_NODE) {
-          /* trailing comma: just consume the rest without assignment */
-          int rn;
-          if (len < post + n) {
-            rn = 0;
-          }
-          else {
-            rn = len - post - n;
-          }
-          n += rn;
-        }
-        if (0 < post) {
-          for (size_t i = 0; i < post; i++) {
-            if (n < len) {
-              gen_assignment(s, cast->rights.nodes[i], NULL, rhs+n, NOVAL);
-              n++;
-            }
-            else {
-              int sp = cursp();
-              genop_1(s, OP_LOADNIL, sp);
-              push();
-              gen_assignment(s, cast->rights.nodes[i], NULL, sp, NOVAL);
-              pop();
-              n++;
-            }
-          }
-        }
-        pop_n(len);
+        gen_target_list(s, &cast->rights, sp);
+        pop_n(cursp() - rhs);
       }
       else {
         /* variable rhs */
         codegen(s, cast->value, VAL);
+        s->operand = ops;
         gen_massignment(s, tree, rhs, val);
-        if (!val) {
-          pop();
+        pop();
+      }
+      pop_n(held);
+      if (val) {
+        if (held) {
+          genop_2(s, OP_MOVE, cursp(), rhs);
         }
+        push();
       }
       break;
     }
     case PM_CONSTANT_PATH_OPERATOR_WRITE_NODE:
+    case PM_CONSTANT_PATH_OR_WRITE_NODE:
+    case PM_CONSTANT_PATH_AND_WRITE_NODE:
     {
-      codegen_error(s, "constant re-assignment");
+      /* the three nodes have the path and the value at the same place */
+      CAST(constant_path_or_write);
+      int idx = new_sym(s, cast->target->name);
+      int sp = cursp();
+      uint32_t pos = JMPLINK_START;
+
+      /* OP_SETMCNST takes the value and, next to it, what the path is
+         looked up in, which is evaluated once */
+      push();
+      if (cast->target->parent) {
+        codegen(s, cast->target->parent, VAL);
+      }
+      else {
+        genop_1(s, OP_OCLASS, cursp());
+        push();
+      }
+      gen_move(s, cursp(), sp+1, 1);
+      if (nt == PM_CONSTANT_PATH_OR_WRITE_NODE) {
+        gen_get_or_false(s, OP_GETMCNST, idx);
+      }
+      else {
+        genop_2(s, OP_GETMCNST, cursp(), idx);
+        push();
+      }
+      if (nt == PM_CONSTANT_PATH_OPERATOR_WRITE_NODE) {
+        codegen(s, cast->value, VAL);
+        push(); pop();
+        pop(); pop();
+        gen_binary_operator(s, tree, ((pm_constant_path_operator_write_node_t *)tree)->binary_operator);
+      }
+      else {
+        pop();
+        gen_move(s, sp, cursp(), 1);
+        pos = genjmp2_0(s, nt == PM_CONSTANT_PATH_OR_WRITE_NODE ? OP_JMPIF : OP_JMPNOT, cursp(), VAL);
+        codegen(s, cast->value, VAL);
+        pop();
+      }
+      gen_move(s, sp, cursp(), 0);
+      genop_2(s, OP_SETMCNST, sp, idx);
+      dispatch(s, pos);
+      pop_n(2);
+      if (val) push();
       break;
     }
     case PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE:
@@ -5464,7 +5743,7 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       push(); pop();
       pop(); pop();
 
-      gen_binary_operator(s, binary_operator);
+      gen_binary_operator(s, tree, binary_operator);
       switch (nt) {
         case PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE:
           gen_assignment_lvar(s, cursp(), name, depth, val);
@@ -5547,7 +5826,7 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
         codegen(s, value, VAL);
         push(); pop();
         pop(); pop();
-        gen_binary_operator(s, binary_operator);
+        gen_binary_operator(s, tree, binary_operator);
       }
       else { /* OR or AND */
         if (0 <= vsp) {
@@ -5641,7 +5920,7 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
         codegen(s, value, VAL);
         push(); pop();
         pop(); pop();
-        gen_binary_operator(s, binary_operator);
+        gen_binary_operator(s, tree, binary_operator);
       }
       else { /* OR or AND */
         if (0 <= vsp) {
@@ -5742,28 +6021,8 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
           break;
         case PM_CLASS_VARIABLE_OR_WRITE_NODE:
         case PM_CONSTANT_OR_WRITE_NODE:
-          {
-            int catch_entry, begin, end;
-            int noexc, exc;
-            struct loopinfo *lp;
-
-            lp = loop_push(s, LOOP_BEGIN);
-            lp->pc0 = new_label(s);
-            catch_entry = catch_handler_new(s);
-            begin = s->pc;
-            exc = cursp();
-            genop_2(s, op_get, cursp(), new_sym(s, name));
-            push();
-            end = s->pc;
-            noexc = genjmp_0(s, OP_JMP);
-            lp->type = LOOP_RESCUE;
-            catch_handler_set(s, catch_entry, MRC_CATCH_RESCUE, begin, end, s->pc);
-            genop_1(s, OP_EXCEPT, exc);
-            genop_1(s, OP_LOADFALSE, exc);
-            dispatch(s, noexc);
-            loop_pop(s, NOVAL);
-            break;
-          }
+          gen_get_or_false(s, op_get, new_sym(s, name));
+          break;
         default: codegen_error(s, "Not implemented (or_write_node)");
       }
       uint32_t pos;
@@ -6307,11 +6566,14 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
         codegen(s, subsequent, val);
         goto exit;
       }
+#ifndef MRC_CALL_NIL_P
+      /* `nil?` as a condition is a jump on nil, not a call */
       if (nint(predicate) == PM_CALL_NODE) {
         pm_call_node_t *n = (pm_call_node_t *)predicate;
         mrc_sym mid = n->name;
         mrc_sym sym_nil_p = MRC_SYM_2(nil_p);
-        if (mid == sym_nil_p && n->arguments == NULL) {
+        if (mid == sym_nil_p && n->arguments == NULL &&
+            !(n->base.flags & PM_CALL_NODE_FLAGS_SAFE_NAVIGATION)) {
           nil_p = TRUE;
           if (n->receiver) {
             codegen(s, (mrc_node *)n->receiver, VAL);
@@ -6323,6 +6585,7 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
           }
         }
       }
+#endif
       if (!nil_p) {
         codegen(s, predicate, VAL);
       }
@@ -6644,6 +6907,7 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       if (fail_pos != JMPLINK_START) dispatch_linked(s, fail_pos);
       genop_1(s, OP_LOADFALSE, cursp());
       genop_1(s, OP_MATCHERR, cursp());
+      push(); pop();            /* count the register in nregs */
       dispatch(s, ok);
       pop();
       if (val) {
@@ -6732,6 +6996,7 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
         /* No pattern matched: raise NoMatchingPatternError */
         genop_1(s, OP_LOADFALSE, cursp());
         genop_1(s, OP_MATCHERR, cursp());
+        push(); pop();            /* count the register in nregs */
       }
 
       /* Dispatch all end jumps */
@@ -6928,6 +7193,7 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
         gen_values(s, (mrc_node *)arguments, VAL, 14);
         push(); push(); pop(); pop();
         s->sp = sp;
+        s->lineno = node_lineno(s->c, tree);
         genop_2(s, OP_SUPER, cursp(), 0xFF);
         if (val) push();
         break;
@@ -6971,6 +7237,7 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       }
       st++;
       pop_n(st+1);
+      s->lineno = node_lineno(s->c, tree);
       genop_2(s, OP_SUPER, cursp(), n);
       if (val) push();
       break;
@@ -7024,6 +7291,7 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
         n = 0;
       }
       s->sp = sp;
+      s->lineno = node_lineno(s->c, tree);
       genop_2(s, OP_SUPER, cursp(), n);
       if (val) push();
       break;
@@ -7075,6 +7343,7 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       }
       push(); pop(); /* space for a block */
       pop_n(st+1);
+      s->lineno = node_lineno(s->c, tree);
       genop_2S(s, OP_BLKPUSH, cursp(), mscope_operand(s, &m));
       if (nk == 0 && n < 15) {
         /* fast path: direct block call without method dispatch */
@@ -7174,6 +7443,16 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       /* for ensure */
       int ensure_catch_entry = -1, ensure_begin = 0;
       if (cast->ensure_clause && cast->ensure_clause->statements) {
+        /* `redo` jumps to the start of a block's body; the ensure has to
+           begin past it, or the jump looks like one that stays inside, as
+           `retry` is */
+        lp = s->loop;
+        while (lp && (lp->type == LOOP_BEGIN || lp->type == LOOP_RESCUE)) {
+          lp = lp->prev;
+        }
+        if (lp && lp->pc1 == s->pc) {
+          genop_0(s, OP_NOP);
+        }
         ensure_catch_entry = catch_handler_new(s);
         ensure_begin = s->pc;
       }
@@ -7254,6 +7533,9 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       pop();
       dispatch(s, noexc);
       if (cast->else_clause) {
+        /* the rescue clauses end here: a `retry` in the else clause is that
+           of a rescue outside of this begin */
+        lp->type = LOOP_BEGIN;
         codegen(s, (mrc_node *)cast->else_clause, val);
       }
       else if (val) {

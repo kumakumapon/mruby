@@ -6,6 +6,7 @@
 #include <mruby/array.h>
 #include <mruby/class.h>
 #include <mruby/data.h>
+#include <mruby/numeric.h>
 #include <mruby/string.h>
 #include <mruby/io.h>
 #include <mruby/error.h>
@@ -359,7 +360,7 @@ mrb_file_realpath(mrb_state *mrb, mrb_value klass)
 
   mrb_int argc = mrb_get_args(mrb, "o|o", &pathname, &dir_string);
   pathname = mrb_io_path(mrb, pathname);
-  if (argc == 2) {
+  if (argc == 2 && !mrb_nil_p(dir_string)) {
     mrb_value s = mrb_str_dup(mrb, mrb_io_path(mrb, dir_string));
     s = mrb_str_cat_cstr(mrb, s, FILE_SEPARATOR);
     s = mrb_str_append(mrb, s, pathname);
@@ -607,7 +608,7 @@ mrb_file_expand_path(mrb_state *mrb, mrb_value self)
   /* both to_path calls run before either string is read: one can change
      the other */
   pathv = mrb_io_path(mrb, pathv);
-  if (argc == 2) {
+  if (argc == 2 && !mrb_nil_p(dirv)) {
     default_dir = RSTRING_CSTR(mrb, mrb_io_path(mrb, dirv));
   }
   return path_expand(mrb, RSTRING_CSTR(mrb, pathv), default_dir, TRUE);
@@ -629,7 +630,7 @@ mrb_file_absolute_path(mrb_state *mrb, mrb_value self)
   mrb_int argc = mrb_get_args(mrb, "o|o", &pathv, &dirv);
   /* as in File.expand_path */
   pathv = mrb_io_path(mrb, pathv);
-  if (argc == 2) {
+  if (argc == 2 && !mrb_nil_p(dirv)) {
     default_dir = RSTRING_CSTR(mrb, mrb_io_path(mrb, dirv));
   }
   return path_expand(mrb, RSTRING_CSTR(mrb, pathv), default_dir, FALSE);
@@ -651,40 +652,42 @@ mrb_file_absolute_path_p(mrb_state *mrb, mrb_value klass)
   return mrb_bool_value(path_absolute_p(RSTRING_CSTR(mrb, path)));
 }
 
+/* File#_atime, #_mtime and #_ctime: [seconds, microseconds] since the Epoch,
+   which File#atime and the others turn into a Time */
 static mrb_value
 mrb_file_atime(mrb_state *mrb, mrb_value self)
 {
   int fd = mrb_io_fileno(mrb, self);
-  mrb_io_stat st;
+  mrb_io_stat st = { 0 };
 
   mrb->c->ci->mid = 0;
   if (mrb_hal_io_fstat(mrb, fd, &st) == -1)
     mrb_sys_fail(mrb, "atime");
-  return mrb_int_value(mrb, st.st_atime);
+  return mrb_assoc_new(mrb, mrb_int_value(mrb, st.st_atime), mrb_int_value(mrb, st.atime_usec));
 }
 
 static mrb_value
 mrb_file_ctime(mrb_state *mrb, mrb_value self)
 {
   int fd = mrb_io_fileno(mrb, self);
-  mrb_io_stat st;
+  mrb_io_stat st = { 0 };
 
   mrb->c->ci->mid = 0;
   if (mrb_hal_io_fstat(mrb, fd, &st) == -1)
     mrb_sys_fail(mrb, "ctime");
-  return mrb_int_value(mrb, st.st_ctime);
+  return mrb_assoc_new(mrb, mrb_int_value(mrb, st.st_ctime), mrb_int_value(mrb, st.ctime_usec));
 }
 
 static mrb_value
 mrb_file_mtime(mrb_state *mrb, mrb_value self)
 {
   int fd = mrb_io_fileno(mrb, self);
-  mrb_io_stat st;
+  mrb_io_stat st = { 0 };
 
   mrb->c->ci->mid = 0;
   if (mrb_hal_io_fstat(mrb, fd, &st) == -1)
     mrb_sys_fail(mrb, "mtime");
-  return mrb_int_value(mrb, st.st_mtime);
+  return mrb_assoc_new(mrb, mrb_int_value(mrb, st.st_mtime), mrb_int_value(mrb, st.mtime_usec));
 }
 
 #ifdef MRB_HAL_IO_HAS_BIRTHTIME
@@ -901,6 +904,18 @@ mrb_file_s_utime(mrb_state *mrb, mrb_value klass)
   return mrb_fixnum_value(argc);
 }
 
+static void
+file_chmod_path(mrb_state *mrb, mrb_value name, mrb_int mode)
+{
+  const char *utf8_path = RSTRING_CSTR(mrb, mrb_io_path(mrb, name));
+  char *path = mrb_locale_from_utf8(utf8_path, -1);
+  int ret = mrb_hal_io_chmod(mrb, path, mode);
+  mrb_locale_free(path);
+  if (ret == -1) {
+    mrb_sys_fail(mrb, utf8_path);
+  }
+}
+
 /*
  * call-seq:
  *   File.chmod(mode_int, file_name, ...) -> integer
@@ -920,18 +935,116 @@ mrb_file_s_chmod(mrb_state *mrb, mrb_value klass)
 
   mrb_get_args(mrb, "i*", &mode, &filenames, &argc);
   for (int i = 0; i < argc; i++) {
-    const char *utf8_path = RSTRING_CSTR(mrb, mrb_io_path(mrb, filenames[i]));
-    char *path = mrb_locale_from_utf8(utf8_path, -1);
-    if (mrb_hal_io_chmod(mrb, path, mode) == -1) {
-      mrb_locale_free(path);
-      mrb_sys_fail(mrb, utf8_path);
-    }
-    mrb_locale_free(path);
+    file_chmod_path(mrb, filenames[i], mode);
     mrb_gc_arena_restore(mrb, ai);
   }
 
   return mrb_fixnum_value(argc);
 }
+
+/*
+ * call-seq:
+ *   file.chmod(mode_int) -> 0
+ *
+ * Changes the permission bits of the open `file` to the bit pattern
+ * represented by `mode_int`.
+ *
+ *   File.open("testfile", "w") { |f| f.chmod(0600) } #=> 0
+ */
+#ifndef MRB_HAL_IO_HAS_FCHMOD
+/* not by the path instead, which may name another file by now */
+# define mrb_file_chmod mrb_notimplement_m
+#else
+static mrb_value
+mrb_file_chmod(mrb_state *mrb, mrb_value self)
+{
+  mrb_int mode;
+
+  mrb_get_args(mrb, "i", &mode);
+  if (mrb_hal_io_fchmod(mrb, mrb_io_fileno(mrb, self), mode) == -1) {
+    mrb_sys_fail(mrb, "fchmod");
+  }
+  return mrb_fixnum_value(0);
+}
+#endif
+
+#ifndef MRB_HAL_IO_HAS_CHOWN
+/* this port's files have no owner to change: unimplemented, and named as
+   such so `respond_to?` can answer false */
+# define mrb_file_s_chown mrb_notimplement_m
+# define mrb_file_chown mrb_notimplement_m
+#else
+/* A user or group ID; nil is -1, which leaves the owner or the group as it
+   is. The range is what CRuby takes for an unsigned 32-bit ID. */
+static uint32_t
+owner_id(mrb_state *mrb, mrb_value id)
+{
+  if (mrb_nil_p(id)) return UINT32_MAX;
+
+  int64_t n = mrb_as_int64(mrb, id);
+  if (n < INT32_MIN || n > (int64_t)UINT32_MAX) {
+    mrb_raisef(mrb, E_RANGE_ERROR, "%v is out of range for a user or group ID", id);
+  }
+  return (uint32_t)n;
+}
+
+/*
+ * call-seq:
+ *   File.chown(owner_int, group_int, file_name, ...) -> integer
+ *
+ * Changes the owner and the group of the named file(s) to the given IDs, and
+ * returns the number of files. An ID of `nil` or -1 is left as it is.
+ *
+ *   File.chown(nil, 100, "testfile") #=> 1
+ */
+static mrb_value
+mrb_file_s_chown(mrb_state *mrb, mrb_value klass)
+{
+  mrb_value owner, group;
+  mrb_int argc;
+  const mrb_value *filenames;
+  int ai = mrb_gc_arena_save(mrb);
+
+  mrb_get_args(mrb, "oo*", &owner, &group, &filenames, &argc);
+  uint32_t uid = owner_id(mrb, owner);
+  uint32_t gid = owner_id(mrb, group);
+  for (mrb_int i = 0; i < argc; i++) {
+    const char *utf8_path = RSTRING_CSTR(mrb, mrb_io_path(mrb, filenames[i]));
+    char *path = mrb_locale_from_utf8(utf8_path, -1);
+    int ret = mrb_hal_io_chown(mrb, path, -1, uid, gid);
+    mrb_locale_free(path);
+    if (ret == -1) {
+      mrb_sys_fail(mrb, utf8_path);
+    }
+    mrb_gc_arena_restore(mrb, ai);
+  }
+
+  return mrb_int_value(mrb, argc);
+}
+
+/*
+ * call-seq:
+ *   file.chown(owner_int, group_int) -> 0
+ *
+ * Changes the owner and the group of the open `file` to the given IDs. An ID
+ * of `nil` or -1 is left as it is.
+ *
+ *   File.open("testfile") { |f| f.chown(nil, 100) } #=> 0
+ */
+static mrb_value
+mrb_file_chown(mrb_state *mrb, mrb_value self)
+{
+  mrb_value owner, group;
+
+  mrb_get_args(mrb, "oo", &owner, &group);
+  uint32_t uid = owner_id(mrb, owner);
+  uint32_t gid = owner_id(mrb, group);
+  if (mrb_hal_io_chown(mrb, NULL, mrb_io_fileno(mrb, self), uid, gid) == -1) {
+    mrb_sys_fail(mrb, "fchown");
+  }
+  return mrb_fixnum_value(0);
+}
+#endif
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -1012,16 +1125,22 @@ mrb_file_extname(mrb_state *mrb, mrb_value klass)
     return mrb_str_new_lit(mrb, "");
   }
 
-  // Look for the last '.' in the basename
+  // Leading dots do not start an extension
+  size_t name_start = base_start;
+  while (name_start < len && path[name_start] == '.') {
+    name_start++;
+  }
+
+  // Look for the last '.' in the rest
   ssize_t dot_pos = -1;
-  for (size_t i = base_start; i < len; i++) {
+  for (size_t i = name_start; i < len; i++) {
     if (path[i] == '.') {
       dot_pos = i;
     }
   }
 
-  // No dot found, or dot is the first character (dotfile)
-  if (dot_pos == -1 || dot_pos == (ssize_t)base_start) {
+  // No dot found
+  if (dot_pos == -1) {
     return mrb_str_new_lit(mrb, "");
   }
 
@@ -1072,6 +1191,35 @@ mrb_file_join_flatten(mrb_state *mrb, mrb_value names, mrb_value seen, mrb_value
   }
 }
 
+static void
+mrb_file_join_append(mrb_state *mrb, mrb_value result, mrb_value component,
+                     const char *sep, mrb_int sep_len)
+{
+  mrb_int result_len = RSTRING_LEN(result);
+  mrb_int component_len = RSTRING_LEN(component);
+  mrb_bool result_sep = result_len >= sep_len &&
+    memcmp(RSTRING_PTR(result) + result_len - sep_len, sep, sep_len) == 0;
+  mrb_bool component_sep = component_len >= sep_len &&
+    memcmp(RSTRING_PTR(component), sep, sep_len) == 0;
+
+  if (component_len == 0) {
+    if (!result_sep) mrb_str_cat(mrb, result, sep, sep_len);
+    return;
+  }
+  if (component_sep) {
+    while (result_sep) {
+      result_len -= sep_len;
+      result_sep = result_len >= sep_len &&
+        memcmp(RSTRING_PTR(result) + result_len - sep_len, sep, sep_len) == 0;
+    }
+    mrb_str_resize(mrb, result, result_len);
+  }
+  else if (!result_sep) {
+    mrb_str_cat(mrb, result, sep, sep_len);
+  }
+  mrb_str_cat(mrb, result, RSTRING_PTR(component), component_len);
+}
+
 /*
  * call-seq:
  *   File.join(string, ...) -> string
@@ -1119,57 +1267,10 @@ mrb_file_join(mrb_state *mrb, mrb_value klass)
   mrb_value first = RARRAY_PTR(names)[0];
   mrb_value result = mrb_str_dup(mrb, first);
 
-  // Remove trailing separator from first component
   const char *sep = FILE_SEPARATOR;
   mrb_int sep_len = strlen(sep);
-  if (RSTRING_LEN(result) > 0 &&
-      RSTRING_LEN(result) >= sep_len &&
-      memcmp(RSTRING_PTR(result) + RSTRING_LEN(result) - sep_len, sep, sep_len) == 0) {
-    mrb_str_resize(mrb, result, RSTRING_LEN(result) - sep_len);
-  }
-
-  // Process middle components
-  for (mrb_int i = 1; i < names_len - 1; i++) {
-    mrb_value component = RARRAY_PTR(names)[i];
-    const char *comp_str = RSTRING_PTR(component);
-    mrb_int comp_len = RSTRING_LEN(component);
-
-    // Skip empty components
-    if (comp_len == 0) continue;
-
-    // Remove leading separator
-    if (comp_len >= sep_len && memcmp(comp_str, sep, sep_len) == 0) {
-      comp_str += sep_len;
-      comp_len -= sep_len;
-    }
-
-    // Remove trailing separator
-    if (comp_len >= sep_len && memcmp(comp_str + comp_len - sep_len, sep, sep_len) == 0) {
-      comp_len -= sep_len;
-    }
-
-    // Add separator and component if not empty
-    if (comp_len > 0) {
-      mrb_str_cat_cstr(mrb, result, sep);
-      mrb_str_cat(mrb, result, comp_str, comp_len);
-    }
-  }
-
-  // Process last component
-  if (names_len > 1) {
-    mrb_value last = RARRAY_PTR(names)[names_len - 1];
-    const char *last_str = RSTRING_PTR(last);
-    mrb_int last_len = RSTRING_LEN(last);
-
-    // Remove leading separator from last component
-    if (last_len >= sep_len && memcmp(last_str, sep, sep_len) == 0) {
-      last_str += sep_len;
-      last_len -= sep_len;
-    }
-
-    // Add separator and last component
-    mrb_str_cat_cstr(mrb, result, sep);
-    mrb_str_cat(mrb, result, last_str, last_len);
+  for (mrb_int i = 1; i < names_len; i++) {
+    mrb_file_join_append(mrb, result, RARRAY_PTR(names)[i], sep, sep_len);
   }
 
   return result;
@@ -1188,8 +1289,40 @@ static const mrb_mt_entry file_rom_entries[] = {
      false; mrblib defines the Time-returning one only over _birthtime */
   MRB_MT_ENTRY(mrb_file_birthtime, MRB_SYM(birthtime), MRB_ARGS_NONE()),
 #endif
+  MRB_MT_ENTRY(mrb_file_chmod,    MRB_SYM(chmod), MRB_ARGS_REQ(1)),
+  MRB_MT_ENTRY(mrb_file_chown,    MRB_SYM(chown), MRB_ARGS_REQ(2)),
   MRB_MT_ENTRY(mrb_file_size,     MRB_SYM(size),  MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_file_truncate, MRB_SYM(truncate), MRB_ARGS_REQ(1)),
+};
+
+/* The Integer constants of File::Constants: a table takes less code than
+   a call for each */
+static const struct {
+  mrb_sym sym;
+  int val;
+} file_int_consts[] = {
+  { MRB_SYM(LOCK_SH), LOCK_SH },
+  { MRB_SYM(LOCK_EX), LOCK_EX },
+  { MRB_SYM(LOCK_UN), LOCK_UN },
+  { MRB_SYM(LOCK_NB), LOCK_NB },
+  { MRB_SYM(RDONLY), MRB_O_RDONLY },
+  { MRB_SYM(WRONLY), MRB_O_WRONLY },
+  { MRB_SYM(RDWR), MRB_O_RDWR },
+  { MRB_SYM(APPEND), MRB_O_APPEND },
+  { MRB_SYM(CREAT), MRB_O_CREAT },
+  { MRB_SYM(EXCL), MRB_O_EXCL },
+  { MRB_SYM(TRUNC), MRB_O_TRUNC },
+  { MRB_SYM(NONBLOCK), MRB_O_NONBLOCK },
+  { MRB_SYM(NOCTTY), MRB_O_NOCTTY },
+  { MRB_SYM(BINARY), MRB_O_BINARY },
+  { MRB_SYM(SHARE_DELETE), MRB_O_SHARE_DELETE },
+  { MRB_SYM(SYNC), MRB_O_SYNC },
+  { MRB_SYM(DSYNC), MRB_O_DSYNC },
+  { MRB_SYM(RSYNC), MRB_O_RSYNC },
+  { MRB_SYM(NOFOLLOW), MRB_O_NOFOLLOW },
+  { MRB_SYM(NOATIME), MRB_O_NOATIME },
+  { MRB_SYM(DIRECT), MRB_O_DIRECT },
+  { MRB_SYM(TMPFILE), MRB_O_TMPFILE },
 };
 
 void
@@ -1204,6 +1337,7 @@ mrb_init_file(mrb_state *mrb)
   mrb_define_class_method_id(mrb, file, MRB_SYM(rename), mrb_file_s_rename, MRB_ARGS_REQ(2));
   mrb_define_class_method_id(mrb, file, MRB_SYM(symlink), mrb_file_s_symlink, MRB_ARGS_REQ(2));
   mrb_define_class_method_id(mrb, file, MRB_SYM(chmod), mrb_file_s_chmod, MRB_ARGS_REQ(1) | MRB_ARGS_REST());
+  mrb_define_class_method_id(mrb, file, MRB_SYM(chown), mrb_file_s_chown, MRB_ARGS_REQ(2) | MRB_ARGS_REST());
   mrb_define_class_method_id(mrb, file, MRB_SYM(__utime), mrb_file_s_utime, MRB_ARGS_REQ(2) | MRB_ARGS_REST());
   mrb_define_class_method_id(mrb, file, MRB_SYM(readlink), mrb_file_s_readlink, MRB_ARGS_REQ(1));
 
@@ -1220,10 +1354,9 @@ mrb_init_file(mrb_state *mrb)
   MRB_MT_INIT_ROM(mrb, file, file_rom_entries);
 
   struct RClass *cnst = mrb_define_module_under_id(mrb, file, MRB_SYM(Constants));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(LOCK_SH), mrb_fixnum_value(LOCK_SH));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(LOCK_EX), mrb_fixnum_value(LOCK_EX));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(LOCK_UN), mrb_fixnum_value(LOCK_UN));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(LOCK_NB), mrb_fixnum_value(LOCK_NB));
+  for (size_t i = 0; i < sizeof(file_int_consts) / sizeof(file_int_consts[0]); i++) {
+    mrb_define_const_id(mrb, cnst, file_int_consts[i].sym, mrb_fixnum_value(file_int_consts[i].val));
+  }
   mrb_define_const_id(mrb, cnst, MRB_SYM(SEPARATOR), mrb_str_new_cstr(mrb, FILE_SEPARATOR));
   mrb_define_const_id(mrb, cnst, MRB_SYM(PATH_SEPARATOR), mrb_str_new_cstr(mrb, PATH_SEPARATOR));
 #if defined(_WIN32)
@@ -1232,23 +1365,4 @@ mrb_init_file(mrb_state *mrb)
   mrb_define_const_id(mrb, cnst, MRB_SYM(ALT_SEPARATOR), mrb_nil_value());
 #endif
   mrb_define_const_id(mrb, cnst, MRB_SYM(NULL), mrb_str_new_cstr(mrb, NULL_FILE));
-
-  mrb_define_const_id(mrb, cnst, MRB_SYM(RDONLY), mrb_fixnum_value(MRB_O_RDONLY));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(WRONLY), mrb_fixnum_value(MRB_O_WRONLY));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(RDWR), mrb_fixnum_value(MRB_O_RDWR));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(APPEND), mrb_fixnum_value(MRB_O_APPEND));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(CREAT), mrb_fixnum_value(MRB_O_CREAT));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(EXCL), mrb_fixnum_value(MRB_O_EXCL));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(TRUNC), mrb_fixnum_value(MRB_O_TRUNC));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(NONBLOCK), mrb_fixnum_value(MRB_O_NONBLOCK));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(NOCTTY), mrb_fixnum_value(MRB_O_NOCTTY));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(BINARY), mrb_fixnum_value(MRB_O_BINARY));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(SHARE_DELETE), mrb_fixnum_value(MRB_O_SHARE_DELETE));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(SYNC), mrb_fixnum_value(MRB_O_SYNC));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(DSYNC), mrb_fixnum_value(MRB_O_DSYNC));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(RSYNC), mrb_fixnum_value(MRB_O_RSYNC));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(NOFOLLOW), mrb_fixnum_value(MRB_O_NOFOLLOW));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(NOATIME), mrb_fixnum_value(MRB_O_NOATIME));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(DIRECT), mrb_fixnum_value(MRB_O_DIRECT));
-  mrb_define_const_id(mrb, cnst, MRB_SYM(TMPFILE), mrb_fixnum_value(MRB_O_TMPFILE));
 }

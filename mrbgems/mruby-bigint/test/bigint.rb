@@ -873,6 +873,42 @@ assert('Bigint Integer#ceil keeps a value that is already a multiple') do
   assert_equal(-big, (-big - 4).ceil(-1))
 end
 
+assert('Integer#ceil, #floor and #round to more digits than the integer has') do
+  # The unit is larger than the receiver, but the next multiple away from zero
+  # is still 10**n, not 0.
+  max = 2**63 - 1
+  [1, max, 2**64, 2**70].each do |n|
+    [25, 30, 40].each do |d|
+      assert_equal 10**d, n.ceil(-d)
+      assert_equal 0, (-n).ceil(-d)
+      assert_equal 0, n.floor(-d)
+      assert_equal(-(10**d), (-n).floor(-d))
+    end
+    assert_equal 0, n.round(-40)
+    assert_equal 0, (-n).round(-40)
+    assert_equal 0, n.truncate(-40)
+  end
+  assert_equal 10**19, 1.ceil(-19)
+  assert_equal(-(10**19), (-1).floor(-19))
+  assert_equal 0, 0.ceil(-40)
+  assert_equal 0, 0.floor(-40)
+
+  # 10**19 does not fit in a 64-bit integer, half of it does.
+  half = 5 * 10**18
+  assert_equal 10**19, half.round(-19)
+  assert_equal 0, (half - 1).round(-19)
+  assert_equal(-(10**19), (-half).round(-19))
+  assert_equal 0, (1 - half).round(-19)
+  assert_equal 10**19, max.round(-19)
+end
+
+assert('Float#ceil and #floor to more digits than the float has') do
+  skip unless Object.const_defined?(:Float)
+  assert_equal 10**25, 1.0.ceil(-25)
+  assert_equal(-(10**25), -1.0.floor(-25))
+  assert_equal 10**400, 1.5.ceil(-400)
+end
+
 assert('Bigint Integer#floor keeps a value that is already a multiple') do
   big = 10 ** 25
   assert_equal(-big, (-big).floor(-1))
@@ -1047,6 +1083,60 @@ end
 assert('Integer#bit_length of a Bignum holding a small value') do
   [0, 1, -1, -2, 255, -256, 1 << 20, -(1 << 20)].each do |i|
     assert_equal i.bit_length, BigintTest.unnormalized(i).bit_length, i.to_s
+  end
+end
+
+assert('Integer#[] with a Bignum holding a small value') do
+  u = ->(i) { BigintTest.unnormalized(i) }
+
+  # as the position
+  assert_equal 1, 1[u.(0)]
+  assert_equal 0, 1[u.(1)]
+  assert_equal 0, (-2)[u.(0)]
+  assert_equal 1, (-2)[u.(1)]
+  assert_equal 0, 1[u.(-1)]
+  assert_equal 0, (-1)[u.(-1)]
+  assert_equal 1, (1 << 1000)[u.(1000)]
+  assert_equal 0, (1 << 1000)[u.(999)]
+
+  # as the receiver
+  [0, 1, -1, -2, 5, 255, -256, 1 << 20, -(1 << 20)].each do |i|
+    [0, 1, 2, 7, 8, 20, 21, 100].each do |n|
+      assert_equal i[n], u.(i)[n], "#{i}[#{n}]"
+      assert_equal i[n], u.(i)[u.(n)], "#{i}[#{n}] with both"
+    end
+  end
+end
+
+assert('Integer#[] of a Bignum agrees with a shift') do
+  # zero limbs below the lowest set bit make a negative value borrow
+  # through them, for limbs of 16 and of 32 bits
+  vals = [
+    1 << 64, (1 << 64) + 1, (1 << 64) - 1,
+    1 << 128, (1 << 128) + (1 << 64), (1 << 128) - (1 << 64),
+    3 << 95, (1 << 200) + (1 << 32), (1 << 200) + (1 << 16),
+    0x123456789abcdef0 << 96 | 0xfedcba98,
+  ]
+  vals.each do |v|
+    [v, v + 1, -v, -v - 1, -v + 1].each do |x|
+      bad = (0..260).reject {|n| x[n] == (x >> n) & 1 }
+      assert_equal [], bad, x.to_s
+    end
+  end
+  x = -(1 << 200)
+  assert_equal 0, x[-1]
+  assert_equal 1, x[100_000]
+  assert_equal 0, (-x)[100_000]
+
+  # positions around the ends of a 32-bit and a 64-bit mrb_int, and past
+  # 64 bits
+  [(1 << 31) - 1, 1 << 31, (1 << 32) - 1, 1 << 32,
+   (1 << 63) - 1, 1 << 63, (1 << 64) - 1, 1 << 64, 1 << 100].each do |n|
+    assert_equal 0, 5[n], "5[#{n}]"
+    assert_equal 1, (-5)[n], "-5[#{n}]"
+    assert_equal 0, (-x)[n], "2**200[#{n}]"
+    assert_equal 1, x[n], "-(2**200)[#{n}]"
+    assert_equal 0, x[-n], "-(2**200)[-#{n}]"
   end
 end
 
@@ -2339,4 +2429,13 @@ assert('Bigint sparse multiplication respects bit limit') do
   expected_big = (d << 3200) + (d << 1024) + d
   assert_equal expected_big, u * d
   assert_equal(-expected_big, u * -d)
+end
+
+assert('Bigint#dup and #clone') do
+  n = 2**200
+  assert_true n.frozen?
+  assert_same n, n.dup
+  assert_same n, n.clone
+  assert_same n, n.clone(freeze: true)
+  assert_raise(ArgumentError) { n.clone(freeze: false) }
 end

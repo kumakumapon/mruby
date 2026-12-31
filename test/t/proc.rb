@@ -125,6 +125,24 @@ assert('Proc#call proc args pos rest post') do
   assert_equal [1, 2, [3, 4, 5], 6,7], pr.call([1,2,3,4,5,6,7])
 end
 
+assert('Proc#call extracts an array argument only when it is needed') do
+  assert_equal [[1, 2], []], Proc.new {|a=5,*b| [a, b] }.call([1, 2])
+  assert_equal [[1, 2], [], 7], Proc.new {|a=5,*b,k: 7| [a, b, k] }.call([1, 2])
+  assert_equal [[1, 2]], Proc.new {|*a| a }.call([1, 2])
+  assert_equal [1, 2, []], Proc.new {|a=5,b=6,*c| [a, b, c] }.call([1, 2])
+  assert_equal [1, [2]], Proc.new {|a,*b| [a, b] }.call([1, 2])
+  assert_equal [[1], 2], Proc.new {|*a,b| [a, b] }.call([1, 2])
+  assert_equal [1, [], 2], Proc.new {|a=5,*b,c| [a, b, c] }.call([1, 2])
+end
+
+assert('Proc#call does not extract an array argument passed with keywords') do
+  assert_equal [[1, 2], nil, 3], Proc.new {|a,b,k: 7| [a, b, k] }.call([1, 2], k: 3)
+  assert_equal [[1, 2], nil, {k: 3}], Proc.new {|a,b,**o| [a, b, o] }.call([1, 2], k: 3)
+  assert_equal [[1, 2], {k: 3}], Proc.new {|a,b| [a, b] }.call([1, 2], k: 3)
+  assert_equal [1, 2, 7], Proc.new {|a,b,k: 7| [a, b, k] }.call([1, 2])
+  assert_equal [1, 2, 7], Proc.new {|a,b,k: 7| [a, b, k] }.call([1, 2], **{})
+end
+
 assert('Proc#return_does_not_break_self') do
   class TestClass
     attr_accessor :block
@@ -199,6 +217,22 @@ assert('Creation of a proc through the block of a method') do
   assert_raise LocalJumpError do
     m{ break }.call
   end
+end
+
+assert('more than 65534 live closures can share one irep') do
+  skip 'irep reference count is 16-bit' unless Mrbtest::IREP_REFCNT_32BIT
+  stress
+  # MRB_GC_STRESS would rescan the growing array on every allocation.
+  was_disabled = GC.disable
+  begin
+    # The enclosing irep holds the first reference.
+    procs = Array.new(65535) { -> { 42 } }
+  ensure
+    GC.enable unless was_disabled
+  end
+  GC.start
+  assert_equal 42, procs[0].call
+  assert_equal 42, procs[-1].call
 end
 
 assert('#6345: dup of a block from method is treated as orphan') do

@@ -40,6 +40,9 @@ typedef khint_t khiter_t;
 
 #define KH_UPPER_BOUND(x) ((x) - ((x)>>3))   /* 87.5% load factor */
 
+/* two bits for each bucket, and room to align the count that follows them */
+#define KH_FLAGS_SIZE(x) (((x)/4 + sizeof(khint_t)-1) & ~(sizeof(khint_t)-1))
+
 /* extern uint8_t __m[]; */
 
 /* mask for flags */
@@ -101,7 +104,7 @@ static const uint8_t __m_either[] = {0x03, 0x0c, 0x30, 0xc0};
 */
 #define KHASH_DECLARE(name, khkey_t, khval_t, kh_is_map)                \
   typedef struct kh_##name {                                            \
-    void *data;          /* Single allocation: [keys][vals][flags] */   \
+    void *data;  /* Single allocation: [keys][vals][flags][deleted] */  \
     khint_t n_buckets;   /* Number of buckets (power of 2) */           \
     khint_t size;        /* Number of elements */                       \
   } kh_##name##_t;                                                      \
@@ -140,6 +143,13 @@ static const uint8_t __m_either[] = {0x03, 0x0c, 0x30, 0xc0};
    __hash_equal: hash comparison function
 */
 #define KHASH_DEFINE(name, khkey_t, khval_t, kh_is_map, __hash_func, __hash_equal) \
+  KHASH_DEFINE_BASE(name, khkey_t, khval_t, kh_is_map, __hash_func, __hash_equal) \
+  KHASH_DEFINE_REBUILD(name, khkey_t, khval_t, kh_is_map)
+
+/* All but kh__rebuild_name(), which moves the elements to a new table. The one
+   KHASH_DEFINE_REBUILD makes leaks that table when a hash or comparison
+   function raises; a file whose functions can do that has one of its own. */
+#define KHASH_DEFINE_BASE(name, khkey_t, khval_t, kh_is_map, __hash_func, __hash_equal) \
   mrb_noreturn void mrb_raise_nomemory(mrb_state *mrb);                 \
   /* Internal helper functions */                                       \
   static inline size_t kh__kv_size_##name(khint_t count) {              \
@@ -147,7 +157,12 @@ static const uint8_t __m_either[] = {0x03, 0x0c, 0x30, 0xc0};
            (kh_is_map ? sizeof(khval_t) * count : 0);                   \
   }                                                                     \
   static inline size_t kh__htable_size_##name(khint_t n_buckets) {      \
-    return kh__kv_size_##name(n_buckets) + n_buckets / 4;               \
+    return kh__kv_size_##name(n_buckets) + KH_FLAGS_SIZE(n_buckets) +   \
+           sizeof(khint_t);                                             \
+  }                                                                     \
+  /* The number of deleted buckets, kept behind the flags */            \
+  static inline khint_t *kh__deleted_##name(const kh_##name##_t *h) {   \
+    return (khint_t*)(kh_flags_##name(h) + KH_FLAGS_SIZE(h->n_buckets)); \
   }                                                                     \
   static inline void kh__mark_occupied_##name(kh_##name##_t *h, khint_t i) { \
     uint8_t *flags = kh_flags_##name(h);                                \
@@ -156,6 +171,7 @@ static const uint8_t __m_either[] = {0x03, 0x0c, 0x30, 0xc0};
   static inline void kh__mark_deleted_##name(kh_##name##_t *h, khint_t i) {  \
     uint8_t *flags = kh_flags_##name(h);                                \
     flags[i/4] |= __m_del[i%4];      /* Set deleted bit */              \
+    ++*kh__deleted_##name(h);                                           \
   }                                                                     \
   static inline khint_t kh__key_idx_##name(mrb_state *mrb, khkey_t key, kh_##name##_t *h) { \
     return __hash_func(mrb, key) & khash_mask(h);                       \
@@ -172,6 +188,7 @@ static const uint8_t __m_either[] = {0x03, 0x0c, 0x30, 0xc0};
   }                                                                     \
   static inline void kh__clear_flags_##name(kh_##name##_t *h, khint_t n_buckets) { \
     memset(kh_flags_##name(h), 0xaa, n_buckets/4);                      \
+    *kh__deleted_##name(h) = 0;                                         \
   }                                                                     \
   static inline void kh__alloc_##name(mrb_state *mrb, kh_##name##_t *h) { \
     khint_t sz = h->n_buckets;                                          \
@@ -194,39 +211,7 @@ static const uint8_t __m_either[] = {0x03, 0x0c, 0x30, 0xc0};
     }                                                                   \
     return h->size;  /* Not found - return end position */              \
   }                                                                     \
-  static inline void kh__rebuild_##name(mrb_state *mrb, kh_##name##_t *h, khint_t new_n_buckets) { \
-    kh_##name##_t hh;                                                   \
-    hh.data = NULL;                                                     \
-    hh.size = 0;                                                        \
-    kh_init_data_##name(mrb, &hh, new_n_buckets);                       \
-    /* Rehash from old 'h' to 'hh' */                                   \
-    khkey_t *old_keys = kh_keys_##name(h);                              \
-    khval_t *old_vals = kh_vals_##name(h);                              \
-    uint8_t *old_flags = kh__is_small_##name(h) ? NULL : kh_flags_##name(h); \
-    khint_t limit = old_flags ? h->n_buckets : h->size;                 \
-    void *kh__data = h->data;                                           \
-    khint_t kh__n = h->n_buckets, kh__size = h->size;                   \
-    for (khint_t i = 0; i < limit; i++) {                               \
-      if (old_flags && __ac_iseither(old_flags, i)) continue;           \
-      khint_t k = kh_put_##name(mrb, &hh, old_keys[i], NULL);           \
-      /* Hashing an old key can call back into Ruby, which can change   \
-         'h' under the loop; 'limit' and the old pointers are then      \
-         stale, so give up on the copy rather than read through them. */ \
-      if (h->data != kh__data || h->n_buckets != kh__n ||               \
-          h->size != kh__size) {                                        \
-        mrb_free(mrb, hh.data);                                         \
-        mrb_raise(mrb, E_RUNTIME_ERROR, "hash table modified during callback"); \
-      }                                                                 \
-      if (kh_is_map) {                                                  \
-        kh_val(name, &hh, k) = old_vals[i];                             \
-      }                                                                 \
-    }                                                                   \
-    /* Final Swap */                                                    \
-    mrb_free(mrb, h->data);                                             \
-    h->data = hh.data;                                                  \
-    h->n_buckets = hh.n_buckets;                                        \
-    h->size = hh.size;                                                  \
-  }                                                                     \
+  static void kh__rebuild_##name(mrb_state *mrb, kh_##name##_t *h, khint_t new_n_buckets); \
   static inline khint_t kh__put_small_##name(mrb_state *mrb, kh_##name##_t *h, khkey_t key, int *ret) { \
     /* First check if key exists */                                     \
     khint_t pos = kh__get_small_##name(mrb, h, key);                    \
@@ -237,7 +222,7 @@ static const uint8_t __m_either[] = {0x03, 0x0c, 0x30, 0xc0};
     /* Check if we need to convert to hash table */                     \
     if (h->size >= KHASH_SMALL_LIMIT) {                                 \
       /* Convert from small table to hash table */                      \
-      kh__rebuild_##name(mrb, h, KHASH_MIN_SIZE);                       \
+      kh_resize_##name(mrb, h, KHASH_MIN_SIZE);                         \
       /* Now add the new key using regular hash table */                \
       return kh_put_##name(mrb, h, key, ret);                           \
     }                                                                   \
@@ -265,7 +250,7 @@ static const uint8_t __m_either[] = {0x03, 0x0c, 0x30, 0xc0};
   {                                                                     \
     (void)mrb;                                                          \
     if (h && h->data) {                                                 \
-      kh__clear_flags_##name(h, h->n_buckets);                          \
+      if (!kh__is_small_##name(h)) kh__clear_flags_##name(h, h->n_buckets); \
       h->size = 0;                                                      \
     }                                                                   \
   }                                                                     \
@@ -280,15 +265,10 @@ static const uint8_t __m_either[] = {0x03, 0x0c, 0x30, 0xc0};
     void *kh__data = h->data;                                           \
     khint_t kh__n = h->n_buckets;                                       \
     khint_t k = kh__key_idx_##name(mrb, key, h), step = 0;              \
-    khint_t probes = h->n_buckets;                                      \
     KHASH_CHECK_MODIFIED(mrb, h, kh__data, kh__n);                      \
     (void)mrb;                                                          \
-    /* A deleted bucket is not an empty one, so a table drained one      \
-       element at a time can hold no empty bucket at all; this walk      \
-       would then revisit the same buckets forever.  The probe visits    \
-       every bucket once before it repeats, so a full round without a    \
-       hit is a miss. */                                                 \
-    while (!__ac_isempty(ed_flags, k) && probes-- > 0) {                \
+    /* kh_put_name() keeps some buckets empty for this to stop at */    \
+    while (!__ac_isempty(ed_flags, k)) {                                \
       if (!__ac_isdel(ed_flags, k)) {                                   \
         mrb_bool kh__eq = __hash_equal(mrb, keys[k], key);              \
         KHASH_CHECK_MODIFIED(mrb, h, kh__data, kh__n);                  \
@@ -298,7 +278,10 @@ static const uint8_t __m_either[] = {0x03, 0x0c, 0x30, 0xc0};
     }                                                                   \
     return kh_end(h);                                                   \
   }                                                                     \
-  KH_FUNC_SCOPE void kh_resize_##name(mrb_state *mrb, kh_##name##_t *h, khint_t new_n_buckets) \
+  /* Out of line: the one copy of the rehash loop, rather than one in   \
+     each of its callers. */                                            \
+  KH_FUNC_SCOPE mrb_noinline void                                       \
+  kh_resize_##name(mrb_state *mrb, kh_##name##_t *h, khint_t new_n_buckets) \
   {                                                                     \
     if (new_n_buckets < KHASH_MIN_SIZE)                                 \
       new_n_buckets = KHASH_MIN_SIZE;                                   \
@@ -310,13 +293,16 @@ static const uint8_t __m_either[] = {0x03, 0x0c, 0x30, 0xc0};
     if (kh__is_small_##name(h)) {                                       \
       return kh__put_small_##name(mrb, h, key, ret);                    \
     }                                                                   \
-    khint_t k, del_k, step = 0, probes;                                 \
-    if (h->size >= khash_upper_bound(h)) {                              \
-      kh_resize_##name(mrb, h, h->n_buckets*2);                         \
+    khint_t k, del_k, step = 0;                                         \
+    khint_t kh__ndel = *kh__deleted_##name(h);                          \
+    /* A probe goes on over a deleted bucket and stops at an empty one, \
+       so the deleted ones count too: elements added and deleted in turn \
+       use up the empty ones, however few there are at a time. Where    \
+       enough are deleted, a table of the same size will do. */         \
+    if (h->size + kh__ndel >= khash_upper_bound(h)) {                   \
+      kh_resize_##name(mrb, h, kh__ndel >= h->n_buckets/4 ?             \
+                               h->n_buckets : h->n_buckets*2);          \
     }                                                                   \
-   kh__put_retry:                                                       \
-    step = 0;                                                           \
-    probes = h->n_buckets;                                              \
     /* Cache calculated pointers for performance */                     \
     khkey_t *keys = kh_keys_##name(h);                                  \
     uint8_t *ed_flags = kh_flags_##name(h);                             \
@@ -325,7 +311,7 @@ static const uint8_t __m_either[] = {0x03, 0x0c, 0x30, 0xc0};
     k = kh__key_idx_##name(mrb, key, h);                                \
     KHASH_CHECK_MODIFIED(mrb, h, kh__data, kh__n);                      \
     del_k = kh_end(h);                                                  \
-    while (!__ac_isempty(ed_flags, k) && probes-- > 0) {                \
+    while (!__ac_isempty(ed_flags, k)) {                                \
       if (!__ac_isdel(ed_flags, k)) {                                   \
         mrb_bool kh__eq = __hash_equal(mrb, keys[k], key);              \
         KHASH_CHECK_MODIFIED(mrb, h, kh__data, kh__n);                  \
@@ -339,25 +325,19 @@ static const uint8_t __m_either[] = {0x03, 0x0c, 0x30, 0xc0};
       }                                                                 \
       k = kh__next_probe_##name(k, &step, h);                           \
     }                                                                   \
-    if (del_k != kh_end(h)) {                                           \
+    /* a comparison that adds an element may have taken the bucket */   \
+    if (del_k != kh_end(h) && __ac_isdel(ed_flags, del_k)) {            \
       /* put at del */                                                  \
       kh__insert_key_##name(h, del_k, key);                             \
+      --*kh__deleted_##name(h);                                         \
       if (ret) *ret = 2;                                                \
       return del_k;                                                     \
     }                                                                   \
-    else if (!__ac_isempty(ed_flags, k)) {                              \
-      /* A whole round of the probe without an empty bucket and without \
-         a deleted one to take: every bucket is live.  The upper bound  \
-         above keeps that from happening, so this is the table that has \
-         been drained rather than filled and holds nothing but deleted  \
-         buckets between the live ones.  Rebuilding is what gives those \
-         back; the size is unchanged, and the bound above grows the     \
-         table on the next call if the live count really has reached    \
-         it. */                                                         \
-      kh_resize_##name(mrb, h, h->n_buckets);                           \
-      goto kh__put_retry;                                               \
-    }                                                                   \
     else {                                                              \
+      /* the comparisons may have added elements up to the limit */     \
+      if (h->size + *kh__deleted_##name(h) >= khash_upper_bound(h)) {   \
+        return kh_put_##name(mrb, h, key, ret);                         \
+      }                                                                 \
       /* put at empty */                                                \
       kh__insert_key_##name(h, k, key);                                 \
       if (ret) *ret = 1;                                                \
@@ -444,6 +424,40 @@ static const uint8_t __m_either[] = {0x03, 0x0c, 0x30, 0xc0};
     }                                                                   \
   }
 
+#define KHASH_DEFINE_REBUILD(name, khkey_t, khval_t, kh_is_map)         \
+  static void kh__rebuild_##name(mrb_state *mrb, kh_##name##_t *h, khint_t new_n_buckets) { \
+    kh_##name##_t hh;                                                   \
+    hh.data = NULL;                                                     \
+    hh.size = 0;                                                        \
+    kh_init_data_##name(mrb, &hh, new_n_buckets);                       \
+    /* Rehash from old 'h' to 'hh' */                                   \
+    khkey_t *old_keys = kh_keys_##name(h);                              \
+    khval_t *old_vals = kh_vals_##name(h);                              \
+    uint8_t *old_flags = kh__is_small_##name(h) ? NULL : kh_flags_##name(h); \
+    khint_t limit = old_flags ? h->n_buckets : h->size;                 \
+    void *kh__data = h->data;                                           \
+    khint_t kh__n = h->n_buckets, kh__size = h->size;                   \
+    for (khint_t i = 0; i < limit; i++) {                               \
+      if (old_flags && __ac_iseither(old_flags, i)) continue;           \
+      khint_t k = kh_put_##name(mrb, &hh, old_keys[i], NULL);           \
+      /* Hashing an old key can call back into Ruby, which can change   \
+         'h' under the loop; 'limit' and the old pointers are then      \
+         stale, so give up on the copy rather than read through them. */ \
+      if (h->data != kh__data || h->n_buckets != kh__n ||               \
+          h->size != kh__size) {                                        \
+        mrb_free(mrb, hh.data);                                         \
+        mrb_raise(mrb, E_RUNTIME_ERROR, "hash table modified during callback"); \
+      }                                                                 \
+      if (kh_is_map) {                                                  \
+        kh_val(name, &hh, k) = old_vals[i];                             \
+      }                                                                 \
+    }                                                                   \
+    /* Final Swap */                                                    \
+    mrb_free(mrb, h->data);                                             \
+    h->data = hh.data;                                                  \
+    h->n_buckets = hh.n_buckets;                                        \
+    h->size = hh.size;                                                  \
+  }
 
 #define khash_t(name) kh_##name##_t
 

@@ -21,13 +21,13 @@ class Struct
   ##
   # Calls the given block for each element of `self`
   # and pass the name and value of the respective
-  # element.
+  # element, as an array of the two.
   #
   # ISO 15.2.18.4.5
   def each_pair(&block)
     return to_enum(:each_pair) unless block
     self.class.members.each {|field|
-      block.call(field.to_sym, self[field])
+      block.call([field.to_sym, self[field]])
     }
     self
   end
@@ -78,23 +78,6 @@ class Struct
   # 15.2.18.4.11(x)
   #
   alias to_s inspect
-
-  ##
-  # call-seq:
-  #   hsh.dig(key,...)                 -> object
-  #
-  # Extracts the nested value specified by the sequence of *key*
-  # objects by calling `dig` at each step, returning `nil` if any
-  # intermediate step is `nil`.
-  #
-  def dig(idx,*args)
-    n = self[idx]
-    if args.size > 0
-      n&.dig(*args)
-    else
-      n
-    end
-  end
 
   # Bridge used by the C constructor when #initialize is overridden.
   # mruby has no C API to send keyword arguments, so the arguments are

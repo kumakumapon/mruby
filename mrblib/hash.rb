@@ -25,6 +25,7 @@ class Hash
   # ISO 15.2.13.4.8
   def delete(key, &block)
     if block && !self.has_key?(key)
+      __check_frozen
       return yield(key)
     end
     self.__delete(key)
@@ -168,11 +169,11 @@ class Hash
     return to_enum(:reject!) unless block
     # Nothing to reject means no `delete` below, and `delete` is what would
     # otherwise refuse a frozen receiver.
-    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
+    __check_frozen
 
     keys = []
     self.each {|k,v|
-      if yield([k, v])
+      if yield(k, v)
         keys.push(k)
       end
     }
@@ -204,7 +205,7 @@ class Hash
     h = {}
     h.compare_by_identity if compare_by_identity?
     self.each {|k,v|
-      unless yield([k, v])
+      unless yield(k, v)
         h[k] = v
       end
     }
@@ -225,11 +226,11 @@ class Hash
     return to_enum(:select!) unless block
     # Keeping every pair means no `delete` below, and `delete` is what would
     # otherwise refuse a frozen receiver.
-    raise FrozenError, "can't modify frozen #{self.class}" if frozen?
+    __check_frozen
 
     keys = []
     self.each {|k,v|
-      unless yield([k, v])
+      unless yield(k, v)
         keys.push(k)
       end
     }
@@ -261,7 +262,7 @@ class Hash
     h = {}
     h.compare_by_identity if compare_by_identity?
     self.each {|k,v|
-      if yield([k, v])
+      if yield(k, v)
         h[k] = v
       end
     }
@@ -280,5 +281,21 @@ class Hash
   #
   def deconstruct_keys(_keys)
     self
+  end
+
+  ##
+  # call-seq:
+  #   hash.hash -> integer
+  #
+  # Returns the hash value of `self`. Two hashes with the same content have
+  # the same hash value, in whatever order the entries were added.
+  #
+  # ISO 15.3.1.3.15
+  def hash
+    return 0 if __method_recursive?(:hash)
+
+    h = self.size
+    self.each {|k, v| h ^= __pair_hash(k, v) }
+    h
   end
 end

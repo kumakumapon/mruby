@@ -69,7 +69,7 @@ See also `OP_EXT1`, `OP_EXT2` and `OP_EXT3`.
 |  41 | `OP_JMPNIL`      | `BS`         | `if R[a]==nil pc += b`                                            |
 |  42 | `OP_JMPUW`       | `S`          | `unwind_and_jump_to(a)`                                           |
 |  43 | `OP_EXCEPT`      | `B`          | `R[a] = exc`                                                      |
-|  44 | `OP_RESCUE`      | `BB`         | `R[b] = R[a].isa?(R[b])`                                          |
+|  44 | `OP_RESCUE`      | `BB`         | `R[b] = R[b] === R[a]`                                            |
 |  45 | `OP_RAISEIF`     | `B`          | `raise(R[a]) if R[a]`                                             |
 |  46 | `OP_MATCHERR`    | `B`          | `raise NoMatchingPatternError unless R[a]`                        |
 |  47 | `OP_SSEND`       | `BBB`        | `R[a] = self.send(Syms[b],R[a+1]..,R[a+n+1]:R[a+n+2]..) (c=n\     |
@@ -121,7 +121,7 @@ See also `OP_EXT1`, `OP_EXT2` and `OP_EXT3`.
 |  93 | `OP_STRCAT`      | `B`          | `str_cat(R[a],R[a+1])`                                            |
 |  94 | `OP_HASH`        | `BB`         | `R[a] = hash_new(R[a],R[a+1]..R[a+b*2-1])`                        |
 |  95 | `OP_HASHADD`     | `BB`         | `hash_push(R[a],R[a+1]..R[a+b*2])`                                |
-|  96 | `OP_HASHCAT`     | `B`          | `R[a] = hash_cat(R[a],R[a+1])`                                    |
+|  96 | `OP_HASHCAT`     | `B`          | `R[a] = hash_cat(R[a],R[a+1])`; adds nothing for nil              |
 |  97 | `OP_LAMBDA`      | `BB`         | `R[a] = lambda(Irep[b],L_LAMBDA)`                                 |
 |  98 | `OP_BLOCK`       | `BB`         | `R[a] = lambda(Irep[b],L_BLOCK)`                                  |
 |  99 | `OP_METHOD`      | `BB`         | `R[a] = lambda(Irep[b],L_METHOD)`                                 |

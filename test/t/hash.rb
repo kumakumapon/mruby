@@ -418,6 +418,12 @@ assert('Hash#default_proc', '15.2.13.4.7') do
 end
 
 assert('Hash#delete', '15.2.13.4.8') do
+  yielded = false
+  assert_raise(FrozenError) do
+    {}.freeze.delete(:missing) { yielded = true }
+  end
+  assert_false yielded
+
   [ar_entries, ht_entries].each do |entries|
     h = entries.hash_for
     pairs = entries.dup
@@ -688,6 +694,10 @@ assert('Hash#merge', '15.2.13.4.22') do
     assert_equal({a:1,b:2}, {a:1}.merge({b:2}))
     # multiple arguments
     assert_equal({a:1,b:2,c:3}, {a:1}.merge({b:2},{c:3}))
+    # no arguments
+    h = {a:1}
+    assert_equal({a:1}, h.merge)
+    assert_not_same(h, h.merge)
   end
 end
 
@@ -829,6 +839,43 @@ assert('Hash#shift', '15.2.13.4.24') do
   assert_equal(nil, h.shift)
 end
 
+assert('Hash#shift among other changes of the entries') do
+  # the model is an Array of pairs in the order of insertion
+  h = {}
+  pairs = []
+  check = ->{
+    exp = pairs.shift
+    assert_equal(exp, h.shift)
+    assert_equal(pairs.size, h.size)
+  }
+  add = ->(keys){keys.each{|k| h[k] = -k; pairs << [k, -k]}}
+  del = ->(keys){keys.each{|k| h.delete(k); pairs = pairs.reject{|pk, _| pk == k}}}
+
+  add.(1..100)
+  30.times{check.()}
+  # behind the first entry, and the first entry itself
+  del.(35..40)
+  del.([31])
+  10.times{check.()}
+  # a copy goes on from the same place
+  copy = h.dup
+  assert_equal(pairs[0], copy.shift)
+  assert_equal(pairs[1..-1], copy.to_a)
+  # enough new entries to move the others to the front
+  add.(101..400)
+  20.times{check.()}
+  h.rehash
+  20.times{check.()}
+  del.([pairs[0][0]])
+  check.()
+  # empty it, and use it again
+  check.() until pairs.empty?
+  assert_nil(h.shift)
+  add.(1..50)
+  check.() until pairs.empty?
+  assert_equal({}, h)
+end
+
 # Not ISO specified
 
 %i[reject select].each do |meth|
@@ -836,7 +883,7 @@ end
     cls = Class.new(Hash){attr_accessor :foo}
     [ar_entries, ht_entries].each do |entries|
       params = nil
-      filter = ->((k, v)) do
+      filter = Proc.new do |k, v|
         params << [k, v]
         String === k
       end
@@ -862,7 +909,7 @@ end
   assert("Hash##{meth}") do
     [ar_entries, ht_entries].each do |entries|
       params = nil
-      filter = ->((k, v)) do
+      filter = Proc.new do |k, v|
         params << [k, v]
         String === k
       end
@@ -922,6 +969,19 @@ end
       assert_equal("{#{s}, {...} => :recur}", hh.__send__(meth))
     end
   end
+end
+
+assert('Hash#inspect with symbol keys that need quotes') do
+  %i[a A _a a1 a? A? a! if nil].each do |key|
+    assert_equal("{#{key}: 1}", {key => 1}.inspect)
+  end
+
+  ["", "a b", "a-b", "9", "a=", "a?=", "?", "+", "!", "==", "[]", "@a", "@@a", "$a"].each do |name|
+    assert_equal("{\"#{name}\": 1}", {name.to_sym => 1}.inspect)
+  end
+
+  assert_equal('{"a\nb": 1, "a\"b": 2, "a\x00b": 3}', {"a\nb": 1, "a\"b": 2, "a\0b": 3}.inspect)
+  assert_equal("{\u3042: 1}", {"\u3042": 1}.inspect)
 end
 
 assert('Hash#rehash') do
@@ -1341,6 +1401,32 @@ assert('Hash#assoc, Hash#rassoc') do
   assert_nil(h.rassoc(4))
 end
 
+assert('Hash#rassoc returns the value matched before an eql? callback replaces it') do
+  value_class = Class.new do
+    def initialize(hash, key, replacement)
+      @hash, @key, @replacement = hash, key, replacement
+    end
+    def eql?(other)
+      @hash[@key] = @replacement
+      GC.start
+      true
+    end
+    def ==(other)
+      eql?(other)
+    end
+  end
+
+  # a change in the first entries of a small hash can raise "hash modified"
+  # where a pointer has 32 bits, so the pair comes after some others
+  h = {a: 1, b: 2, c: 3, d: 4, e: 5}
+  matched = value_class.new(h, :key, :replacement)
+  h[:key] = matched
+  pair = h.rassoc(value_class.new(h, :key, :unused))
+  assert_equal(:key, pair[0])
+  assert_same(matched, pair[1])
+  assert_equal(:replacement, h[:key])
+end
+
 assert('#== receiver should be specified value') do
   [ar_entries, ht_entries].each do |entries|
     h = entries.hash_for
@@ -1441,6 +1527,98 @@ assert('Hash#== and #eql? with recursive values') do
   end
 end
 
+assert('Hash#hash does not depend on the order of entries') do
+  [ar_entries, ht_entries].each do |entries|
+    h1 = entries.hash_for
+    h2 = entries.dup.reverse!.hash_for
+    assert_operator h1, :eql?, h2
+    assert_equal h1.hash, h2.hash
+    assert_equal [h1].hash, [h2].hash
+  end
+  assert_not_equal({a: 1, b: 2}.hash, {a: 2, b: 1}.hash)
+  assert_not_equal({a: :x, b: :y}.hash, {a: :y, b: :x}.hash)
+  assert_not_equal({a: 1}.hash, {a: 2}.hash)
+  assert_not_equal({1 => 2}.hash, {2 => 1}.hash)
+
+  a = {x: 1}; a[:s] = a
+  b = {}; b[:s] = b; b[:x] = 1
+  assert_equal a.hash, b.hash
+
+  # a value that answers eql? and hash as a Hash does
+  row = Class.new do
+    def to_hash; {}; end
+    def eql?(other); {}.eql?(other); end
+    def hash; {}.hash; end
+  end.new
+  assert_operator({a: row}, :eql?, {a: {}})
+  assert_equal({a: row}.hash, {a: {}}.hash)
+
+  # strings are eql? by content, even if a subclass has its own hash
+  str = Class.new(String) { def hash; 1; end }.new("x")
+  assert_operator({a: str}, :eql?, {a: "x"})
+  assert_equal({a: str}.hash, {a: "x"}.hash)
+
+  bad = Class.new { def hash; "x"; end }.new
+  assert_raise(TypeError) { {a: bad}.hash }
+
+  # enough keys for the table to be looked up by hash value
+  h = {}
+  20.times { |i| h[{id: i, name: "x"}] = i }
+  20.times { |i| assert_equal i, h[{name: "x", id: i}] }
+end
+
+assert('Hash#== and #eql? leave the answer to an object that has to_hash') do
+  row = Class.new do
+    def initialize(hash) = @hash = hash
+    def to_hash = raise("not to be called")
+    def ==(other) = @hash == other
+    def eql?(other) = @hash.eql?(other)
+  end
+
+  [:==, :eql?].each do |op|
+    assert_true({a: 1}.__send__(op, row.new({a: 1})), op.to_s)
+    assert_false({a: 1}.__send__(op, row.new({a: 2})), op.to_s)
+    assert_true({}.__send__(op, row.new({})), op.to_s)
+  end
+  loose = Class.new do
+    def ==(other) = true
+    def eql?(other) = false
+  end.new
+  assert_true({a: 1} == row.new({a: loose}))
+  assert_false({a: 1}.eql?(row.new({a: loose})))
+  assert_false({a: 1} != row.new({a: 1}))
+  assert_true([{a: 1}] == [row.new({a: 1})])
+
+  # the answer is true or false, whatever the method gives
+  truthy = Class.new do
+    def to_hash; end
+    def ==(other) = :yes
+  end
+  assert_same(true, {}.__send__(:==, truthy.new))
+
+  # the method of a String is called as well
+  str = Class.new(String) do
+    def to_hash; end
+    def eql?(other) = true
+  end
+  assert_true({}.eql?(str.new))
+
+  # without to_hash the object is not asked
+  always = Class.new do
+    def ==(other) = true
+    def eql?(other) = true
+  end
+  assert_false({} == always.new)
+  assert_false({}.eql?(always.new))
+
+  # an object that asks the hash back does not recurse without end
+  back = Class.new do
+    def to_hash; end
+    def ==(other) = other == self
+  end
+  assert_false({} == back.new)
+end
+
 assert('Hash#compare_by_identity') do
   a = "k"
   h = {}
@@ -1523,4 +1701,114 @@ assert('Hash#select and Hash#reject keep compare_by_identity') do
   assert_true h.reject { false }.compare_by_identity?
   assert_equal 2, h.reject { false }.size
   assert_false({"a" => 1}.select { true }.compare_by_identity?)
+end
+
+assert('Hash#inspect overridden with super') do
+  c = Class.new(Hash) { def inspect; "<1 #{super}>"; end }
+  d = Class.new(c) { def inspect; "<2 #{super}>"; end }
+  h = c.new
+  assert_equal "<1 {}>", h.inspect
+  h[:a] = 1
+  assert_equal "<1 {a: 1}>", h.inspect
+  h[:a] = h
+  assert_equal "<1 {a: <1 {...}>}>", h.inspect
+
+  h = d.new
+  h[:a] = 1
+  assert_equal "<2 <1 {a: 1}>>", h.inspect
+end
+
+assert('Hash#== and #eql? overridden twice with super') do
+  c = Class.new(Hash) do
+    def ==(other); super; end
+    def eql?(other); super; end
+  end
+  d = Class.new(c) do
+    def ==(other); super; end
+    def eql?(other); super; end
+  end
+  a, b = d.new, d.new
+  a[1] = 1
+  b[1] = 2
+  assert_false a == b
+  assert_false a.eql?(b)
+end
+
+assert('Hash with many keys whose #hash is not an immediate value') do
+  c = Class.new {
+    attr_reader :hash
+    def initialize(hash) @hash = hash end
+    def eql?(o) @hash == o.hash end
+  }
+  # boxed with 32 and with 64 bits; needs MRB_GC_FIXED_ARENA to fail
+  [30, 62].each do |bits|
+    base = (1 << bits rescue next)
+    h = {}
+    200.times { |i| h[c.new(base + i)] = i }
+    assert_equal 200, h.size
+    assert_equal 77, h[c.new(base + 77)]
+  end
+end
+
+assert('Hash#select and Hash#reject call the block with two arguments') do
+  pair = ->(k, v) { v == [2] }
+  h = {a: [1], b: [2]}
+  assert_equal({b: [2]}, h.select(&pair))
+  assert_equal({a: [1]}, h.reject(&pair))
+  assert_equal({b: [2]}, h.dup.select!(&pair))
+  assert_equal({a: [1]}, h.dup.reject!(&pair))
+
+  %i[select reject select! reject!].each do |m|
+    args = nil
+    {a: [1]}.__send__(m) { |*x| args = x }
+    assert_equal [:a, [1]], args, m.to_s
+    {a: [1]}.__send__(m) { |x| args = x }
+    assert_equal :a, args, m.to_s
+  end
+end
+
+assert('Hash with keys whose #hash differs only in the upper bits') do
+  calls = 0
+  c = Class.new {
+    attr_reader :hash
+    define_method(:initialize) { |hash| @hash = hash }
+    define_method(:eql?) { |o| calls += 1; @hash == o.hash }
+  }
+  skip "an Integer has 32 bits" unless (1 << 32 rescue nil)
+
+  [->(i) { i << 32 }, ->(i) { (i / 10) << 32 | i % 10 }].each do |f|
+    calls = 0
+    h = {}
+    100.times { |i| h[c.new(f.call(i))] = i }
+    assert_equal 100, h.size
+    assert_equal 77, h[c.new(f.call(77))]
+    # 5000 when all of them get the same place
+    assert_operator calls, :<, 500
+  end
+end
+
+assert('Hash with a key whose #hash is a big Integer') do
+  skip "no big Integer" unless (1 << 200 rescue nil)
+
+  c = Class.new {
+    def hash; (1 << 200) + 5; end
+    def eql?(o); o.class == self.class; end
+  }
+  h = {}
+  20.times { |i| h[i] = i }
+  h[c.new] = :a
+  assert_equal :a, h[c.new]
+  h[c.new] = :b
+  assert_equal 21, h.size
+
+  # each rehash asks all keys, and the GC arena may have a fixed size
+  d = Class.new {
+    attr_reader :hash
+    define_method(:initialize) { |hash| @hash = hash }
+    def eql?(o); @hash == o.hash; end
+  }
+  h = {}
+  300.times { |i| h[d.new(i << 70)] = i }
+  assert_equal 300, h.size
+  assert_equal 77, h[d.new(77 << 70)]
 end

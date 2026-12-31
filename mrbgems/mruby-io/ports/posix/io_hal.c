@@ -108,6 +108,20 @@ perm_from_hal(mrb_int m)
           ((m & MRB_IO_S_IXOTH) ? S_IXOTH : 0));
 }
 
+/* The nanoseconds of a time in struct stat: a timespec in POSIX.1-2008,
+   under another name on macOS, where a build restricted to POSIX has them as
+   a field of their own.  A libc that has whole seconds only defines
+   MRB_IO_NO_STAT_NSEC, and gets 0. */
+#if defined(MRB_IO_NO_STAT_NSEC)
+# define STAT_NSEC(st, x) 0
+#elif defined(__APPLE__) && defined(st_atime)
+# define STAT_NSEC(st, x) ((st)->st_##x##timespec.tv_nsec)
+#elif defined(__APPLE__)
+# define STAT_NSEC(st, x) ((st)->st_##x##timensec)
+#else
+# define STAT_NSEC(st, x) ((st)->st_##x##tim.tv_nsec)
+#endif
+
 /* Convert POSIX struct stat to mrb_io_stat */
 static void
 convert_stat(const struct stat *src, mrb_io_stat *dst)
@@ -183,15 +197,18 @@ convert_stat(const struct stat *src, mrb_io_stat *dst)
   dst->st_atime = (mrb_int)atime_val;
   dst->st_mtime = (mrb_int)mtime_val;
   dst->st_ctime = (mrb_int)ctime_val;
+  dst->atime_usec = (mrb_int)(STAT_NSEC(src, a) / 1000);
+  dst->mtime_usec = (mrb_int)(STAT_NSEC(src, m) / 1000);
+  dst->ctime_usec = (mrb_int)(STAT_NSEC(src, c) / 1000);
 
-#ifdef HAVE_STRUCT_STAT_ST_BLKSIZE
+  /* POSIX has st_blksize and st_blocks (XSI before 2008); a libc whose
+     struct stat lacks them defines MRB_IO_NO_STAT_BLKSIZE, and gets the
+     usual block size and a count made from the file size instead */
+#ifndef MRB_IO_NO_STAT_BLKSIZE
   dst->st_blksize = (mrb_int)src->st_blksize;
-#else
-  dst->st_blksize = 512;
-#endif
-#ifdef HAVE_STRUCT_STAT_ST_BLOCKS
   dst->st_blocks = (mrb_int)src->st_blocks;
 #else
+  dst->st_blksize = 512;
   dst->st_blocks = (dst->st_size + 511) / 512;
 #endif
 }
@@ -284,6 +301,28 @@ mrb_hal_io_chmod(mrb_state *mrb, const char *path, mrb_int mode)
   return chmod(path, perm_from_hal(mode));
 }
 
+#ifdef MRB_HAL_IO_HAS_FCHMOD
+int
+mrb_hal_io_fchmod(mrb_state *mrb, int fd, mrb_int mode)
+{
+  (void)mrb;
+  return fchmod(fd, perm_from_hal(mode));
+}
+#endif /* MRB_HAL_IO_HAS_FCHMOD */
+
+#ifdef MRB_HAL_IO_HAS_CHOWN
+int
+mrb_hal_io_chown(mrb_state *mrb, const char *path, int fd, uint32_t uid, uint32_t gid)
+{
+  (void)mrb;
+  /* an ID of all ones is chown(2)'s own "leave it", whatever the width of
+     uid_t */
+  uid_t u = uid == UINT32_MAX ? (uid_t)-1 : (uid_t)uid;
+  gid_t g = gid == UINT32_MAX ? (gid_t)-1 : (gid_t)gid;
+  return path ? chown(path, u, g) : fchown(fd, u, g);
+}
+#endif /* MRB_HAL_IO_HAS_CHOWN */
+
 int
 mrb_hal_io_access(mrb_state *mrb, const char *path, int mode)
 {
@@ -307,9 +346,11 @@ int
 mrb_hal_io_owner(mrb_state *mrb, const mrb_io_stat *st)
 {
   int owner = 0;
+  uid_t euid = geteuid();
 
   (void)mrb;
-  if ((uid_t)st->st_uid == geteuid()) owner |= MRB_IO_OWNER_USER;
+  if (euid == 0) owner |= MRB_IO_OWNER_SUPER;
+  if ((uid_t)st->st_uid == euid) owner |= MRB_IO_OWNER_USER;
   if ((gid_t)st->st_gid == getegid()) {
     owner |= MRB_IO_OWNER_GROUP;
   }
@@ -582,6 +623,29 @@ mrb_hal_io_dup(mrb_state *mrb, int fd)
 }
 
 int
+mrb_hal_io_dup2(mrb_state *mrb, int fd, int new_fd)
+{
+  int n;
+  (void)mrb;
+
+  do {
+    n = dup2(fd, new_fd);
+  } while (n == -1 && errno == EINTR);
+  if (n == -1) return -1;
+
+  /* dup2(2) leaves close-on-exec off, which is right for 0, 1 and 2 */
+#if defined(F_GETFD) && defined(F_SETFD) && defined(FD_CLOEXEC)
+  if (new_fd > 2) {
+    int fd_flags = fcntl(new_fd, F_GETFD);
+    if (fd_flags != -1) {
+      fcntl(new_fd, F_SETFD, fd_flags | FD_CLOEXEC);
+    }
+  }
+#endif
+  return 0;
+}
+
+int
 mrb_hal_io_fcntl(mrb_state *mrb, int fd, int cmd, int arg)
 {
   (void)mrb;
@@ -765,17 +829,9 @@ struct mrb_io_fdset {
 mrb_io_fdset*
 mrb_hal_io_fdset_alloc(mrb_state *mrb)
 {
-  mrb_io_fdset *fdset = (mrb_io_fdset*)mrb_malloc(mrb, sizeof(mrb_io_fdset));
+  mrb_io_fdset *fdset = (mrb_io_fdset*)mrb_temp_alloc(mrb, sizeof(mrb_io_fdset));
   FD_ZERO(&fdset->fds);
   return fdset;
-}
-
-void
-mrb_hal_io_fdset_free(mrb_state *mrb, mrb_io_fdset *fdset)
-{
-  if (fdset) {
-    mrb_free(mrb, fdset);
-  }
 }
 
 void

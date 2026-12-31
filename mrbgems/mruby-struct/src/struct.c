@@ -13,6 +13,7 @@
 #include <mruby/hash.h>
 #include <mruby/range.h>
 #include <mruby/proc.h>
+#include <mruby/error.h>
 #include <mruby/internal.h>
 
 #define RSTRUCT_LEN(st) RARRAY_LEN(st)
@@ -204,6 +205,8 @@ make_struct_define_accessors(mrb_state *mrb, mrb_value members, struct RClass *c
     mrb_value at = mrb_fixnum_value(i);
     struct RProc *aref = mrb_proc_new_cfunc_with_env(mrb, mrb_struct_ref, 1, &at);
     struct RProc *aset = mrb_proc_new_cfunc_with_env(mrb, mrb_struct_set_m, 1, &at);
+    mrb_proc_set_cfunc_aspec(aref, MRB_ARGS_NONE());
+    mrb_proc_set_cfunc_aspec(aset, MRB_ARGS_REQ(1));
     MRB_METHOD_FROM_PROC(m, aref);
     mrb_define_method_raw(mrb, c, id, m);
     MRB_METHOD_FROM_PROC(m, aset);
@@ -342,6 +345,9 @@ mrb_struct_s_def(mrb_state *mrb, mrb_value klass)
   mrb_ary_ptr(members)->c = NULL; /* hide from ObjectSpace.each_object */
   for (mrb_int i=0; i<argcnt; i++) {
     mrb_sym sym = mrb_obj_to_sym(mrb, RARRAY_PTR(members)[i]);
+    if (mrb_sym_writer_p(mrb, sym)) {
+      mrb_raisef(mrb, E_ARGUMENT_ERROR, "invalid struct member: %n", sym);
+    }
     mrb_ary_set(mrb, members, i, mrb_symbol_value(sym));
   }
   /* check member duplication */
@@ -617,6 +623,72 @@ mrb_struct_aref(mrb_state *mrb, mrb_value s)
     return struct_aref_sym(mrb, s, mrb_symbol(idx));
   }
   return struct_aref_int(mrb, s, mrb_as_int(mrb, idx));
+}
+
+/* What Struct#[] gives, or nil where that raises for `idx` naming no member */
+static mrb_value
+struct_lookup(mrb_state *mrb, mrb_value s, mrb_value idx)
+{
+  mrb_int i;
+
+  if (mrb_string_p(idx) || mrb_symbol_p(idx)) {
+    mrb_sym id = mrb_symbol_p(idx) ? mrb_symbol(idx) : mrb_intern_check_str(mrb, idx);
+    i = id ? struct_member_pos(mrb, s, id) : -1;
+  }
+  else {
+    i = mrb_as_int(mrb, idx);
+    if (i < 0) i += num_members(mrb, s);
+  }
+  if (i < 0 || i >= RSTRUCT_LEN(s)) return mrb_nil_value();
+  return RSTRUCT_PTR(s)[i];
+}
+
+struct dig_call {
+  mrb_value obj;
+  mrb_int argc;
+  const mrb_value *argv;
+};
+
+static mrb_value
+struct_dig_next(mrb_state *mrb, void *p)
+{
+  struct dig_call *call = (struct dig_call*)p;
+  return mrb_funcall_argv(mrb, call->obj, MRB_SYM(dig), call->argc, call->argv);
+}
+
+/*
+ * call-seq:
+ *   struct.dig(key, ...)              -> object
+ *
+ * Extracts the nested value specified by the sequence of *key*
+ * objects by calling `dig` at each step, returning `nil` if any
+ * intermediate step is `nil`, or if *key* names no member.
+ */
+static mrb_value
+mrb_struct_dig(mrb_state *mrb, mrb_value s)
+{
+  const mrb_value *argv;
+  mrb_int argc;
+
+  mrb_get_args(mrb, "*", &argv, &argc);
+  if (argc == 0) mrb_argnum_error(mrb, 0, 1, -1);
+  mrb_value v = struct_lookup(mrb, s, argv[0]);
+  if (argc == 1 || mrb_nil_p(v)) return v;
+
+  struct dig_call call = {v, argc-1, argv+1};
+  if (mrb_respond_to(mrb, v, MRB_SYM(dig))) return struct_dig_next(mrb, &call);
+
+  /* #method_missing may still answer */
+  mrb_bool error;
+  mrb_value ret = mrb_protect_error(mrb, struct_dig_next, &call, &error);
+  if (!error) return ret;
+  /* a BasicObject has no #respond_to? to ask */
+  if (mrb_obj_is_kind_of(mrb, ret, E_NOMETHOD_ERROR) &&
+      mrb_respond_to(mrb, v, MRB_SYM_Q(respond_to)) &&
+      !mrb_test(mrb_funcall_id(mrb, v, MRB_SYM_Q(respond_to), 1, mrb_symbol_value(MRB_SYM(dig))))) {
+    mrb_raisef(mrb, E_TYPE_ERROR, "%C does not have #dig method", mrb_obj_class(mrb, v));
+  }
+  mrb_exc_raise(mrb, ret);
 }
 
 static mrb_value
@@ -976,6 +1048,7 @@ static const mrb_mt_entry struct_rom_entries[] = {
   MRB_MT_ENTRY(mrb_struct_to_a,       MRB_SYM(to_a),         MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_struct_to_a,       MRB_SYM(values),       MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_struct_to_h,       MRB_SYM(__to_h),       MRB_ARGS_NONE()),
+  MRB_MT_ENTRY(mrb_struct_dig,        MRB_SYM(dig),          MRB_ARGS_REQ(1)|MRB_ARGS_REST()),
   MRB_MT_ENTRY(mrb_struct_to_a,       MRB_SYM(deconstruct),  MRB_ARGS_NONE()),
   MRB_MT_ENTRY(mrb_struct_deconstruct_keys, MRB_SYM(deconstruct_keys), MRB_ARGS_REQ(1)),
   MRB_MT_ENTRY(mrb_struct_values_at,  MRB_SYM(values_at), MRB_ARGS_ANY()),

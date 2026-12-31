@@ -548,13 +548,20 @@ check_method_breakpoint(mrb_state *mrb, const mrb_irep *irep, const mrb_code *pc
   insn = mrb_decode_insn(pc);
   switch(insn.insn) {
     case OP_SEND:
+    case OP_SEND0:
     case OP_SENDB:
       c = mrb_class(mrb, regs[insn.a]);
       sym = irep->syms[insn.b];
       break;
+    case OP_SSEND:
+    case OP_SSEND0:
+    case OP_SSENDB:
+      /* the receiver is self, which the VM puts into regs[a] later */
+      c = mrb_class(mrb, regs[0]);
+      sym = irep->syms[insn.b];
+      break;
     case OP_SUPER:
-      c = mrb_vm_ci_target_class(mrb->c->ci)->super;
-      sym = mrb->c->ci->mid;
+      c = mrb_vm_super_scope(mrb->c->ci, &sym)->super;
       break;
     default:
       sym = 0;

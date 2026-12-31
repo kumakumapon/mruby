@@ -23,10 +23,13 @@ class Set
     self
   end
 
-  # internal method
+  # internal method: values `each` yields together are one element, an array of
+  # them; an Array yields its elements one by one and needs no packing
   def __do_with_enum(enum, &block)
-    if enum.respond_to?(:each)
+    if enum.instance_of?(Array)
       enum.each(&block)
+    elsif enum.respond_to?(:each)
+      enum.each {|*val| yield val.__svalue }
     else
       raise ArgumentError, "value must be enumerable"
     end
@@ -34,16 +37,16 @@ class Set
 
   #
   # call-seq:
-  #   set.merge(enum) -> self
+  #   set.merge(*enums) -> self
   #
-  # Merges the elements of the given enumerable object to the set and returns self.
+  # Merges the elements of the given enumerable objects to the set and returns self.
   #
   #   set = Set.new([1, 2])
   #   set.merge([2, 3, 4])  #=> #<Set: {1, 2, 3, 4}>
   #   set                   #=> #<Set: {1, 2, 3, 4}>
   #
-  def merge(enum)
-    __merge(enum) || __do_with_enum(enum) {|o| add(o) }
+  def merge(*enums)
+    enums.each {|enum| __merge(enum) || __do_with_enum(enum) {|o| add(o) } }
     self
   end
 
@@ -59,7 +62,9 @@ class Set
   #   set                     #=> #<Set: {4, 5, 6}>
   #
   def replace(enum)
+    return self if enum.equal?(self) && !frozen?
     clear
+    __compare_like(enum)
     merge(enum)
   end
 
@@ -93,6 +98,7 @@ class Set
   def intersection(enum)
     __intersection(enum) || begin
       n = Set.new
+      n.__compare_like(self)
       __do_with_enum(enum) {|o| n.add(o) if include?(o) }
       n
     end
@@ -100,6 +106,36 @@ class Set
 
   # Alias for #intersection
   alias & intersection
+
+  #
+  # call-seq:
+  #   set.intersect?(enum) -> true or false
+  #
+  # Returns true if the set and the given enumerable have at least one element
+  # in common.
+  #
+  #   Set.new([1, 2]).intersect?([2, 3])  #=> true
+  #   Set.new([1, 2]).intersect?([3, 4])  #=> false
+  #
+  def intersect?(enum)
+    result = __intersect(enum)
+    return result unless result.nil?
+    __do_with_enum(enum) {|o| return true if include?(o) }
+    false
+  end
+
+  #
+  # call-seq:
+  #   set.disjoint?(enum) -> true or false
+  #
+  # Returns true if the set and the given enumerable have no elements in common.
+  #
+  #   Set.new([1, 2]).disjoint?([3, 4])  #=> true
+  #   Set.new([1, 2]).disjoint?([2, 3])  #=> false
+  #
+  def disjoint?(enum)
+    !intersect?(enum)
+  end
 
   #
   # call-seq:
@@ -156,7 +192,9 @@ class Set
   #
   def ^(enum)
     __xor(enum) || begin
-      s2 = Set.new(enum)
+      s2 = Set.new
+      s2.__compare_like(self)
+      s2.merge(enum)
       (self | s2) - (self & s2)
     end
   end
@@ -233,6 +271,7 @@ class Set
   def collect!
     return to_enum(:collect!) unless block_given?
     set = self.class.new
+    set.__compare_like(self)
     each { set << yield(_1) }
     replace(set)
   end
@@ -296,7 +335,11 @@ class Set
     h = {}
     each {|i|
       x = yield(i)
-      (h[x] ||= self.class.new).add(i)
+      unless set = h[x]
+        h[x] = set = self.class.new
+        set.__compare_like(self)
+      end
+      set.add(i)
     }
     h
   end

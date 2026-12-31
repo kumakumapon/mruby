@@ -240,6 +240,17 @@ assert('Kernel#inspect', '15.3.1.3.17') do
   assert_equal "main", s
 end
 
+assert('Kernel#inspect of an object that holds itself') do
+  c = Class.new do
+    def initialize; @me = self; end
+  end
+  s = c.new.inspect
+  assert_equal "#<", s[0, 2]
+  assert_include s, " @me=#<"
+  assert_not_include s, "-<"
+  assert_equal " ...>>", s[-6, 6]
+end
+
 assert('Kernel#inspect leaves out an ivar Ruby cannot name') do
   # C extensions keep private state in ivars whose names have no '@'
   # (mrb_iv_set with a bare symbol); instance_variables already leaves them
@@ -471,6 +482,26 @@ assert('Kernel#raise', '15.3.1.3.40') do
   assert_raise RuntimeError do
     raise RuntimeError.new
   end
+end
+
+assert('Kernel#raise with a backtrace') do
+  # the third argument is the backtrace, an Array of Strings
+  e = assert_raise(ArgumentError) { raise ArgumentError, "msg", ["a.rb:1:in m", "b.rb:2"] }
+  assert_equal "msg", e.message
+  assert_equal ["a.rb:1:in m", "b.rb:2"], e.backtrace
+
+  # nil leaves the backtrace of the raise itself
+  e = assert_raise(ArgumentError) { raise ArgumentError, "msg", nil }
+  assert_false (e.backtrace || []).include?("a.rb:1:in m")
+
+  assert_raise(TypeError) { raise ArgumentError, "msg", "a.rb:1" }
+  assert_raise(TypeError) { raise ArgumentError, "msg", [1] }
+
+  # cause: beside it
+  cause = RuntimeError.new("first")
+  e = assert_raise(ArgumentError) { raise ArgumentError, "msg", ["x:1"], cause: cause }
+  assert_equal ["x:1"], e.backtrace
+  assert_equal cause, e.cause
 end
 
 assert('instance variables on objects of a type without an iv slot') do
@@ -868,6 +899,19 @@ assert('Kernel#to_s', '15.3.1.3.46') do
   assert_equal to_s.class, String
 end
 
+module KernelToSTestLongName
+  class Middle
+    class Inner; end
+  end
+end
+
+assert('Kernel#to_s with a class inside the class') do
+  s = KernelToSTestLongName::Middle.new.to_s
+  assert_equal '#<KernelToSTestLongName::Middle:0x', s[0, 34]
+  s = KernelToSTestLongName::Middle::Inner.new.to_s
+  assert_equal '#<KernelToSTestLongName::Middle::Inner:0x', s[0, 41]
+end
+
 assert('Kernel#!=') do
   str1 = "hello"
   str2 = str1
@@ -970,4 +1014,193 @@ assert('an instance variable read on true, false or nil') do
   assert_nil true.instance_eval { @a }
   assert_nil false.instance_eval { @a }
   assert_nil nil.instance_eval { @a }
+end
+
+assert('Kernel#dup and #clone call initialize_dup and initialize_clone') do
+  c = Class.new do
+    attr_reader :log
+    def initialize_copy(o); @log = [:copy]; super; end
+    def initialize_dup(o); super; @log += [:dup]; end
+    def initialize_clone(o); super; @log += [:clone]; end
+  end
+  assert_equal [:copy, :dup], c.new.dup.log
+  assert_equal [:copy, :clone], c.new.clone.log
+  assert_raise(NoMethodError) { c.new.initialize_dup(c.new) }
+end
+
+assert('Module#dup calls initialize_dup, not initialize_clone') do
+  c = Class.new(Module) do
+    attr_reader :log
+    def initialize_dup(o); super; @log = :dup; end
+    def initialize_clone(o); super; @log = :clone; end
+  end
+  assert_equal :dup, c.new.dup.log
+  assert_equal :clone, c.new.clone.log
+end
+
+assert('Module#dup does not call a hook that is a singleton method') do
+  [Module.new, Class.new].each do |m|
+    class << m
+      attr_reader :log
+      def initialize_copy(o); super; @log = :copy; end
+      def initialize_dup(o); super; @log = :dup; end
+      def initialize_clone(o); super; @log = :clone; end
+    end
+    assert_nil m.dup.log
+    assert_equal :clone, m.clone.log
+  end
+end
+
+assert('Module#initialize_copy does not modify a frozen module') do
+  o = Module.new
+  def o.foo; end
+  m = Module.new.freeze
+  assert_raise(FrozenError) { m.__send__(:initialize_copy, o) }
+  assert_false m.respond_to?(:foo)
+  assert_same m, m.__send__(:initialize_copy, m)
+end
+
+assert('a copied singleton class is attached to the copy') do
+  [[Module.new, :dup], [Module.new, :clone], [Class.new, :dup], [Object.new, :clone]].each do |o, m|
+    def o.singleton_method_added(_); $singleton_method_added_to = self; end
+    copy = o.__send__(m)
+    def copy.foo; end
+    assert_same copy, $singleton_method_added_to
+  end
+ensure
+  $singleton_method_added_to = nil
+end
+
+assert('initialize_dup and initialize_clone may freeze the copy') do
+  [Object.new, Module.new].each do |o|
+    class << o
+      def initialize_clone(o); super; freeze; end
+    end
+    assert_true o.clone.frozen?
+  end
+  c = Class.new(Module) do
+    def initialize_dup(o); super; freeze; end
+  end
+  assert_true c.new.dup.frozen?
+  assert_false Module.new.freeze.dup.frozen?
+  assert_true Module.new.freeze.clone.frozen?
+end
+
+assert('Kernel#clone with freeze:') do
+  o = Object.new
+  def o.x; 1; end
+  f = o.clone(freeze: true)
+  assert_true f.frozen?
+  assert_equal 1, f.x
+  assert_false o.frozen?
+  assert_true f.clone(freeze: nil).frozen?
+  assert_false o.clone(freeze: nil).frozen?
+  assert_false f.clone(freeze: false).frozen?
+  assert_equal 1, f.clone(freeze: false).x
+  # the singleton class of the copy is as frozen as the copy
+  assert_raise(FrozenError) { def f.y; end }
+  g = f.clone
+  assert_raise(FrozenError) { def g.y; end }
+  g = f.clone(freeze: false)
+  def g.y; 2; end
+  assert_equal 2, g.y
+
+  a = [1].freeze.clone(freeze: false)
+  a << 2
+  assert_equal [1, 2], a
+  assert_false "a".freeze.clone(freeze: false).frozen?
+  assert_true a.clone(freeze: true).frozen?
+  assert_true Class.new.clone(freeze: true).frozen?
+  assert_false Module.new.freeze.clone(freeze: false).frozen?
+
+  [1, :a, nil, true].each do |v|
+    assert_same v, v.clone(freeze: true)
+    assert_raise(ArgumentError) { v.clone(freeze: false) }
+  end
+  assert_raise(ArgumentError) { o.clone(freeze: 1) }
+  assert_raise(ArgumentError) { o.clone(frozen: true) }
+  assert_raise(ArgumentError) { o.clone(true) }
+  assert_raise(ArgumentError) { o.dup(freeze: true) }
+end
+
+assert('Kernel#clone passes freeze: to initialize_clone') do
+  c = Class.new do
+    attr_reader :log
+    def initialize_copy(o); @copied = true; end
+    def initialize_clone(o, **kw)
+      super
+      @log = [kw, @copied]
+    end
+  end
+  assert_equal [{}, true], c.new.clone.log
+  assert_equal [{}, true], c.new.clone(freeze: nil).log
+  assert_equal [{freeze: true}, true], c.new.clone(freeze: true).log
+  assert_equal [{freeze: false}, true], c.new.freeze.clone(freeze: false).log
+
+  d = Class.new { def initialize_clone(o); super; end }
+  assert_false d.new.clone.frozen?
+  assert_raise(ArgumentError) { d.new.clone(freeze: true) }
+  # a method in C that takes no keywords
+  e = Class.new { alias_method :initialize_clone, :initialize_copy }
+  assert_raise(ArgumentError) { e.new.clone(freeze: true) }
+end
+
+assert('Kernel#inspect with instance_variables_to_inspect') do
+  c = Class.new do
+    def initialize(names); @names = names; @a = 1; @b = 2; end
+    private
+    def instance_variables_to_inspect; @names; end
+  end
+  vars = ->(names) { s = c.new(names).inspect; (i = s.index(' ')) ? s[i..] : '' }
+  assert_equal ' @a=1>', vars[[:@a]]
+  assert_equal ' @a=1, @b=2>', vars[[:@b, :@none, :@a]]
+  assert_equal '', vars[[]]
+  assert_equal '', vars[['@a']]
+  assert_include vars[nil], '@names=nil'
+  assert_raise(TypeError) { vars[:@a] }
+
+  o = Object.new
+  assert_nil o.__send__(:instance_variables_to_inspect)
+  assert_raise(NoMethodError) { o.instance_variables_to_inspect }
+end
+
+assert('Kernel#inspect overridden with super') do
+  c = Class.new do
+    attr_writer :a
+    def inspect; "<1 #{super}>"; end
+  end
+  d = Class.new(c) do
+    def inspect; "<2 #{super}>"; end
+  end
+  o = d.new
+  o.a = 1
+  assert_equal "<2 <1 #<", o.inspect[0, 8]
+  assert_include o.inspect, "@a=1>"
+
+  o.a = o
+  assert_include o.inspect, "@a=<2 <1 #<"
+  assert_include o.inspect, " ...>"
+end
+
+assert('Kernel#inspect called through an alias by its override') do
+  c = Class.new do
+    def initialize; @a = 1; end
+    alias old_inspect inspect
+    def inspect; "<#{old_inspect}>"; end
+  end
+  assert_include c.new.inspect, "@a=1>"
+end
+
+assert('Kernel#<=> overridden with super') do
+  c = Class.new { def <=>(other); super; end }
+  o = c.new
+  assert_equal 0, o <=> o
+  assert_nil o <=> c.new
+end
+
+assert('Kernel#<=> with nil from a == that another <=> asks') do
+  c = Class.new do
+    def ==(other); other.nil? || (self <=> nil) == 0; end
+  end
+  assert_equal 0, c.new <=> Object.new
 end

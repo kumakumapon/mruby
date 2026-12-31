@@ -25,16 +25,18 @@ end
 
 assert("Enumerable#each_cons") do
   a = []
-  b = (1..5).each_cons(3){|e| a << e}
+  r = 1..5
+  b = r.each_cons(3){|e| a << e}
   assert_equal [[1, 2, 3], [2, 3, 4], [3, 4, 5]], a
-  assert_equal nil, b
+  assert_same r, b
 end
 
 assert("Enumerable#each_slice") do
   a = []
-  b = (1..10).each_slice(3){|e| a << e}
+  r = 1..10
+  b = r.each_slice(3){|e| a << e}
   assert_equal [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10]], a
-  assert_equal nil, b
+  assert_same r, b
 end
 
 assert("Enumerable#group_by") do
@@ -59,6 +61,29 @@ assert("Array#sort_by!") do
   assert_kind_of Enumerator, e
   assert_same a, e.with_index {|_, i| -i}
   assert_equal ["c", "a", "b"], a
+end
+
+assert("Array#sort_by returns the elements it walked") do
+  a = [3, 1, 2]
+  assert_equal([1, 2, 3], a.sort_by {|x| a[0] = 0 if x == 2; x })
+  assert_equal([0, 1, 2], a)
+
+  a = [3, 1, 2]
+  assert_equal([1, 2, 3], a.sort_by {|x| a.clear if x == 2; x })
+
+  a = [3, 1, 2]
+  a.sort_by! {|x| a.clear if x == 2; x }
+  assert_equal([1, 2, 3], a)
+
+  # equal keys keep their order, and the elements are not compared
+  o = Object.new
+  assert_equal([o, nil, 1], [o, nil, 1].sort_by { 0 })
+end
+
+assert("Array#sort_by! asks a frozen receiver before the block runs") do
+  called = false
+  assert_raise(FrozenError) { [1].freeze.sort_by! { called = true } }
+  assert_false(called)
 end
 
 assert("Enumerable#first") do
@@ -192,6 +217,12 @@ assert("Enumerable#zip") do
   assert_raise(TypeError) { [1].zip(1) }
 end
 
+assert("Enumerable#zip with an infinite sequence") do
+  skip unless Object.const_defined?(:Enumerator)
+  assert_equal [["a", 1], ["b", 2]], %w[a b].zip(1..)
+  assert_equal [["a", 1], ["b", 2], ["c", 1]], %w[a b c].zip([1, 2].cycle)
+end
+
 assert("Enumerable#to_h") do
   c = Class.new {
     include Enumerable
@@ -218,6 +249,20 @@ assert("Enumerable#to_h with a multi-value yield") do
   assert_equal({2=>1, 4=>3}, c.new.to_h{|k,v|[v,k]})
   assert_equal({1=>4, 3=>8}, c.new.to_h(&->(k, v) { [k, v*2] }))
   assert_equal({0=>1, 1=>2}, [1, 2].each_with_index.to_h{|x,i|[i,x]})
+end
+
+assert("Enumerable#compact") do
+  e = Object.new
+  e.extend(Enumerable)
+  def e.each
+    yield 1
+    yield nil
+    yield false
+    yield
+    yield nil, nil
+  end
+  assert_equal [1, false, [nil, nil]], e.compact
+  assert_equal [1, 2, 3], (1..3).compact
 end
 
 assert("Enumerable#filter_map") do
@@ -346,6 +391,27 @@ assert('Array#minmax - the walk made in C') do
   a = []
   3.times {|i| a << cls.new(i, a) }
   assert_equal 2, a.minmax.size
+end
+
+assert('Range#count') do
+  assert_equal 3, (1..3).count
+  assert_equal 2, (1...3).count
+  assert_equal 0, (1...1).count
+  assert_equal 0, (3..1).count
+  assert_equal 1, (1..3).count(2)
+  assert_equal 2, (1..3).count { |x| x > 1 }
+  # not walked, which would take too long
+  assert_equal 2**29, (1..2**29).count
+end
+
+assert('Range#count with floats') do
+  skip unless Object.const_defined?(:Float)
+  assert_equal 3, (1..3.5).count
+  assert_equal Float::INFINITY, (1..).count
+  assert_equal Float::INFINITY, (..1).count
+  assert_equal Float::INFINITY, ("a"..).count
+  assert_equal Float::INFINITY, (1..Float::INFINITY).count
+  assert_equal 0, (1..-Float::INFINITY).count
 end
 
 assert('Array#count - the walk made in C') do
@@ -483,4 +549,111 @@ assert("Array#minmax keeps the pair it returns out of reach") do
   r = a.minmax
   assert_equal [1, 3], r.map(&:v)
   assert_false seen.any? { |x| x.equal?(r) }
+end
+
+assert('Enumerable extensions pass values yielded together to the block as one') do
+  c = Class.new do
+    include Enumerable
+    def each; yield 1, 2; yield 3, 4; self; end
+  end
+  e = c.new
+  assert_equal({[1, 2] => [[1, 2]], [3, 4] => [[3, 4]]}, e.group_by { |x| x })
+  assert_equal({2 => [[1, 2]], 4 => [[3, 4]]}, e.group_by { |x, y| y })
+  assert_equal({2 => [[1, 2]], 4 => [[3, 4]]}, e.group_by(&->(x, y) { y }))
+  assert_equal({2 => [[1, 2], [3, 4]]}, e.group_by(&:size))
+  assert_equal [1, 2], e.min_by { |x| x[1] }
+  assert_equal [3, 4], e.max_by { |x| x[1] }
+  assert_equal [[1, 2], [3, 4]], e.minmax_by { |x| x[1] }
+  assert_equal 6, e.sum { |x| x[1] }
+  assert_equal [[3, 4]], e.drop_while { |x| x == [1, 2] }
+  assert_equal [[1, 2], [3, 4]], e.grep_v(Integer) { |x| x }
+  a = []
+  e.cycle(2) { |x| a << x }
+  assert_equal [[1, 2], [3, 4], [1, 2], [3, 4]], a
+  a = []
+  assert_equal [[1, 2], [3, 4]], e.uniq { |x| a << x; x }
+  assert_equal [1, 3], a
+end
+
+assert("Enumerable#each_slice, #each_cons and #cycle without a block have a size") do
+  skip "Enumerator is not available" unless Object.const_defined?(:Enumerator)
+  a = [1, 2, 3]
+  assert_equal 2, a.each_slice(2).size
+  assert_equal 1, a.each_slice(3).size
+  assert_equal 0, [].each_slice(3).size
+  assert_equal 2, a.each_cons(2).size
+  assert_equal 0, a.each_cons(4).size
+  assert_equal 6, a.cycle(2).size
+  assert_equal 0, a.cycle(-1).size
+  assert_equal 0, [].cycle.size
+  assert_nil a.take_while.size
+end
+
+assert('Enumerable#max and #min with a number') do
+  h = {b: 1, a: 2, c: 3}
+  assert_equal [[:c, 3], [:b, 1]], h.max(2)
+  assert_equal [[:a, 2], [:b, 1]], h.min(2)
+  assert_equal [[:a, 2], [:b, 1]], h.max(2) { |x, y| y <=> x }
+  assert_equal [[:c, 3], [:b, 1]], h.min(2) { |x, y| y <=> x }
+  assert_equal [], h.max(0)
+  assert_equal [], h.min(0) { raise "not called" }
+  assert_equal [[:c, 3], [:b, 1], [:a, 2]], h.max(9)
+  assert_equal [:c, 3], h.max(nil)
+  assert_equal [:a, 2], h.min(nil)
+  assert_raise(ArgumentError) { h.max(-1) }
+  assert_raise(ArgumentError) { h.min(-1) }
+  assert_raise(TypeError) { h.max("a") }
+end
+
+assert('Enumerable#max_by and #min_by with a number') do
+  a = %w[albatross dog horse]
+  assert_equal %w[albatross horse], a.max_by(2) { |x| x.size }
+  assert_equal %w[dog horse], a.min_by(2) { |x| x.size }
+  assert_equal [], a.max_by(0) { |x| raise "not called" }
+  e = Class.new do
+    include Enumerable
+    def each
+      yield 1, 9
+      yield 3, 4
+    end
+  end.new
+  assert_equal [[1, 9]], e.max_by(1, &->(_x, y) { y })
+  assert_equal [[3, 4]], e.min_by(1, &->(_x, y) { y })
+  assert_equal [[3, 4]], e.max_by(1) { |x| x }
+  assert_equal "dog", a.min_by(nil) { |x| x.size }
+  assert_equal %w[albatross horse], a.max_by(2).each { |x| x.size }
+  assert_equal [[:b, 1]], {a: 2, b: 1}.min_by(1) { |_, v| v }
+  assert_raise(ArgumentError) { a.max_by(-1) { |x| x.size } }
+  assert_raise(ArgumentError) { a.min_by(-1) { |x| x.size } }
+end
+
+assert('Enumerable#sum') do
+  assert_equal 0, [].sum
+  assert_equal 6, [1, 2, 3].sum
+  assert_equal 16, [1, 2, 3].sum(10)
+  assert_equal 12, (1..3).sum { |i| i * 2 }
+  assert_equal "abc", ["b", "c"].sum("a")
+  assert_equal [1, 2], [[1], [2]].sum([])
+  assert_raise(TypeError) { ["a"].sum }
+end
+
+assert('Enumerable#sum of Floats') do
+  skip unless Object.const_defined?(:Float)
+  # `==` of what is off by a bit is false, where assert_equal allows for it
+  assert_true [0.1, 0.2, 0.3].sum == 0.6
+  assert_true [0.1, 0.2, 0.3].sum(0.0) == 0.6
+  assert_true [3, 0.1, 0.2].sum == 3.3
+  assert_true (1..3).sum { |i| i / 10.0 } == 0.6
+  assert_true [1e30, 1.0, -1e30].sum == 1.0
+  assert_true [0.1, 0.2, 0.3].sum(1) == 1.6
+
+  inf = 1.0 / 0.0
+  assert_equal inf, [1.0, inf, 1].sum
+  assert_true [inf, 1.0, -inf].sum.nan?
+  assert_true [1.0, 0.0 / 0.0, 1.0].sum.nan?
+
+  assert_raise(TypeError) { [0.1, nil].sum }
+  assert_raise(TypeError) { [0.1, "a"].sum }
+  # what is no number is added by its own `+`
+  assert_equal [0.1, 1], [0.1].sum([]) { |x| [x, 1] }
 end

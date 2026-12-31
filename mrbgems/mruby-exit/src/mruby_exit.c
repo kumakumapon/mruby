@@ -1,7 +1,10 @@
+#include <stdio.h>
 #include <stdlib.h>
 #include <mruby.h>
 #include <mruby/array.h>
 #include <mruby/error.h>
+#include <mruby/internal.h>
+#include <mruby/string.h>
 #include <mruby/variable.h>
 
 #ifndef EXIT_SUCCESS
@@ -29,6 +32,16 @@ get_status(mrb_state *mrb)
   return (int)n;
 }
 
+static mrb_noreturn void
+raise_exit(mrb_state *mrb, int status, mrb_int argc, const mrb_value *argv)
+{
+  mrb_value exc = mrb_obj_new(mrb, mrb_exc_get_id(mrb, MRB_SYM(SystemExit)), argc, argv);
+  struct RException *e = mrb_exc_ptr(exc);
+  e->flags |= MRB_EXC_EXIT;
+  mrb_iv_set(mrb, exc, MRB_IVSYM(status), mrb_int_value(mrb, (mrb_int)status));
+  mrb_exc_raise(mrb, exc);
+}
+
 /*
  *  call-seq:
  *     exit(status=true)
@@ -47,12 +60,77 @@ get_status(mrb_state *mrb)
 static mrb_value
 f_exit(mrb_state *mrb, mrb_value self)
 {
-  int status = get_status(mrb);
-  mrb_value exc = mrb_obj_new(mrb, mrb_exc_get_id(mrb, MRB_SYM(SystemExit)), 0, NULL);
-  struct RException *e = mrb_exc_ptr(exc);
-  e->flags |= MRB_EXC_EXIT;
-  mrb_iv_set(mrb, exc, MRB_IVSYM(status), mrb_int_value(mrb, (mrb_int)status));
-  mrb_exc_raise(mrb, exc);
+  raise_exit(mrb, get_status(mrb), 0, NULL);
+  /* not reached */
+  return mrb_nil_value();
+}
+
+static void
+write_error_line(mrb_state *mrb, mrb_value msg)
+{
+  mrb_value err = mrb_gv_get(mrb, mrb_intern_lit(mrb, "$stderr"));
+
+  if (!mrb_nil_p(err)) {
+    mrb_funcall_id(mrb, err, MRB_SYM(puts), 1, msg);
+    return;
+  }
+#ifndef MRB_NO_STDIO
+  /* no mruby-io in this build */
+  mrb_int len = RSTRING_LEN(msg);
+  fwrite(RSTRING_PTR(msg), (size_t)len, 1, stderr);
+  if (len == 0 || RSTRING_PTR(msg)[len-1] != '\n') fputc('\n', stderr);
+#endif
+}
+
+/* the last exception rescued, unless that was the end of the program; in the
+   form of mrb_print_error(), which knows the C stderr alone */
+static void
+report_last_error(mrb_state *mrb)
+{
+  mrb_value last = mrb_gv_get(mrb, mrb_intern_lit(mrb, "$!"));
+  if (!mrb_exception_p(last) || MRB_EXC_EXIT_P(mrb_exc_ptr(last))) return;
+
+  mrb_value bt = mrb_exc_backtrace(mrb, last);
+  mrb_value str = mrb_str_new(mrb, NULL, 0);
+  mrb_int n = mrb_array_p(bt) ? RARRAY_LEN(bt) : 0;
+  if (n > 0) {
+    mrb_str_cat_lit(mrb, str, "trace (most recent call last):\n");
+    for (mrb_int i = n-1; i > 0; i--) {
+      mrb_str_cat_str(mrb, str, mrb_format(mrb, "\t[%i] %v\n", i, RARRAY_PTR(bt)[i]));
+    }
+    mrb_str_cat_str(mrb, str, mrb_format(mrb, "%v: ", RARRAY_PTR(bt)[0]));
+  }
+  else {
+    mrb_str_cat_lit(mrb, str, "(unknown):0: ");
+  }
+  mrb_str_cat_str(mrb, str, mrb_exc_get_output(mrb, mrb_obj_ptr(last)));
+  write_error_line(mrb, str);
+}
+
+/*
+ *  call-seq:
+ *     abort
+ *     abort(msg)
+ *
+ *  Ends the program in failure, as `exit(false)` does, once it has written
+ *  _msg_ to `$stderr`. The SystemExit raised has _msg_ for its message.
+ *  Without _msg_, the exception being rescued is reported, if there is one.
+ *
+ *     abort("no such file")
+ */
+static mrb_value
+f_abort(mrb_state *mrb, mrb_value self)
+{
+  mrb_value msg;
+
+  if (mrb_get_args(mrb, "|S", &msg) == 0) {
+    report_last_error(mrb);
+    msg = mrb_str_new_lit(mrb, "exit");
+  }
+  else {
+    write_error_line(mrb, msg);
+  }
+  raise_exit(mrb, EXIT_FAILURE, 1, &msg);
   /* not reached */
   return mrb_nil_value();
 }
@@ -220,12 +298,23 @@ f_at_exit(mrb_state *mrb, mrb_value self)
   return blk;
 }
 
+/* SystemExit#__exit: marks the exception as the end of the program, which
+   the C side tells by the flag and not by the class */
+static mrb_value
+system_exit_mark(mrb_state *mrb, mrb_value self)
+{
+  mrb_exc_ptr(self)->flags |= MRB_EXC_EXIT;
+  return self;
+}
+
 void
 mrb_mruby_exit_gem_init(mrb_state* mrb)
 {
-  mrb_define_class_id(mrb, MRB_SYM(SystemExit), E_EXCEPTION);
+  struct RClass *system_exit = mrb_define_class_id(mrb, MRB_SYM(SystemExit), E_EXCEPTION);
+  mrb_define_private_method_id(mrb, system_exit, MRB_SYM(__exit), system_exit_mark, MRB_ARGS_NONE());
   mrb_define_module_function_id(mrb, mrb->kernel_module, MRB_SYM(exit), f_exit, MRB_ARGS_OPT(1));
   mrb_define_module_function_id(mrb, mrb->kernel_module, MRB_SYM_B(exit), f_exit_bang, MRB_ARGS_OPT(1));
+  mrb_define_module_function_id(mrb, mrb->kernel_module, MRB_SYM(abort), f_abort, MRB_ARGS_OPT(1));
   mrb_define_module_function_id(mrb, mrb->kernel_module, MRB_SYM(at_exit), f_at_exit, MRB_ARGS_BLOCK());
 }
 

@@ -1,7 +1,7 @@
 # mruby-process-spawn
 
 `Process.spawn`, `Kernel#spawn` and `Kernel#system`, for a build that asks
-for them:
+for them, and the commands they take for `IO.popen`:
 
 ```ruby
 conf.gem core: 'mruby-process-spawn'
@@ -33,7 +33,8 @@ As in CRuby:
 - A program and arguments are run with no shell, the program found through
   `PATH`. The program can be `[program, argv0]`.
 - A Hash before the command changes the child's environment: a String name
-  to a String value, or to nil to remove the name.
+  to a String value, or to nil to remove the name. With the option
+  `unsetenv_others: true` the child gets those variables and no others.
 
 `system` answers true when the child exits with status 0, false when it
 fails, and nil when the program cannot be started at all. A command line the
@@ -46,6 +47,25 @@ for a program that cannot be started.
 `system` leaves the child's status in `$?`. A program that cannot be started
 leaves a status of exit 127 there, as in CRuby, with a pid of 0, since no
 child was there.
+
+## IO.popen
+
+In a build that names mruby-io, itself or through a gembox, and on a port that
+has a spawn, `IO.popen` takes the same commands, with a program and its
+arguments in an Array:
+
+```ruby
+IO.popen(["git", "log", "-1"]) { |io| io.read }
+IO.popen({ "LANG" => "C" }, "date") { |io| io.read }
+IO.popen(["make", "all"], err: [:child, :out]) { |io| io.read }
+```
+
+An Array always names a program, even with one element. It can begin with the
+environment and end with a Hash of redirections, which are the ones below; the
+mode is an argument of `IO.popen` or its `mode:`, not part of the Array. The
+descriptors the returned IO is the other end of cannot be redirected. `"-"`
+still forks, and takes no environment. A program that cannot be started raises
+`SystemCallError`, where mruby-io alone runs every command line with the shell.
 
 ## Redirections
 

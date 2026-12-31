@@ -207,25 +207,6 @@ rat_type_error(mrb_state *mrb, mrb_value x)
 #define RAT_COERCE(mrb, x, y, op) (void)0
 #endif
 
-void
-mrb_rational_copy(mrb_state *mrb, mrb_value x, mrb_value y)
-{
-  struct mrb_rational *p1 = rat_ptr(mrb, x);
-  struct mrb_rational *p2 = rat_ptr(mrb, y);
-#ifdef RAT_BIGINT
- struct RRational *r = (struct RRational*)mrb_obj_ptr(x);
-  if (RAT_BIGINT_P(y)) {
-    p1->b.num = p2->b.num;
-    p1->b.den = p2->b.den;
-    r->flags |= RAT_BIGINT;
-    return;
-  }
-  r->flags &= ~RAT_BIGINT;
-#endif
-  p1->numerator = p2->numerator;
-  p1->denominator = p2->denominator;
-}
-
 inline static mrb_int
 i_gcd(mrb_int x, mrb_int y)
 {
@@ -427,7 +408,9 @@ rat_float(mrb_state *mrb, mrb_value x)
 
 #ifdef RAT_BIGINT
   if (RAT_BIGINT_P(x)) {
-    return mrb_bint_as_float(mrb, mrb_obj_value(p->b.num)) / mrb_bint_as_float(mrb, mrb_obj_value(p->b.den));
+    mrb_value den = mrb_obj_value(p->b.den);
+    mrb_value f = mrb_funcall_argv(mrb, mrb_obj_value(p->b.num), MRB_SYM(fdiv), 1, &den);
+    return mrb_as_float(mrb, f); /* a redefined fdiv may return anything */
   }
 #endif
   return (mrb_float)p->numerator / (mrb_float)p->denominator;
@@ -457,7 +440,14 @@ mrb_rational_to_i(mrb_state *mrb, mrb_value self)
   struct mrb_rational *p = rat_ptr(mrb, self);
 #ifdef RAT_BIGINT
   if (RAT_BIGINT_P(self)) {
-    return mrb_bint_div(mrb, mrb_obj_value(p->b.num), mrb_obj_value(p->b.den));
+    mrb_value num = mrb_obj_value(p->b.num);
+    mrb_value den = mrb_obj_value(p->b.den);
+    if (mrb_bint_sign(mrb, num) < 0) {
+      mrb_value q = mrb_bint_div(mrb, mrb_bint_neg(mrb, num), den);
+      if (mrb_integer_p(q)) return mrb_int_value(mrb, -mrb_integer(q));
+      return mrb_bint_neg(mrb, q);
+    }
+    return mrb_bint_div(mrb, num, den);
   }
 #endif
   return mrb_int_value(mrb, p->numerator / p->denominator);
@@ -564,6 +554,23 @@ nil_to_r(mrb_state *mrb, mrb_value self)
   return rational_new_i(mrb, 0, 1);
 }
 
+#if defined(RAT_BIGINT) && !defined(MRB_NO_FLOAT)
+/* An operand of Rational(a, b) as a Rational.  mrb_as_rational() refuses a
+   Numeric of no built-in type, which counts as its #to_f here. */
+static mrb_value
+rat_operand(mrb_state *mrb, mrb_value x)
+{
+  switch (mrb_type(x)) {
+  case MRB_TT_INTEGER:
+  case MRB_TT_BIGINT:
+  case MRB_TT_RATIONAL:
+    return mrb_as_rational(mrb, x);
+  default:
+    return rational_new_f(mrb, mrb_as_float(mrb, x));
+  }
+}
+#endif
+
 static mrb_value
 rational_new(mrb_state *mrb, mrb_value a, mrb_value b)
 {
@@ -591,18 +598,27 @@ rational_new(mrb_state *mrb, mrb_value a, mrb_value b)
   if (mrb_integer_p(a) && mrb_integer_p(b)) {
     return rational_new_i(mrb, mrb_integer(a), mrb_integer(b));
   }
-  /* A Float operand is not exact, so the pair goes to the Float arm below
-     even with a Rational beside it. */
+  /* A pair with a Float in it goes to the last arm, even with a Rational or
+     a Bigint beside the Float. */
   else if ((mrb_type(a) == MRB_TT_RATIONAL || mrb_type(b) == MRB_TT_RATIONAL) &&
            !mrb_float_p(a) && !mrb_float_p(b)) {
     return mrb_rational_div(mrb, mrb_as_rational(mrb, a), b);
   }
 #ifdef RAT_BIGINT
-  else if (mrb_bigint_p(a) || mrb_bigint_p(b)) {
+  else if ((mrb_bigint_p(a) || mrb_bigint_p(b)) &&
+           !mrb_float_p(a) && !mrb_float_p(b)) {
     return rational_new_b(mrb, a, b);
   }
-#endif
   else {
+    /* a finite Float is a fraction itself, so this quotient is exact too */
+    a = rat_operand(mrb, a);
+    b = rat_operand(mrb, b);
+    return mrb_rational_div(mrb, a, b);
+  }
+#else
+  else {
+    /* the exact quotient of two Floats seldom fits an mrb_int, so it is
+       rounded to a Float here */
     mrb_float x = mrb_as_float(mrb, a);
     mrb_float y = mrb_as_float(mrb, b);
     /* a zero denominator is a ZeroDivisionError, as with Integers, and
@@ -610,6 +626,7 @@ rational_new(mrb_state *mrb, mrb_value a, mrb_value b)
     if (y == 0.0) rat_zerodiv(mrb);
     return rational_new_f(mrb, x/y);
   }
+#endif
 #endif
 }
 
@@ -903,10 +920,7 @@ mrb_rational_add(mrb_state *mrb, mrb_value x, mrb_value y)
 
 #ifndef MRB_NO_FLOAT
   case MRB_TT_FLOAT:
-    {
-      mrb_float z = p1->numerator + mrb_float(y) * p1->denominator;
-      return mrb_float_value(mrb, mrb_div_float(z, (mrb_float)p1->denominator));
-    }
+    return mrb_float_value(mrb, rat_float(mrb, x) + mrb_float(y));
 #endif
 
 #ifdef RAT_BIGINT
@@ -1001,10 +1015,7 @@ mrb_rational_sub(mrb_state *mrb, mrb_value x, mrb_value y)
   case MRB_TT_FLOAT:
   default:
     if (!mrb_float_p(y)) RAT_COERCE(mrb, x, y, MRB_OPSYM(sub));
-    {
-      mrb_float z = p1->numerator - mrb_as_float(mrb, y) * p1->denominator;
-      return mrb_float_value(mrb, mrb_div_float(z, (mrb_float)p1->denominator));
-    }
+    return mrb_float_value(mrb, rat_float(mrb, x) - mrb_as_float(mrb, y));
 #else
   default:
     RAT_COERCE(mrb, x, y, MRB_OPSYM(sub));
@@ -1085,11 +1096,7 @@ mrb_rational_mul(mrb_state *mrb, mrb_value x, mrb_value y)
 
 #ifndef MRB_NO_FLOAT
   case MRB_TT_FLOAT:
-    {
-      struct mrb_rational *p1 = rat_ptr(mrb, x);
-      mrb_float z = p1->numerator * mrb_float(y);
-      return mrb_float_value(mrb, mrb_div_float(z, (mrb_float)p1->denominator));
-  }
+    return mrb_float_value(mrb, rat_float(mrb, x) * mrb_float(y));
 #endif
 
 #if defined(MRB_USE_COMPLEX)
@@ -1102,7 +1109,8 @@ mrb_rational_mul(mrb_state *mrb, mrb_value x, mrb_value y)
 #endif
 
   default:
-    return mrb_funcall_argv(mrb, y, MRB_OPSYM(mul), 1, &x);
+    RAT_COERCE(mrb, x, y, MRB_OPSYM(mul));
+    rat_type_error(mrb, y);
   }
 }
 
@@ -1187,11 +1195,7 @@ mrb_rational_div(mrb_state *mrb, mrb_value x, mrb_value y)
 
 #ifndef MRB_NO_FLOAT
   case MRB_TT_FLOAT:
-    {
-      struct mrb_rational *p1 = rat_ptr(mrb, x);
-      mrb_float z = mrb_div_float((mrb_float)p1->numerator, mrb_as_float(mrb, y));
-      return mrb_float_value(mrb, mrb_div_float(z, (mrb_float)p1->denominator));
-    }
+    return mrb_float_value(mrb, mrb_div_float(rat_float(mrb, x), mrb_float(y)));
 #endif
 
   default:
@@ -1254,24 +1258,9 @@ rat_pow_int(mrb_state *mrb, mrb_value x, mrb_value e)
   return rational_new(mrb, a, b);
 }
 
-/*
- * call-seq:
- *   rational ** numeric -> numeric
- *
- * Returns rational raised to the power of numeric. A whole-number exponent
- * gives a Rational, worked out exactly; an exponent with a fraction in it
- * gives a Float.
- *
- *   Rational(1, 2) ** 2          #=> Rational(1, 4)
- *   Rational(3, 7) ** 3          #=> Rational(27, 343)
- *   Rational(2, 3) ** -3         #=> Rational(27, 8)
- *   Rational(4, 1) ** Rational(2, 1) #=> Rational(16, 1)
- *   Rational(4, 1) ** 0.5        #=> 2.0
- */
-static mrb_value
-rational_pow(mrb_state *mrb, mrb_value x)
+mrb_value
+mrb_rational_pow(mrb_state *mrb, mrb_value x, mrb_value y)
 {
-  mrb_value y = mrb_get_arg1(mrb);
   mrb_value e = y;
 
   /* a Rational exponent whose denominator is 1 is a whole number */
@@ -1305,6 +1294,27 @@ rational_pow(mrb_state *mrb, mrb_value x)
   /* not reached */
   return mrb_nil_value();
 #endif
+}
+
+/*
+ * call-seq:
+ *   rational ** numeric -> numeric
+ *
+ * Returns rational raised to the power of numeric. A whole-number exponent
+ * gives a Rational, worked out exactly; an exponent with a fraction in it
+ * gives a Float.
+ *
+ *   Rational(1, 2) ** 2          #=> Rational(1, 4)
+ *   Rational(3, 7) ** 3          #=> Rational(27, 343)
+ *   Rational(2, 3) ** -3         #=> Rational(27, 8)
+ *   Rational(4, 1) ** Rational(2, 1) #=> Rational(16, 1)
+ *   Rational(4, 1) ** 0.5        #=> 2.0
+ */
+static mrb_value
+rational_pow(mrb_state *mrb, mrb_value x)
+{
+  mrb_value y = mrb_get_arg1(mrb);
+  return mrb_rational_pow(mrb, x, y);
 }
 
 /*

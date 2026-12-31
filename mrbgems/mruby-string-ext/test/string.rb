@@ -180,6 +180,17 @@ assert('String#swapcase!') do
   assert_equal s.swapcase, t
 end
 
+assert('String#swapcase - :ascii') do
+  assert_equal "äßB", "äßb".swapcase(:ascii)
+  t = "Äb"
+  assert_same t, t.swapcase!(:ascii)
+  assert_equal "ÄB", t
+  assert_nil "Ä".swapcase!(:ascii)
+  assert_raise_with_message(ArgumentError, 'invalid option') { "a".swapcase(:bogus) }
+  assert_raise_with_message(ArgumentError, 'invalid option') { "a".swapcase!(nil) }
+  assert_raise(ArgumentError) { "a".swapcase(:ascii, :ascii) }
+end
+
 assert('String#swapcase - Unicode') do
   skip unless UNICODECASE
   assert_equal "äÖ", "Äö".swapcase
@@ -226,6 +237,34 @@ assert('String#concat') do
     assert_equal "H\xab", "H" << 0xab
     assert_raise(RangeError) { "H" << 12399 }
   end
+end
+
+assert('String#concat and #append_as_bytes with any number of arguments') do
+  [:concat, :append_as_bytes].each do |m|
+    s = "foo".dup
+    assert_same s, s.__send__(m, "bar", 32, "baz")
+    assert_equal "foobar baz", s
+    assert_same s, s.__send__(m)
+    assert_equal "foobar baz", s
+
+    # the receiver is taken as it was before the call
+    s = "ab".dup
+    assert_equal "ababab", s.__send__(m, s, s)
+
+    # nothing is appended when an argument is refused
+    s = "a".dup
+    assert_raise(TypeError) { s.__send__(m, "b", nil) }
+    assert_equal "a", s
+
+    # the character of each Integer is released before the next is made
+    assert_equal "A" * 200, "".dup.__send__(m, *([65] * 200))
+
+    assert_raise(FrozenError) { "a".freeze.__send__(m) }
+    assert_raise(FrozenError) { "a".freeze.__send__(m, "b", "c") }
+  end
+
+  assert_equal "a\xFFb".b, "a".b.concat(0xff, "b")
+  assert_raise(ArgumentError) { "a".dup.__send__(:<<, "b", "c") }
 end
 
 assert('String#concat - a frozen receiver with nothing to append') do
@@ -460,6 +499,54 @@ assert('String#count') do
   assert_equal 4, s.count("a0-9")
 end
 
+assert('String#sum') do
+  assert_equal 0, "".sum
+  assert_equal 294, "abc".sum
+  assert_equal 38, "abc".sum(8)
+  assert_equal 0, "abc".sum(1)
+  assert_equal 2, "abc".sum(2)
+
+  # 16 bits by default; no mask with zero or less
+  s = "\xff".b * 1000
+  assert_equal 58392, s.sum
+  assert_equal 58392, s.sum(16)
+  assert_equal 255000, s.sum(0)
+  assert_equal 255000, s.sum(-1)
+  assert_equal 255000, s.sum(18)
+  assert_equal 255000, s.sum(64)
+  assert_equal 255000, s.sum(100)
+
+  # the bytes, not the characters
+  assert_equal 0xe3 + 0x81 + 0x82, "\xe3\x81\x82".sum
+
+  assert_raise(TypeError) { "abc".sum("8") }
+  assert_raise(TypeError) { "abc".sum(nil) }
+  assert_raise(ArgumentError) { "abc".sum(1, 2) }
+
+  if Object.const_defined?(:Float)
+    assert_equal 38, "abc".sum(8.9)
+  end
+
+  # a sum past a 32-bit mrb_int
+  s = begin
+    "\xff".b * 8_500_000
+  rescue ArgumentError
+    nil   # longer than MRB_STR_LENGTH_MAX, which keeps the sum in mrb_int
+  end
+  if s
+    assert_equal 27872, s.sum   # 255 * 8_500_000 % 65536
+    begin
+      total = 255 * 8_500_000
+    rescue RangeError
+      # a 32-bit mrb_int with no mruby-bigint
+      assert_raise(RangeError) { s.sum(0) }
+    else
+      assert_equal total, s.sum(0)
+      assert_equal total, s.sum(40)
+    end
+  end
+end
+
 assert('String#tr') do
   assert_equal "ABC", "abc".tr('a-z', 'A-Z')
   assert_equal "hippo", "hello".tr('el', 'ip')
@@ -511,6 +598,44 @@ assert('String#delete!') do
   assert_equal "he", s.delete!("lo")
   assert_equal "he", s
   assert_nil s.delete!("lz")
+end
+
+assert('String#count, #delete and #squeeze with several character sets') do
+  # a character is taken when it is in all the sets
+  assert_equal 3, "hello".count("a-z", "^l")
+  assert_equal 2, "hello world".count("lo", "o")
+  assert_equal 0, "hello".count("h", "e")
+  assert_equal 0, "hello".count("a-z", "")
+  assert_equal "ll", "hello".delete("a-z", "^l")
+  assert_equal "heo", "hello".delete("l", "lo", "k-m")
+  assert_equal "hello", "hello".delete("h", "e")
+  assert_equal "aabcc", "aabbcc".squeeze("a-b", "b-c")
+
+  s = "hello"
+  assert_same s, s.delete!("a-z", "^l")
+  assert_equal "ll", s
+  assert_nil s.delete!("l", "^l")
+  s = "aabbcc"
+  assert_same s, s.squeeze!("a-b", "b-c")
+  assert_equal "aabcc", s
+  assert_nil s.squeeze!("a", "c")
+
+  # the receiver among the sets
+  s = "abc"
+  assert_equal "", s.delete!(s, s)
+
+  sets = ["a-z"] * 200
+  assert_equal 5, "hello".count(*sets)
+  assert_equal 3, "hello".count(*sets, "^l")
+
+  [:count, :delete, :delete!, :squeeze, :squeeze!].each do |m|
+    assert_raise(TypeError) { "hello".__send__(m, "l", 1) }
+    assert_raise(TypeError) { "hello".__send__(m, nil) }
+    assert_raise(ArgumentError) { "hello".__send__(m, "l", "z-a") }
+  end
+  [:count, :delete, :delete!].each do |m|
+    assert_raise(ArgumentError) { "hello".__send__(m) }
+  end
 end
 
 assert('String character patterns include range endpoints and escapes') do
@@ -578,6 +703,33 @@ assert('String character patterns with binary bytes') do
   assert_equal "\xFF".b, "\xFF\xFF".b.squeeze
 end
 
+assert('String#tr, #delete and #squeeze of a long string') do
+  [126, 127, 128, 129, 130, 1000].each do |n|
+    s = 'ab' * n
+    assert_equal 'xb' * n, s.tr('a', 'x')
+    assert_equal 'xx' * n, s.tr('a-b', 'x')
+    assert_equal 'x', s.tr_s('a-b', 'x')
+    assert_equal 'b' * n, s.delete('a')
+    assert_equal '', s.delete('a-b')
+    assert_equal 'ab' * n, s.squeeze
+    assert_equal 'ab' * n, ('aab' * n).squeeze
+    assert_equal 'ab' * n, s
+  end
+
+  # one that shares its bytes with another string is not written to
+  s = 'a--b' * 100
+  t = s[4..-1]
+  assert_same t, t.delete!('-')
+  assert_equal 'ab' * 99, t
+  t = s[4..-1]
+  assert_same t, t.squeeze!
+  assert_equal 'a-b' * 99, t
+  t = s.dup
+  assert_same t, t.tr!('-', '+')
+  assert_equal 'a++b' * 100, t
+  assert_equal 'a--b' * 100, s
+end
+
 if UTF8STRING
   assert('String#tr translates Unicode characters and ranges') do
     assert_equal '１２３', '123'.tr('123', '１２３')
@@ -591,6 +743,8 @@ if UTF8STRING
     assert_equal '日あ日', '1あ2'.tr('^あ', '日')
     assert_equal 'あ', '日あ本'.tr('日本', '')
     assert_equal '😀😁😂', '123'.tr('1-3', '😀-😂')
+    assert_equal 'いあ' * 100, ('aあ' * 100).tr('a', 'い')
+    assert_equal 'aい' * 100, ('aあ' * 100).tr('あ', 'い')
     assert_equal '123', '😀😁😂'.tr('😀-😂', '1-3')
     s = '123'
     copy = s.dup
@@ -617,6 +771,7 @@ if UTF8STRING
 
   assert('String#delete, #count and #squeeze use Unicode character sets') do
     assert_equal '日語', '日本語'.delete('本')
+    assert_equal '日語' * 100, ('日本語' * 100).delete('本')
     assert_equal '日本', '日本abc'.delete('^日本')
     assert_equal 'あい', 'ああいい'.squeeze
     assert_equal 4, '日本日本'.count('日本')
@@ -631,6 +786,9 @@ if UTF8STRING
     assert_equal 0, 'あいう'.count('')
     assert_equal '😀', '😀😀'.squeeze
     assert_equal 2, '😀😁'.count('😀-😁')
+    assert_equal 1, 'あいう'.count('あ-い', '^い')
+    assert_equal 'いう', 'あいう'.delete('あ-い', '^い')
+    assert_equal 'ああいうう', 'ああいいうう'.squeeze('あ-い', 'い-う')
     s = 'あいう'
     assert_same s, s.delete!('い')
     assert_equal 'あう', s
@@ -731,6 +889,19 @@ assert('String#lines') do
   assert_equal ["Hel\n", "lo\n", "World!\n"], "Hel\nlo\nWorld!\n".lines
   assert_equal ["\n", "\n", "\n"], "\n\n\n".lines
   assert_equal [], "".lines
+end
+
+assert('String#lines with a separator and chomp') do
+  assert_equal ["a\n", "b\r\n", "c"], "a\nb\r\nc".lines("\n")
+  assert_equal ["a", "b", "c"], "a\nb\r\nc".lines(chomp: true)
+  assert_equal ["a,", "b,", "c"], "a,b,c".lines(",")
+  assert_equal ["a", "b", "c"], "a,b,c".lines(",", chomp: true)
+  assert_equal ["a\n\n", "b\n\n", "c"], "a\n\n\nb\n\nc".lines("")
+  assert_equal ["a\r\n\r\n", "b"], "a\r\n\r\nb".lines("")
+  assert_equal ["a", "b"], "a\r\n\r\nb".lines("", chomp: true)
+  assert_equal ["a\nb"], "a\nb".lines(nil)
+  # Reline's form (reline/line_editor.rb)
+  assert_equal ["a", "b"], "a\nb\n".lines("\n").map { |l| l.chomp('') }
 end
 
 assert('String#clear') do
@@ -1169,6 +1340,25 @@ assert('String#insert') do
   assert_equal expected, c
 end
 
+assert('String#insert with multibyte characters') do
+  assert_equal "héXllo", "héllo".insert(2, "X")
+  assert_equal "Xあいう", "あいう".insert(0, "X")
+  assert_equal "あXいう", "あいう".insert(1, "X")
+  assert_equal "あいうX", "あいう".insert(3, "X")
+  assert_equal "あいうX", "あいう".insert(-1, "X")
+  assert_equal "あいXう", "あいう".insert(-2, "X")
+  assert_equal "Xあいう", "あいう".insert(-4, "X")
+  assert_raise(IndexError) { "あいう".insert(4, "X") }
+  assert_raise(IndexError) { "あいう".insert(-5, "X") }
+
+  a = "あい"
+  a.insert(1, a)
+  assert_equal "ああいい", a
+
+  # a string read as bytes counts bytes
+  assert_equal "\xE3X\x81\x82".b, "あ".b.insert(1, "X")
+end if UTF8STRING
+
 assert('String#prepend') do
   # Basic prepend test
   a = "world"
@@ -1308,6 +1498,17 @@ assert('String#upto') do
   assert_upto %w(1.9 2.0 2.1), "1.9", "2.1"
   assert_upto %w(1y 1z 2a), "1y", "2a"
   assert_upto %w(00 01 02), "00", "02"
+  assert_upto %w(9 10 11), "9", "0011"
+  assert_upto %w(099 100), "099", "101", true
+  assert_upto %w(000), "000", "0"
+  assert_upto [], "6", "0005"
+  # not valid as UTF-8
+  assert_upto ["aa\xff"], "aa\xff", "aa\xff"
+  # digits past what an Integer holds without mruby-bigint
+  n = "9" * 30
+  assert_upto [n + "8", n + "9"], n + "8", n + "9"
+  assert_upto ["9223372036854775807"], "9223372036854775807", "9223372036854775807"
+  assert_upto [n + "a", n + "b"], n + "a", n + "b"
 
   if UTF8STRING
     assert_upto %w(あ ぃ い ぅ う ぇ え ぉ お), "あ", "お"
@@ -1465,7 +1666,36 @@ assert('String#each_char(UTF-8)') do
     chars << x
   end
   assert_equal ["こ", "ん", "に", "ち", "は", "世", "界", "!"], chars
+
+  # bytes that spell no character come one at a time, as they do from #chars
+  ["\xC0\x80", "\xE3\x81", "a\x80b", "あ\xFEい", "い\xF4\x90\x80\x80"].each do |str|
+    chars = []
+    str.each_char { |x| chars << x }
+    assert_equal str.chars, chars
+  end
 end if UTF8STRING
+
+assert('String#each_char whose block changes the string') do
+  # the characters are those the string had at the start
+  str = "hello world, hello!"
+  chars = []
+  str.each_char do |x|
+    chars << x
+    str << "?" if chars.size < 50
+  end
+  assert_equal "hello world, hello!", chars.join
+
+  str = "abc"
+  chars = []
+  str.each_char { |x| chars << x; str.replace("") }
+  assert_equal ["a", "b", "c"], chars
+
+  # the character it is given is its own
+  chars = []
+  "abc".each_char { |x| chars << x.dup; x.clear }
+  "def".each_char { |x| chars << x.dup; x << "??" }
+  assert_equal ["a", "b", "c", "d", "e", "f"], chars
+end
 
 assert('String#chop! on a binary string removes one byte') do
   # `chop!` cuts at the last character, and a byte-indexed string ends in a
@@ -1547,6 +1777,7 @@ end if UTF8STRING
 assert('String#codepoints') do
   expect = [104, 101, 108, 108, 111, 33]
   assert_equal expect, "hello!".codepoints
+  assert_equal [128, 255], "\x80\xff".codepoints unless UTF8STRING
   cp = []
   "hello!".codepoints do |x|
     cp << x
@@ -1657,6 +1888,9 @@ assert('String#delete_prefix') do
   assert_equal "hello", "hello".delete_prefix("llo")
   assert_equal "llo", "hello".delete_prefix!("he")
   assert_nil "hello".delete_prefix!("llo")
+  assert_nil "hello".delete_prefix!("")
+  assert_raise(FrozenError) { "hello".freeze.delete_prefix!("llo") }
+  assert_raise(FrozenError) { "hello".freeze.delete_prefix!("longer") }
 end
 
 assert('String#delete_suffix') do
@@ -1664,6 +1898,7 @@ assert('String#delete_suffix') do
   assert_equal "hello", "hello".delete_suffix("he")
   assert_equal "he", "hello".delete_suffix!("llo")
   assert_nil "hello".delete_suffix!("he")
+  assert_nil "hello".delete_suffix!("")
 end
 
 assert('String#delete_prefix and #delete_suffix around a multibyte character') do
@@ -1671,6 +1906,23 @@ assert('String#delete_prefix and #delete_suffix around a multibyte character') d
   assert_equal "あ", "あい".delete_suffix("い")
   assert_equal "い", "あい".delete_prefix!("あ")
   assert_equal "あ", "あい".delete_suffix!("い")
+end
+
+assert('String#sub! and #gsub! find what #sub and #gsub find') do
+  # a byte string matches inside a character
+  assert_equal "あ".sub("\x81".b, "x"), "あ".dup.sub!("\x81".b, "x")
+  assert_equal "あ".gsub("\x82".b, "x"), "あ".dup.gsub!("\x82".b, "x")
+  # the rescan after a match inside a character is a walk, not a byte
+  # search the caller asked for, so it does not refuse its own offset
+  assert_equal "あ".sub("\x81".b, "x"), "あ".gsub("\x81".b, "x")
+  assert_equal "あ".sub("\x81".b, "x"), "あ".dup.gsub!("\x81".b, "x")
+  lines = []
+  "あい".each_line("\x81".b) { |l| lines << l }
+  assert_equal ["\xe3\x81".b, "\x82\xe3\x81".b, "\x84".b], lines
+  assert_equal [227, 120, 130, 227, 120, 130], "ああ".gsub("\x81".b, "x").bytes
+  lines = []
+  "あい".each_line("\x81".b, chomp: true) { |l| lines << l }
+  assert_equal ["\xe3".b, "\x82\xe3".b, "\x84".b], lines
 end
 
 assert('String#+@') do
@@ -1886,4 +2138,35 @@ assert('String#ljust, #rjust, #center - padding of any length') do
     end
   end
   assert_equal 1_000_000, "s".ljust(1_000_000).size
+end
+
+assert('Range#include? of strings') do
+  assert_true ('1'..'10').include?('2')
+  assert_true ('a'..'bb').member?('z')
+  assert_true ('aa'..'zz').include?('zz')
+  assert_false ('aa'...'zz').include?('zz')
+  assert_false ('aa'..'zz').include?('b')
+  assert_false ('aa'..'zz').include?('abc')
+  assert_false ('b'..'aa').include?('a')
+  assert_false ('zz'..'aa').include?('bb')
+  assert_false ('aa'..'zz').include?(nil)
+  assert_true ('aa'..'zz') === 'b'
+
+  # digits are not stepped through
+  r = '08'..'1' + '0' * 30
+  assert_true r.include?('08')
+  assert_true r.include?('1' + '0' * 30)
+  assert_false ('08'...'1' + '0' * 30).include?('1' + '0' * 30)
+  assert_true r.include?('123456789')
+  assert_false r.include?('07')
+  assert_false r.include?('8')
+  assert_false r.include?('010')
+  assert_false r.include?('1' + '0' * 29 + '1')
+  assert_false r.include?('1x')
+end
+
+assert('Range#each of strings returns the range') do
+  ['a'..'c', 'a'...'a'].each do |r|
+    assert_same r, r.each {}
+  end
 end
