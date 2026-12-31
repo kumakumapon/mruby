@@ -981,7 +981,7 @@ group('文字列・シンボル', 'repl', [
   ['String#to_s', '文字列そのものを得る。', '"abc".to_s', '=> "abc"', 'String', 'String#to_str'],
   ['String#to_str', '暗黙の文字列変換で使われる値を確認する。', '"abc".to_str', '=> "abc"', 'String', 'String.try_convert'],
   ['String#tr_s!(from, to)', '文字変換と連続文字の圧縮を自身に適用する。', '"aaab".tr_s!("a", "x")', '=> "xb"', 'String または nil', 'String#tr_s'],
-  ['Symbol#<=>(other)', '名前の順に大小を比較する。', ':abc <=> :abd', '=> -1', '整数 -1、0、1 または nil', 'Symbol#casecmp'],
+  ['Symbol#<=>(other)', '名前の順に大小を比較する。', ':abc <=> :xyz', '=> -1', '整数 -1、0、1 または nil', 'Symbol#casecmp'],
   ['Symbol#==(other)', '同じ名前の文字列とシンボルを区別する。', ':red == "red"', '=> false', 'true または false', 'Symbol#name'],
   ['Symbol#=~(regexp)', '名前に一致した部分の開始位置を返す。', ':abc =~ /b/', '=> 1', 'Integer または nil', 'Symbol#match'],
   ['Symbol#[](index)', '名前から指定位置の文字を取り出す。', ':hello[1]', '=> "e"', 'String または nil', 'Symbol#slice'],
