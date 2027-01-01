@@ -1922,6 +1922,48 @@ def check_revisions(browser, url):
     print("PASS snapshots, comparison, partial restore, GitHub batch and publication")
 
 
+def check_storage(browser, url):
+    page = browser.new_page()
+    page.goto(url)
+    loc = page.locator
+    source = loc("#source")
+    loc("#project-menu").click()
+    loc("#data-panel summary").click()
+    loc("#data-import").set_input_files({"name": "input.csv", "mimeType": "text/csv",
+                                        "buffer": "name,n\n熊,42\n".encode()})
+    expect(loc("#data-list")).to_contain_text("input.csv")
+    page.keyboard.press("Escape")
+    source.fill("""puts VFS.read("input.csv")
+VFS.write("out.json", '{"n":42}')
+puts VFS.read("out.json")""")
+    click(page, "run", "done")
+    expect(loc("#console")).to_contain_text("熊,42")
+    if loc("#debug").is_enabled():
+        click(page, "debug", "done")
+        expect(loc("#console")).to_contain_text("熊,42")
+    expect(loc("#save-status")).to_contain_text("保存済み")
+    page.reload()
+    for bad in ['VFS.write("../x.txt", "x")', 'VFS.write("bad.json", "{")',
+                'VFS.write("big.txt", "x" * 65536)', 'raise "abort"']:
+        source.fill('VFS.delete("out.json")\n' + bad)
+        click(page, "run", "error")
+    loc("#project-menu").click()
+    loc("#data-panel summary").click()
+    with page.expect_download() as download:
+        loc("#data-list").get_by_text("out.json", exact=True).click()
+    assert json.loads(download.value.path().read_bytes()) == {"n": 42}
+    loc("#create-template").click()
+    source.fill('p VFS.read("out.json")')
+    click(page, "run", "done")
+    expect(loc("#console")).to_have_text("nil")
+    loc("#projects").select_option("0")
+    source.fill('puts VFS.read("out.json")\np VFS.delete("out.json")')
+    click(page, "run", "done")
+    expect(loc("#console")).to_contain_text('{"n":42}\ntrue')
+    page.close()
+    print("PASS workspace VFS, CSV/JSON, quota, rollback, reload and deletion")
+
+
 def check_publish(browser, url):
     context = browser.new_context()
     page = context.new_page()
@@ -1958,6 +2000,7 @@ def check_publish(browser, url):
                     assert b"mruby/LICENSE" in archive.read("LICENSES.txt")
                     archive.extractall(tmp)
             html = Path(tmp) / "index.html"
+            assert b'"debug.wasm":' not in html.read_bytes() and b'"run.wasm":' in html.read_bytes()
             player = context.new_page()
             player.on("pageerror", lambda e: errors.append(str(e)))
             if kind == "html" and browser.browser_type.name != "chromium":
@@ -1981,6 +2024,7 @@ def check_publish(browser, url):
             with page.expect_download(timeout=30000) as download:
                 page.locator("#make-html").click()
             download.value.save_as(html)
+            assert b'"run.wasm":' not in html.read_bytes() and b'"debug.wasm":' in html.read_bytes()
             player = context.new_page()
             with serve(Path(tmp)) as published:
                 player.goto(published)
@@ -2569,6 +2613,7 @@ test("例外") { assert_raises(RuntimeError) { raise "sample" } }'''
     expect(loc("inspect-output")).not_to_contain_text("同じ入力")
     loc("bytecode").click()
     expect(loc("inspect-output")).to_contain_text("RETURN")
+    expect(loc("inspect-output")).to_contain_text("↳ L")
     expect(loc("inspect-output")).to_contain_text("IREP · 深さ 1")
     tab("compare")
     compare_both(page, "違い")
@@ -3257,6 +3302,7 @@ def main():
         check_github_review(browser, url)
         check_github_private(browser, url)
         check_revisions(browser, url)
+        check_storage(browser, url)
         check_publish(browser, url)
         if args.browser in ("chromium", "webkit"):
             check_touch(browser, url)

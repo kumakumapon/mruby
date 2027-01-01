@@ -14,7 +14,7 @@ link() {
   read -ra ldflags <<< "$("$config" --ldflags)"
   read -ra libs <<< "$("$config" --libs)"
   emcc "${cflags[@]}" web/bridge.c "${ldflags[@]}" "${libs[@]}" \
-    --no-entry -O2 -g0 -sMODULARIZE -sEXPORT_ES6 -sENVIRONMENT=worker \
+    --no-entry -Os -g0 -sMODULARIZE -sEXPORT_ES6 -sENVIRONMENT=worker \
     -sEXPORTED_RUNTIME_METHODS=ccall -sSTACK_SIZE=2097152 \
     -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=67108864 \
     "$@" -o "$linked/$name.mjs"

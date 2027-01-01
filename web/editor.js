@@ -310,10 +310,10 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
   }
   projects.onchange = () => switchProject(projects.selectedIndex);
 
-  function addProject({ files, label, stdin = '', active, terminal, tests = '', watch = '', assets = [], gameState = '', github, publication: settings }) {
+  function addProject({ data = [], files, label, stdin = '', active, terminal, tests = '', watch = '', assets = [], gameState = '', github, publication: settings }) {
     const entries = files.map(makeFile);
     const index = workspaces.length;
-    workspaces.push({ files: entries, stdin, label, terminal, tests, watch, assets, gameState, github, publication: settings,
+    workspaces.push({ data, files: entries, stdin, label, terminal, tests, watch, assets, gameState, github, publication: settings,
       active: entries.find(f => f.path === active) });
     projects.add(new Option(label, index));
   }
@@ -471,7 +471,7 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
 
   function serialize(entry) {
     return {
-      label: entry.label, github: entry.github, publication: entry.publication,
+      label: entry.label, data: entry.data, github: entry.github, publication: entry.publication,
       assets: entry.assets.map(asset => ({ ...asset })),
       gameState: entry.gameState,
       tests: entry === project ? tests.value : entry.tests,
@@ -489,6 +489,6 @@ export function setupEditor({ canDebug, onChange, onEdit, screen }) {
 
   openProject([{ path: 'main.rb', source: source.value }]);
   initialized = true;
-  return { insert, openProject, reveal, resetLocation, snapshot, restore, state, setAssets, setPublication, setGameState,
+  return { insert, openProject, reveal, resetLocation, snapshot, restore, state, setAssets, setData(data) { project.data = data; onEdit(); }, setPublication, setGameState,
     current: () => serialize(project), importProject, closeProject, rename, copy };
 }

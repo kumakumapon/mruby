@@ -40,6 +40,8 @@ async function runtime(legacy) {
 
 async function create(legacy, source) {
   const createVM = await runtime(legacy);
+  const sourceLines = source?.split('\n');
+  let previousLine;
   const bytes = encode.encode(source);
   const lines = [0];
   bytes.forEach((byte, i) => { if (byte === 10) lines.push(i + 1); });
@@ -83,6 +85,10 @@ async function create(legacy, source) {
     },
     op(name, depth, offset, line, operands) {
       if (!offset) write('\n' + '  '.repeat(depth) + 'IREP · 深さ ' + depth + '\n');
+      if ((!offset || previousLine !== line) && line > 0 && sourceLines?.[line - 1] !== undefined) {
+        write('  '.repeat(depth) + '↳ L' + line + '  ' + sourceLines[line - 1].slice(0, 120) + '\n');
+      }
+      previousLine = line;
       write(String(line).padStart(4) + '  ' + '  '.repeat(depth) + String(offset).padStart(5) +
         '  ' + name.padEnd(14) + operands.join(', ') + '\n');
     }

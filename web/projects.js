@@ -1,3 +1,4 @@
+import { dataFiles } from './data-files.js';
 import { githubOrigin, privateProject, setupGitHub } from './github.js';
 import { publication } from './publication.js';
 import { comparison } from './revisions.js';
@@ -14,7 +15,7 @@ const version = 1;
 const key = 'mruby-playground:workspaces';
 const byId = id => document.getElementById(id);
 
-function projectData({ files, active = 'main.rb', stdin = '', terminal, tests = '', watch = '', assets, gameState, github, publication: settings }) {
+function projectData({ data, files, active = 'main.rb', stdin = '', terminal, tests = '', watch = '', assets, gameState, github, publication: settings }) {
   if (Array.isArray(files)) {
     files = files.map(file => typeof file?.source === 'string'
       ? { ...file, source: file.source.replace(/\r\n?/g, '\n') } : file);
@@ -27,7 +28,7 @@ function projectData({ files, active = 'main.rb', stdin = '', terminal, tests = 
   const origin = githubOrigin(github);
   if (github?.private && !origin) throw new Error('非公開の読込情報が不正です。');
   return {
-    assets, github: origin, publication: publication(settings, assets), gameState: validateGameState(gameState),
+    assets, data: dataFiles(data), github: origin, publication: publication(settings, assets), gameState: validateGameState(gameState),
     active, tests, watch: typeof watch === 'string' ? watch.slice(0, 2048) : '', terminal: terminalSettings(terminal), stdin: stdin.replace(/\r\n?/g, '\n'),
     files: files.map(({ path, source, breakpoints = [], conditions = {} }) => ({
       path, source, conditions: { ...conditions }, breakpoints: [...new Set(breakpoints)]
@@ -273,9 +274,43 @@ export function setupProjects(editor) {
     finally { button.disabled = false; }
   };
 
+  const dataPicker = byId('data-import');
+  function showData() {
+    const list = byId('data-list');
+    const files = editor.current().data;
+    list.replaceChildren();
+    for (const { path, text } of files) {
+      const row = document.createElement('div');
+      row.append(action(path, () => download(path, new Blob([text], { type: 'text/plain;charset=utf-8' }))),
+        action('削除', () => {
+          if (!confirm(path + ' を削除しますか？')) return;
+          editor.setData(files.filter(f => f.path !== path));
+          showData();
+        }));
+      list.append(row);
+    }
+  }
+  dataPicker.onchange = async () => {
+    const file = dataPicker.files[0];
+    dataPicker.value = '';
+    if (!file) return;
+    const current = editor.current().data;
+    try {
+      error.textContent = '';
+      if (file.size > 65536) throw Error('データは 64 KiB までです。');
+      const text = await readText(file);
+      if (!dialog.open || current !== editor.current().data) return;
+      const next = current.filter(f => f.path !== file.name);
+      if (next.length !== current.length && !confirm(file.name + ' を上書きしますか？')) return;
+      editor.setData(dataFiles([...next, { path: file.name, text }]));
+      showData();
+    } catch (e) { error.textContent = e.message; }
+  };
+
   byId('project-menu').onclick = () => {
     save();
     error.textContent = '';
+    showData();
     const restricted = Boolean(editor.current().github?.private);
     byId('publish').disabled = restricted;
     byId('private-note').hidden = !restricted;

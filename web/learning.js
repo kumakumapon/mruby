@@ -619,7 +619,7 @@ export function setupLearning(editor) {
     get(action).onclick = () => {
       get('inspect-output').textContent = '';
       get('inspect-guide').textContent = action === 'ast' ? '行番号 · ノードの種類 · ソース断片（字下げは親子関係）'
-        : '行番号 · 命令位置 · 命令名 · オペランド（IREP は命令列の単位）';
+        : '↳ L は対応するソース行（先頭 120 文字） · 行番号 · 命令位置 · 命令名 · オペランド（IREP は命令列の単位）';
       run(action, { source: selectedSource() }, ({ text }) => { get('inspect-output').textContent = text; });
     };
   }

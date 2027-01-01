@@ -98,7 +98,7 @@ export function createSession(report) {
     }), remaining);
   }
 
-  function start({ source, stdin = '', debug = false, exceptions = false, terminal = false, graphics = false, inputLog, trace, assets, gameState, breakpoints = [], checkOnly = false,
+  function start({ source, stdin = '', debug = false, exceptions = false, terminal = false, graphics = false, inputLog, trace, assets, gameState, dataFiles, breakpoints = [], checkOnly = false,
                    files = [{ path: 'main.rb', source, breakpoints }] }) {
     if (worker) finish({ type: 'stopped' });
     const error = validateProject(files, stdin);
@@ -155,7 +155,7 @@ export function createSession(report) {
       arm();
       // Structured cloning freezes this run's source order and breakpoints.
       const wasmBinary = globalThis.embeddedWasm?.(debug || terminal);
-      worker.postMessage({ id, wasmBinary, files, stdin, debug, exceptions, terminal, graphics, inputLog, checkOnly, trace, assets, gameState, localFile });
+      worker.postMessage({ id, wasmBinary, files, stdin, debug, exceptions, terminal, graphics, inputLog, checkOnly, trace, assets, gameState, dataFiles, localFile });
     } catch (error) {
       finish({ type: 'error', message: error.message });
     }
