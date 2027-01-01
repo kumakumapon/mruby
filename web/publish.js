@@ -81,10 +81,11 @@ function boot(resources) {
   });
 }
 
-async function standalone(payload, design) {
+async function standalone(payload, design, terminal) {
+  const unused = terminal.enabled || terminal.graphics ? 'run.' : 'debug.';
   const assets = await (await asset('files.json')).json();
   const resources = {};
-  await Promise.all(assets.filter(name => !name.startsWith('legacy.') && !/\.(svg|webmanifest|py)$/.test(name)).map(async name => {
+  await Promise.all(assets.filter(name => !name.startsWith(unused) && !name.startsWith('legacy.') && !/\.(svg|webmanifest|py)$/.test(name)).map(async name => {
     resources[name] = encode(new Uint8Array(await (await asset(name)).arrayBuffer()));
   }));
   // Only base64 passes through the HTML parser, never raw user code.
@@ -205,7 +206,7 @@ export function setupPublish(editor, download) {
           field.select();
         } else {
           const design = presentation(project);
-          const html = await standalone(payload, design);
+          const html = await standalone(payload, design, data.terminal);
           if (kind === 'html') download('index.html', new Blob([html], { type: 'text/html' }));
           else download('pages.zip', rubyZip([
             { path: 'index.html', source: html },

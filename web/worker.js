@@ -1,3 +1,4 @@
+import { disk } from './data-files.js';
 import { accept, evaluate } from './watch.js';
 import { createProfiler } from './profile.js';
 import { createGraphics } from './graphics.js';
@@ -16,7 +17,7 @@ function sourcePosition(source, line, byteColumn) {
 }
 
 // One worker and one VM per invocation.
-self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exceptions, terminal, graphics: canvas, inputLog, trace, checkOnly, assets = [], gameState = '', localFile } }) => {
+self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exceptions, terminal, graphics: canvas, inputLog, trace, checkOnly, assets = [], gameState = '', dataFiles, localFile } }) => {
   const send = event => postMessage({ id, ...event });
   const profiler = createProfiler(files, trace, evaluate, data =>
     send({ type: 'progress', stats: { trace: data } }));
@@ -127,6 +128,7 @@ self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exception
       const hit = await caches.match(url, { cacheName }).catch(() => null);
       if (hit) wasmBinary = new Uint8Array(await hit.arrayBuffer());
     }
+    const storage = disk(dataFiles);
     const audio = new Set();
     const saveDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
     if (canvas) {
@@ -156,6 +158,7 @@ self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exception
         send({ type: 'audio', command, name, volume, loop, fade });
         return 1;
       },
+      dataFile: storage.access,
       loadGame: () => gameState,
       saveGame(data) {
         let value;
@@ -213,7 +216,7 @@ self.onmessage = async ({ data: { id, wasmBinary, files, stdin, debug, exception
         message: diagnostics || 'mruby の実行に失敗しました。' });
     } else {
       if (diagnostics) send({ type: 'output', stream: 'stderr', text: diagnostics });
-      send({ type: 'done', checkOnly, stats: vm.stats });
+      send({ type: 'done', checkOnly, dataFiles: storage.snapshot(), stats: vm.stats });
     }
   } catch (error) {
     flush();

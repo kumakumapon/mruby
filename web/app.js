@@ -138,6 +138,8 @@ function showError(event) {
 }
 
 function onEvent(event) {
+  if (event.type === 'done' && !event.checkOnly && timeline.saving() &&
+      JSON.stringify(event.dataFiles) !== JSON.stringify(editor.current().data)) editor.setData(event.dataFiles);
   if (event.type === 'progress') return timeline.update('running', event);
   if (event.type === 'canvas') return screen.paint(event.pixels);
   if (event.type === 'playback') return screen.playback(event);
@@ -157,7 +159,7 @@ function start(debug, checkOnly = false, replay) {
   interactive = (mode.checked || graphics.checked) && !checkOnly;
   const { assets, gameState } = interactive && graphics.checked ? editor.current() : {};
   const inputLog = interactive ? screen.begin(assets) : undefined;
-  const request = replay || { assets, gameState, files: editor.snapshot(), exceptions: byId('exceptions').checked, stdin: interactive ? '' : byId('stdin').value, debug, checkOnly, terminal: interactive, graphics: graphics.checked, inputLog };
+  const request = replay || { dataFiles: editor.current().data, assets, gameState, files: editor.snapshot(), exceptions: byId('exceptions').checked, stdin: interactive ? '' : byId('stdin').value, debug, checkOnly, terminal: interactive, graphics: graphics.checked, inputLog };
   timeline.begin(request);
   setState('running');
   session.start(request);

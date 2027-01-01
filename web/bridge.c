@@ -6,6 +6,9 @@
 #include <mruby/error.h>
 #include <string.h>
 
+#if defined(WEB_STUDY) || defined(WEB_DEBUG)
+#include "vfs.h"
+#endif
 enum { MAX_FILES = 32 };
 struct source_file {
   const char *path;
@@ -271,6 +274,9 @@ run_ruby(int file_count, const char *paths, const char *sources, const char *std
   if (!failed && !check_only) {
     input = stdin_text;
     install_console(mrb);
+#if defined(WEB_STUDY) || defined(WEB_DEBUG)
+    if (data_enabled()) install_data(mrb);
+#endif
 #ifdef WEB_STUDY
     if (test_source) {
       install_tests(mrb);

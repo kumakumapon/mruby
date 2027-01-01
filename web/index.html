@@ -627,6 +627,13 @@ end</pre>
       <p>生成した github-private.json を選択します。ソースはこのブラウザーの自動保存と履歴に残ります。共有端末では使用せず、JSON や送信用 ZIP は公開しないでください。</p>
       <input id="github-private-file" type="file" accept=".json" aria-label="非公開 GitHub の JSON">
     </details>
+    <details id="data-panel">
+      <summary>仮想ファイル（CSV・JSON・TXT）</summary>
+      <p>この作業領域だけで使う UTF-8 データ（合計 64 KiB・16 件）。名前を押すと保存できます。作業用 JSON に含まれ、共有・配布には含まれません。</p>
+      <code>puts VFS.read("items.csv")</code>
+      <input id="data-import" type="file" accept=".json,.csv,.txt" aria-label="仮想ファイルに追加">
+      <div id="data-list"></div>
+    </details>
     <h3>エクスポート</h3>
     <p>JSON は全ファイルと順序、標準入力、ブレークポイントを保存します。JSON は素材とゲームのセーブデータも含みます。ZIP にはソースと素材を保存します。</p>
     <div class="save-actions">

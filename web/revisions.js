@@ -116,7 +116,7 @@ export function renderDiff(container, changes, note = '') {
 
 export function comparison(container, base, target, restore) {
   const changes = differences(base, target);
-  const labels = { stdin: '標準入力', tests: 'テスト', watch: 'ウォッチ', terminal: '画面設定',
+  const labels = { data: '仮想ファイル', stdin: '標準入力', tests: 'テスト', watch: 'ウォッチ', terminal: '画面設定',
     assets: '素材', gameState: 'セーブ', publication: '配布設定' };
   const different = (a, b) => JSON.stringify(a) !== JSON.stringify(b);
   const other = Object.keys(labels).filter(k => different(base[k], target[k])).map(k => labels[k]);

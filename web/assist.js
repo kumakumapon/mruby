@@ -30,6 +30,7 @@ export function setupAssist({ source, current, select, snapshot }) {
   // A syntax-only session never owns the execution console or debugger.
   function schedule() {
     stopCheck();
+    if (document.body.classList.contains('player')) return;
     timer = setTimeout(() => {
       const job = createSession(event => {
         if (checking !== job || event.type === 'output') return;
