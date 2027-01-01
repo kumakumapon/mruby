@@ -680,6 +680,10 @@ body.player.interactive main { grid-template-rows: 100%; grid-template-areas: "o
 #folded details[open] > summary::before { content: '▾ '; }
 #api-list section { margin: 1rem 0; overflow-wrap: anywhere; }
 #learn-dialog .comparison { margin: .65rem 0; font-size: .82rem; color: #bdd1ec; }
+.cruby-results caption { text-align: left; padding-bottom: .35rem; }
+.cruby-results td:first-child { width: 44%; }
+.cruby-results th:first-child { width: 44%; }
+#cruby-summary { color: #acd0ff; font-weight: bold; }
 .comparison table { width: 100%; table-layout: fixed; border-collapse: collapse; margin-top: .3rem; }
 .comparison th, .comparison td { vertical-align: top; padding: .36rem; text-align: left;
   border: 1px solid #344962; overflow-wrap: anywhere; white-space: pre-wrap; }

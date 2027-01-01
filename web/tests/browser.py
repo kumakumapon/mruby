@@ -2952,6 +2952,44 @@ def check_library(browser, url):
     print("PASS library tree, graph, references, docs, ZIP isolation, benchmarks and coverage")
 
 
+def check_cruby(browser, url):
+    page = browser.new_page()
+    page.goto(url)
+    loc = page.locator
+    source = loc("#source")
+    code = 'a = [1,2]\na.map { |n| n * 3 }'
+    source.fill(code)
+    pos = code.index("map") + 1
+    source.evaluate("(el, pos) => el.setSelectionRange(pos, pos)", pos)
+    source.press("F1")
+    summary = loc("#cruby-summary")
+    expect(summary).to_contain_text(re.compile(r"mruby 4\.1\.0 / CRuby \d+\.\d+\.\d+"))
+    expect(summary).to_contain_text("300 例中 298 件一致・2 件差あり")
+    results = loc("#api-list .cruby-results")
+    expect(results).to_be_visible()
+    expect(results.locator("td")).to_have_text(["一致 [1,2,3].map { |n| n * 2 }", "[2, 4, 6]", "[2, 4, 6]"])
+    loc("#cruby-extra summary").click()
+    expect(loc("#cruby-extra")).to_contain_text("false || 3")
+    loc("#api-search").fill("CRuby 差あり")
+    expect(loc("#api-list article")).to_have_count(1)
+    loc("#api-list summary").click()
+    for name in ("File", "IO"):
+        row = results.locator("tbody tr").filter(has_text=f"(:{name})")
+        expect(row.locator("td")).to_have_text([f"差あり Object.const_defined?(:{name})", "false", "true"])
+    loc("#api-search").fill("Array#fetch CRuby")
+    loc("#api-list summary").first.click()
+    expect(results).to_contain_text("IndexError")
+    loc("#api-search").fill("Math.acos")
+    loc("#api-list summary").first.click()
+    expect(loc("#api-list details").first).to_contain_text("未検証")
+    expect(results).to_have_count(0)
+    page.keyboard.press("Escape")
+    expect(source).to_have_value(code)
+    expect(loc("#console")).to_be_empty()
+    page.close()
+    print("PASS CRuby summary, F1, output, differences, exception class and untested API")
+
+
 def check_context(browser, url):
     page = browser.new_page()
     errors = []
@@ -3366,6 +3404,7 @@ def main():
         check_reference(browser, url, debug)
         check_learning(browser, url)
         check_context(browser, url)
+        check_cruby(browser, url)
         check_library(browser, url)
         check_lessons(browser, url)
         check_github_review(browser, url)

@@ -174,7 +174,11 @@ const errors = examples.filter(entry => entry.errorSource).length;
 assert(errors >= 300, 'Expected at least 300 exception cases');
 console.log('Comparison', ...['normal', 'invalid'].map(kind =>
   ['一致', '差あり', '未検証'].map(label => Object.values(behavior).filter(v => v[kind]?.verdict === label).length)));
-const table = { behavior, versions, rows, gems, resultTypes, gaps, legacy };
+const { cruby } = await import('./tests/cruby.mjs');
+for (const { api } of cruby.cases) {
+  if (api !== null) assert(ids.has(api), 'Unknown CRuby fixture API: ' + api);
+}
+const table = { cruby, behavior, versions, rows, gems, resultTypes, gaps, legacy };
 writeFileSync(linked + '/api-table.js', 'export const table = ' + JSON.stringify(table) + ';\n');
 console.log('API index', rows.length, 'entries,', checked.size, 'examples per console,',
   errors, 'exception cases,', alternatives.size, 'verified 4.0.0 alternatives');

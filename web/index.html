@@ -487,6 +487,11 @@ end</pre>
       </div>
       <details id="compatibility" open>
         <summary>CRuby との違い・未対応機能</summary>
+        <p id="cruby-summary"></p>
+        <details id="cruby-extra">
+          <summary>差のある例と、個別 API に属さない構文・例外の検証</summary>
+        </details>
+        <p>「CRuby」で検証済み API を検索できます。各作例の「仕様と関連 API」で検証した式と両方の出力を確認できます。例外はクラス名を比較します。判定は掲載した入力に限ります。</p>
         <p>このビルドには File、Socket、Process、Thread.new、require、eval はありません。複数ファイルはタブ順に読み込み、最後に main.rb を実行します。Fiber は利用できます。</p>
         <p>gets は事前入力から読みます。端末操作は対話モードの Terminal、描画は Canvas の Screen を使います。CRuby の標準ライブラリや任意の gem を追加で読み込むことはできません。</p>
       </details>
