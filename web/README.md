@@ -628,14 +628,19 @@ python3 web/tests/browser.py --browser chromium --url https://kumakumapon.github
 
 ```ruby
 VFS.write("items.csv", "name,n\napple,3\n")
-puts VFS.read("items.csv")
+rows = VFS.read_csv("items.csv")
+rows << ["熊,猫", "2"]
+VFS.write_csv("items.csv", rows)
+p VFS.read_csv("items.csv")
 VFS.write("score.json", '{"score":42}')
 puts VFS.read("score.json")
 p VFS.delete("items.csv")
 ```
 
-- 読み込みは文字列、ファイルがない場合は nil を返します。書き込みはバイト数、削除はファイルがあったかどうかを返します。CSV はヘッダーや引用符を含めたテキストとして扱い、JSON は書き込み時に構文を確認します。
-- 名前は英数字・ハイフン・アンダースコアの 1〜64 文字と拡張子です。最大 16 件、合計 64 KiB、NUL を含まない UTF-8 に限ります。不正な書き込みは ArgumentError になります。
+- 読み込みは文字列、ファイルがない場合は nil を返します。書き込みはバイト数、削除はファイルがあったかどうかを返します。JSON は書き込み時に構文を確認します。
+- `VFS.read_csv(path)` はヘッダーも含む行の配列を返します。ファイルがない場合は nil、空ファイルは `[]`、空行は空の行配列です。区切りはカンマ、改行は LF・CRLF・CR に対応します。引用符内ではカンマや改行を保持し、二重の引用符を 1 文字に戻します。引用のない空欄は nil、引用した空欄は空文字列です。不正な引用は ArgumentError になります。
+- `VFS.write_csv(path, rows)` は文字列を引用し、nil は空欄、行末は LF で保存してバイト数を返します。数値は事前に `to_s` で変換してください。空行と区別できない `[nil]` の行は ArgumentError になります。
+- 名前は英数字・ハイフン・アンダースコアの 1〜64 文字と拡張子です。作業領域ごとに最大 64 件、合計 256 KiB、NUL を含まない UTF-8 に限ります。不正な書き込みは ArgumentError になります。
 - 実行が正常に終了したときだけ作業領域に反映します。例外終了・停止・リプレイでは書き戻しません。最新の状態はブラウザーの自動保存、世代履歴とバックアップは IndexedDB、持ち出しは作業用 JSON で扱います。別の作業領域、共有リンク、配布物、GitHub 送信には自動で引き継ぎません。REPL や別バージョン比較の VM には接続しません。
 - ゲーム中に即時保存する場合は引き続き GameSave を利用してください。SQLite は別のエンジン、永続化用の接続層、容量・同時更新管理が必要になるため同梱していません。
 
@@ -643,7 +648,7 @@ p VFS.delete("items.csv")
 
 通常実行は run、デバッグ・対話実行は debug、旧版比較は legacy を必要時に読み込みます。オフライン保存は全環境が対象です。単体 HTML と配布 ZIP は作品の実行に必要な VM だけを同梱します。バイトコード表示の ↳ L は命令に対応するソース行です。
 
-ビルド後に `node web/tests/cruby.mjs` で固定の 7 例を CRuby と比較できます。CRuby 3.3.8 では配列・UTF-8 文字数・整数除算・Hash・例外・scan の有無が一致しました。File 定数はブラウザー版にありません。3.x は前述の追加容量と作例検証の負担から今回も配布対象外です。
+ビルド後に `node web/tests/cruby.mjs` で固定の 72 例を CRuby と比較できます。数値・文字列・配列・Hash・Enumerable・言語構文・例外・機能の有無の 8 分野で、出力（例外はクラス名）を照合します。CRuby 3.3.8 では 70 例が一致しました。File と IO の定数がブラウザー版にない 2 例は差の方向も確認し、想定外の結果で CI が失敗します。3.x は前述の追加容量と作例検証の負担から今回も配布対象外です。
 
 `web/check-lite.sh` は stdlib-ext を外した実験用ビルドを build/web-lite に生成し、サイズと gem の差を表示します。Emscripten 4.0.23 で通常版 1,523,162 バイトに対し試験版は 1,450,489 バイトでした。72,673 バイト減りますが、Data・pack・Random・sprintf・Struct・Time の 6 拡張が外れるため、公開版では既存の作例で利用する拡張を維持します。
 

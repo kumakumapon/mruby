@@ -1,4 +1,4 @@
-import { dataFiles } from './data-files.js';
+import { dataFiles, dataSize, fileLimit, dataLimit } from './data-files.js';
 import { githubOrigin, privateProject, setupGitHub } from './github.js';
 import { publication } from './publication.js';
 import { comparison } from './revisions.js';
@@ -55,7 +55,7 @@ async function readText(file) {
 async function readProject(items) {
   if (items.length === 1 && /\.json$/i.test(items[0].name)) {
     // Allow space for escaped control characters and breakpoint lists.
-    if (items[0].size > 3 * 1024 * 1024) throw new Error('JSON の上限は 3 MiB です。');
+    if (items[0].size > 5 * 1024 * 1024) throw new Error('JSON の上限は 5 MiB です。');
     return projectData({ ...parse(await readText(items[0])), github: undefined });
   }
   if (items.length === 1 && /\.zip$/i.test(items[0].name)) {
@@ -278,6 +278,8 @@ export function setupProjects(editor) {
   function showData() {
     const list = byId('data-list');
     const files = editor.current().data;
+    byId('data-usage').textContent = files.length + ' / ' + fileLimit + ' 件 · ' +
+      dataSize(files) + ' / ' + dataLimit + ' バイト';
     list.replaceChildren();
     for (const { path, text } of files) {
       const row = document.createElement('div');
@@ -297,7 +299,7 @@ export function setupProjects(editor) {
     const current = editor.current().data;
     try {
       error.textContent = '';
-      if (file.size > 65536) throw Error('データは 64 KiB までです。');
+      if (file.size > dataLimit) throw Error('データは 256 KiB までです。');
       const text = await readText(file);
       if (!dialog.open || current !== editor.current().data) return;
       const next = current.filter(f => f.path !== file.name);

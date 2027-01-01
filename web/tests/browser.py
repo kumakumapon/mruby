@@ -1922,6 +1922,73 @@ def check_revisions(browser, url):
     print("PASS snapshots, comparison, partial restore, GitHub batch and publication")
 
 
+def check_csv(browser, url):
+    page = browser.new_page()
+    page.goto(url)
+    loc = page.locator
+    source = loc("#source")
+    loc("#project-menu").click()
+    loc("#data-panel summary").click()
+    sample = 'name,note,,last\r\n"熊,猫","a""b\r\nc","",\r\n\r\nx,y'
+    loc("#data-import").set_input_files({"name": "input.csv", "mimeType": "text/csv",
+                                        "buffer": sample.encode()})
+    expect(loc("#data-list")).to_contain_text("input.csv")
+    page.keyboard.press("Escape")
+    source.fill(r'''rows = VFS.read_csv("input.csv")
+expected = [["name","note",nil,"last"],["熊,猫","a\"b\r\nc","",nil],[],["x","y"]]
+raise "parse" unless rows == expected
+raise "missing" unless VFS.read_csv("missing.csv").nil?
+size = VFS.write_csv("round.csv", rows)
+raise "size" unless size == VFS.read("round.csv").bytesize
+raise "roundtrip" unless VFS.read_csv("round.csv") == rows
+puts "CSV OK"''')
+    click(page, "run", "done")
+    expect(loc("#console")).to_have_text("CSV OK")
+    if loc("#debug").is_enabled():
+        loc('#gutter button[data-line="2"]').click()
+        click(page, "debug", "paused")
+        click(page, "continue", "done")
+        expect(loc("#console")).to_have_text("CSV OK")
+    source.fill(r'''VFS.write_csv("empty.csv", [])
+raise unless VFS.read_csv("empty.csv") == []
+VFS.write("large.csv", "熊,42\r" * 12000)
+rows = VFS.read_csv("large.csv")
+raise unless rows.size == 12000 && rows.last == ["熊", "42"]
+VFS.delete("large.csv")''')
+    click(page, "run", "done")
+    for rows in ['[[nil]]', '[[123]]', '[["x" * 262144]]']:
+        source.fill('VFS.write_csv("round.csv", ' + rows + ')')
+        click(page, "run", "error")
+        expect(loc("#console")).to_contain_text("ArgumentError")
+    for invalid in ['"open', 'ab"cd', '"x"y']:
+        source.fill('VFS.write("round.csv", ' + json.dumps(invalid) + ')\nVFS.read_csv("round.csv")')
+        click(page, "run", "error")
+        expect(loc("#console")).to_contain_text("ArgumentError")
+    loc("#project-menu").click()
+    with page.expect_download() as download:
+        loc("#data-list").get_by_text("round.csv", exact=True).click()
+    assert download.value.path().read_bytes() == '"name","note",,"last"\n"熊,猫","a""b\r\nc","",\n\n"x","y"\n'.encode()
+    loc("#create-template").click()
+    loc("#project-menu").click()
+    loc("#data-import").set_input_files({"name": "big.txt", "mimeType": "text/plain",
+                                        "buffer": ("熊" * 87381 + "x").encode()})
+    expect(loc("#data-usage")).to_contain_text("262144 / 262144")
+    page.keyboard.press("Escape")
+    expect(loc("#save-status")).to_contain_text("保存済み")
+    page.reload()
+    source.fill('puts VFS.read("big.txt").bytesize\n63.times { |i| VFS.write(i.to_s + ".txt", "") }')
+    click(page, "run", "done")
+    expect(loc("#console")).to_have_text("262144")
+    for bad in ['VFS.write("0.txt", "x")', 'VFS.write("extra.txt", "")']:
+        source.fill(bad)
+        click(page, "run", "error")
+        expect(loc("#console")).to_contain_text("ArgumentError")
+    loc("#project-menu").click()
+    expect(loc("#data-usage")).to_contain_text("64 / 64")
+    page.close()
+    print("PASS CSV quoting, roundtrip, rollback, UTF-8 quota, reload and file count")
+
+
 def check_storage(browser, url):
     page = browser.new_page()
     page.goto(url)
@@ -1946,7 +2013,7 @@ puts VFS.read("out.json")""")
     expect(loc("#save-status")).to_contain_text("保存済み")
     page.reload()
     for bad in ['VFS.write("../x.txt", "x")', 'VFS.write("bad.json", "{")',
-                'VFS.write("big.txt", "x" * 65536)', 'raise "abort"']:
+                'VFS.write("big.txt", "x" * 262144)', 'raise "abort"']:
         source.fill('VFS.delete("out.json")\n' + bad)
         click(page, "run", "error")
     loc("#project-menu").click()
@@ -3305,6 +3372,7 @@ def main():
         check_github_private(browser, url)
         check_revisions(browser, url)
         check_storage(browser, url)
+        check_csv(browser, url)
         check_publish(browser, url)
         if args.browser in ("chromium", "webkit"):
             check_touch(browser, url)
