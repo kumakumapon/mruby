@@ -629,8 +629,10 @@ end</pre>
     </details>
     <details id="data-panel">
       <summary>仮想ファイル（CSV・JSON・TXT）</summary>
-      <p>この作業領域だけで使う UTF-8 データ（合計 64 KiB・16 件）。名前を押すと保存できます。作業用 JSON に含まれ、共有・配布には含まれません。</p>
-      <code>puts VFS.read("items.csv")</code>
+      <p>この作業領域だけで使う UTF-8 データ（合計 256 KiB・64 件）。名前を押すと保存できます。作業用 JSON に含まれ、共有・配布には含まれません。</p>
+      <p>CSV を行ごとに読み取る例</p>
+      <code>VFS.read_csv("items.csv").each { |row| p row }</code>
+      <p id="data-usage" role="status"></p>
       <input id="data-import" type="file" accept=".json,.csv,.txt" aria-label="仮想ファイルに追加">
       <div id="data-list"></div>
     </details>
