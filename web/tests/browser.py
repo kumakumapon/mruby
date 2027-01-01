@@ -1150,7 +1150,7 @@ def check_projects(page, debug):
         assert archive.namelist() == ["lib/あ.rb", "lib/z.rb", "main.rb"]
         assert [archive.read(path).decode() for path in archive.namelist()] == [
             'print "い"\n', 'print "Z"', "puts gets.chomp"]
-    page.locator("#project-dialog summary").click()
+    page.locator("#project-dialog summary").filter(has_text="Ruby ファイルを個別").click()
     assert download("#ruby-files button >> nth=0").read_bytes() == 'print "い"\n'.encode()
 
     # Reopen an exported project independently of the original.
@@ -1682,6 +1682,117 @@ def check_github_review(browser, url):
     assert not errors, errors
     page.close()
     print("PASS GitHub pinned import, stale ref, source-only review and selected paths")
+
+
+def check_github_private(browser, url):
+    page = browser.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url)
+    loc = page.locator
+    sha = "a" * 40
+    helper = (SITE.parents[2] / "web/github_commit.py").read_bytes()
+    git = "https://api.github.com/repos/a/r/git/"
+    raw = "https://raw.githubusercontent.com/a/r/" + sha + "/"
+    branch = {"ref": "refs/heads/feature/ui", "object": {"type": "commit", "sha": sha}}
+    unexpected = []
+
+    def reject(route):
+        unexpected.append(route.request.url)
+        route.abort()
+
+    # Only the public project may use GitHub's API and raw content hosts.
+    github_hosts = re.compile(r"^https://(api\.github\.com|raw\.githubusercontent\.com)/")
+    page.route(github_hosts, reject)
+    page.route(git + "ref/heads/feature", lambda r: r.fulfill(status=404))
+    page.route(git + "matching-refs/heads/feature/", lambda r: r.fulfill(json=[branch]))
+    page.route(git + "ref/heads/feature/ui", lambda r: r.fulfill(json=branch))
+    page.route(raw + "src/start.rb", lambda r: r.fulfill(body="puts A"))
+    page.route(raw + "lib/a.rb", lambda r: r.fulfill(body="A = 42"))
+
+    def export():
+        loc("#github-branch").fill("verify/test")
+        with page.expect_download() as download:
+            loc("#github-export").click()
+        with ZipFile(download.value.path()) as archive:
+            assert archive.read("github_commit.py") == helper
+            return json.loads(archive.read("changes.json"))
+
+    root = "https://github.com/a/r/blob/feature/ui/"
+    loc("#project-menu").click()
+    loc("#github-url").fill(root + "src/start.rb\n" + root + "lib/a.rb")
+    loc("#github-load").click()
+    expect(loc("#source")).to_have_value("puts A")
+    loc('#tabs [data-path="lib/a.rb"]').click()
+    expect(loc("#source")).to_have_value("A = 42")
+    loc("#source").fill("A = 43")
+    loc("#project-menu").click()
+    expect(loc("#publish")).to_be_enabled()
+    loc("#github-review").click()
+    expect(loc("#github-target")).to_contain_text("main.rb → src/start.rb")
+    loc("#github-changes label input").check()
+    plan = export()
+    assert plan["branch"] == "feature/ui" and plan["name"] == "verify/test" and plan["sha"] == sha
+    assert plan["files"] == [{"path": "lib/a.rb", "before": "A = 42", "after": "A = 43"}]
+    assert not plan.get("private") and "repoId" not in plan
+    page.keyboard.press("Escape")
+    page.route(github_hosts, reject)
+    loc("#github-private > summary").click()
+    with page.expect_download() as download:
+        loc("#github-tool").click()
+    assert download.value.path().read_bytes() == helper
+
+    def upload(data):
+        loc("#github-private-file").set_input_files({
+            "name": "github-private.json", "mimeType": "application/json", "buffer": json.dumps(data).encode()})
+
+    data = {"format": "mruby-github-private-v1", "repo": "private/sample", "repoId": 123,
+            "branch": "feature/private", "sha": sha, "files": [
+                {"path": "src/start.rb", "source": "puts B"}, {"path": "lib/b.rb", "source": "B = 12"}]}
+    upload({**data, "repoId": None})
+    expect(loc("#project-error")).not_to_have_text("")
+    expect(loc("#source")).to_have_value("A = 43")
+    upload(data)
+    expect(loc("#source")).to_have_value("puts B")
+    loc("#source").fill("puts B + 1")
+    expect(loc("#save-status")).to_contain_text("保存済み")
+    expect(loc("#live-check")).to_have_text("構文 OK", timeout=15000)
+    page.reload()
+    expect(loc("#source")).to_have_value("puts B + 1")
+    loc("#project-menu").click()
+    expect(loc("#publish")).to_be_disabled()
+    expect(loc("#ruby-files button")).to_have_text(["lib/b.rb", "main.rb"])
+    loc("#github-review").click()
+    expect(loc("#github-target")).to_contain_text("非公開")
+    loc("#github-changes label input").check()
+    loc("#github-branch").fill("verify//test")
+    loc("#github-export").click()
+    expect(loc("#github-error")).not_to_have_text("")
+    plan = export()
+    assert plan["private"] is True and plan["repoId"] == 123 and plan["repo"] == "private/sample"
+    assert plan["branch"] == "feature/private" and plan["name"] == "verify/test" and plan["sha"] == sha
+    assert plan["files"] == [{"path": "src/start.rb", "before": "puts B", "after": "puts B + 1"}]
+
+    # A comparison must not allow applying private edits to the public workspace.
+    page.keyboard.press("Escape")
+    loc("#manage-projects").click()
+    loc("#snapshot-name").fill("private-checkpoint")
+    loc("#save-snapshot").click()
+    expect(loc("#revisions")).to_contain_text("private-checkpoint")
+    page.keyboard.press("Escape")
+    loc("#projects").select_option("1")
+    expect(loc("#source")).to_have_value("A = 43")
+    loc("#project-menu").click()
+    expect(loc("#publish")).to_be_enabled()
+    loc("#manage-projects").click()
+    row = loc("#revisions > div").filter(has_text="private-checkpoint")
+    row.locator("summary").first.click()
+    expect(row).to_contain_text("部分復元できません")
+    expect(row.get_by_text("選択部分を復元")).to_have_count(0)
+    assert not unexpected, unexpected
+    assert not errors, errors
+    page.close()
+    print("PASS nested GitHub branches and private import, persistence, download and network isolation")
 
 
 def check_revisions(browser, url):
@@ -2934,7 +3045,11 @@ def check_touch(browser, url):
     loc("#context-api").tap()
     expect(loc(".normal-case")).to_contain_text("NameError")
     loc('#learn-dialog button[aria-label="閉じる"]').tap()
+    # The dialog's asynchronous close handler releases the list and restores
+    # the caret. Wait for it before fill() selects and replaces the source.
+    expect(loc("#api-list")).to_be_empty()
     source.fill("puts 6 * 7")
+    expect(source).to_have_value("puts 6 * 7")
     loc("#learn").tap()
     loc("#api-reset").tap()
     expect(loc("#api-list article").first).to_be_visible()
@@ -3140,6 +3255,7 @@ def main():
         check_library(browser, url)
         check_lessons(browser, url)
         check_github_review(browser, url)
+        check_github_private(browser, url)
         check_revisions(browser, url)
         check_publish(browser, url)
         if args.browser in ("chromium", "webkit"):
