@@ -38,7 +38,43 @@ function comparisonView(pair, status = verdict(pair), reason = '') {
   return view;
 }
 
+function crubyResults(cases) {
+  const view = document.createElement('div');
+  view.className = 'comparison cruby-results';
+  const results = document.createElement('table');
+  const caption = results.createCaption();
+  caption.textContent = 'CRuby 互換性 · 固定した式の出力（例外はクラス名）';
+  const header = results.createTHead().insertRow();
+  for (const label of ['検証した式', 'mruby ' + table.versions[0], 'CRuby ' + table.cruby.version]) {
+    const cell = document.createElement('th');
+    cell.scope = 'col';
+    cell.textContent = label;
+    header.append(cell);
+  }
+  const body = results.createTBody();
+  for (const item of cases) {
+    const row = body.insertRow();
+    const verdict = document.createElement('strong');
+    verdict.dataset.verdict = verdict.textContent = item.equal ? '一致' : '差あり';
+    row.insertCell().append(verdict, ' ', item.expression);
+    row.insertCell().textContent = item.mruby;
+    row.insertCell().textContent = item.cruby;
+  }
+  view.append(results);
+  return view;
+}
+
 function setupReference(select, editor, run) {
+  const { cases, different, version } = table.cruby;
+  const byApi = new Map();
+  for (const item of cases) {
+    if (!item.api) continue;
+    if (!byApi.has(item.api)) byApi.set(item.api, []);
+    byApi.get(item.api).push(item);
+  }
+  get('cruby-summary').textContent = 'mruby ' + table.versions[0] + ' / CRuby ' + version +
+    ' · ' + cases.length + ' 例中 ' + (cases.length - different) + ' 件一致・' + different + ' 件差あり';
+  get('cruby-extra').append(crubyResults(cases.filter(item => !item.api || !item.equal)));
   const search = get('api-search');
   const category = get('api-category');
   const list = get('api-list');
@@ -48,12 +84,14 @@ function setupReference(select, editor, run) {
   const status = new Map(table.rows.map(([name, ...values]) => [name, values]));
   const entries = reference.map(entry => {
     const legacy = table.legacy[entry.id];
+    const probes = byApi.get(entry.id);
+    const badge = !probes ? '' : probes.some(item => !item.equal) ? 'CRuby 差あり' : 'CRuby 一致';
     return {
-      ...entry, legacy,
+      ...entry, legacy, probes, badge,
       name: normalize(entry.signature),
       versions: status.get(entry.id),
       resultType: table.resultTypes[entry.id],
-      index: normalize([entry.category, entry.signature, entry.description, entry.source, entry.gem,
+      index: normalize([badge, entry.category, entry.signature, entry.description, entry.source, entry.gem,
         entry.returns, entry.exceptions, legacy?.error, legacy?.reason, legacy?.source,
         entry.mode === 'repl' ? 'REPL' : ''].join(' '))
     };
@@ -233,7 +271,8 @@ function setupReference(select, editor, run) {
         ['引数・ブロック', entry.parameters || 'この例では指定なし'],
         ['戻り値（掲載形式）', entry.returns],
         ['例の最終値の型', entry.resultType],
-        ['例外の例（4.1.0）', entry.exceptions]
+        ['例外の例（4.1.0）', entry.exceptions],
+        ['CRuby 互換性', entry.probes ? '' : '未検証']
       ]) {
         if (!value) continue;
         const term = document.createElement('dt');
@@ -243,6 +282,7 @@ function setupReference(select, editor, run) {
         spec.append(term, text);
       }
       details.append(spec);
+      if (entry.probes) details.append(crubyResults(entry.probes));
       if (entry.errorSource) {
         const failure = document.createElement('pre');
         failure.className = 'api-failure';
@@ -382,6 +422,7 @@ function setupReference(select, editor, run) {
         label.textContent += ' · ' + entry.versions.map((value, i) =>
           table.versions[i] + ' ' + labels[value]).join(' / ');
       }
+      if (entry.badge) label.textContent += ' · ' + entry.badge;
       const name = document.createElement('code');
       name.textContent = signature;
       const info = document.createElement('p');
