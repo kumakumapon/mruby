@@ -645,7 +645,7 @@ p VFS.delete("items.csv")
 
 ビルド後に `node web/tests/cruby.mjs` で固定の 7 例を CRuby と比較できます。CRuby 3.3.8 では配列・UTF-8 文字数・整数除算・Hash・例外・scan の有無が一致しました。File 定数はブラウザー版にありません。3.x は前述の追加容量と作例検証の負担から今回も配布対象外です。
 
-`web/check-lite.sh` は stdlib-ext を外した実験用ビルドを build/web-lite に生成し、サイズと gem の差を表示します。公開版では既存の作例で利用する拡張を維持します。
+`web/check-lite.sh` は stdlib-ext を外した実験用ビルドを build/web-lite に生成し、サイズと gem の差を表示します。Emscripten 4.0.23 で通常版 1,523,162 バイトに対し試験版は 1,450,489 バイトでした。72,673 バイト減りますが、Data・pack・Random・sprintf・Struct・Time の 6 拡張が外れるため、公開版では既存の作例で利用する拡張を維持します。
 
 CI は固定した Playwright 公式イメージを利用します。ブラウザー依存パッケージを含むイメージと Python の Playwright は同じバージョンに更新してください。単一の Pages 成果物を Chromium・Firefox・WebKit で並列に検証し、すべての成功後に公開します。
 
