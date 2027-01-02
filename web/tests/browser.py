@@ -745,9 +745,18 @@ def check_graphics(browser, url):
         expect(canvas).to_be_visible()
 
     example("orbit")
+    # Exercise a completed autosave, independent of WebKit's pagehide timing.
+    orbit = source.input_value()
+    assert orbit.startswith("Screen.open(480, 300)")
+    stop = page.locator('#gutter button[data-line="4"]')
+    expect(stop).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#save-status")).to_contain_text("保存済み")
     page.reload()
+    expect(source).to_have_value(orbit)
     expect(mode).to_be_checked()
+    expect(stop).to_have_attribute("aria-pressed", "true")
     click(page, "debug", "paused")
+    expect(page.locator("#location")).to_contain_text("main.rb:4")
     expect(page.locator("#locals")).to_contain_text("240")
     click(page, "continue", "running")
     pixel(240, 150, [87, 226, 203])
@@ -3046,9 +3055,19 @@ def check_context(browser, url):
     click(page, "run", "error")
     loc("#console button").filter(has_text="API 候補").click()
     expect(loc("#api-list article > code")).to_have_text("String#scan(regexp)")
+    # The native dialog queues close after Escape. Wait for the application's
+    # selection restoration before Chromium selects text for the next fill.
+    dialog = loc("#learn-dialog")
+    dialog.evaluate("""el => {
+        el.addEventListener('close', () => el.dataset.closed = 'yes', {once: true});
+    }""")
     page.keyboard.press("Escape")
-    source.fill('puts "same"\nwarn "err"\nMRUBY_VERSION == "4.1.0" ? 42 : "42"')
-    # Let the syntax Worker finish loading run.wasm before starting both VMs.
+    expect(dialog).to_be_hidden()
+    expect(dialog).to_have_attribute("data-closed", "yes")
+    program = 'puts "same"\nwarn "err"\nMRUBY_VERSION == "4.1.0" ? 42 : "42"'
+    source.fill(program)
+    expect(source).to_have_value(program)
+    # Require a fresh, successful check before loading the comparison VMs.
     expect(loc("#live-check")).to_be_visible(timeout=15000)
     expect(loc("#live-check")).to_have_text("構文 OK")
     loc("#learn").click()
